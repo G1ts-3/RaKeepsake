@@ -11,6 +11,8 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.w3c.dom.Document
 import org.w3c.dom.Element
 import org.w3c.dom.NodeList
 import org.xml.sax.InputSource
@@ -34,18 +36,21 @@ data class TwitterSession(
         Http.mergeCookies(extraCookie, "auth_token=$authToken", "ct0=$activeCt0")
 }
 
-/** Validasi akun Twitter/X melalui API publik FxTwitter dan fallback GraphQL terautentikasi. */
+/** Validasi akun Twitter/X melalui API publik FxTwitter, fallback RSS/guest, dan GraphQL terautentikasi. */
 object TwitterAccount {
     fun check(handle: String, sessionCookie: String? = null): AccountCheck {
         val clean = handle.removePrefix("@").trim()
         if (clean.isBlank()) throw PlatformException("Username Twitter / X tidak boleh kosong.")
 
         var notFoundSeen = false
-        runCatching {
-            val body = Http.getText("https://api.fxtwitter.com/$clean", referer = "https://x.com/")
-            TwitterResolver.parseFxTwitterUser(body, clean)?.let { return it }
-        }.onFailure { err ->
-            if (err.message?.contains("404") == true) notFoundSeen = true
+        for (attempt in 0 until 2) {
+            runCatching {
+                val body = Http.getText("https://api.fxtwitter.com/$clean", referer = "https://x.com/")
+                TwitterResolver.parseFxTwitterUser(body, clean)?.let { return it }
+            }.onFailure { err ->
+                if (err.message?.contains("404") == true) notFoundSeen = true
+            }
+            if (attempt == 0) runCatching { Thread.sleep(250) }
         }
 
         val session = TwitterResolver.parseTwitterSession(sessionCookie)
@@ -58,6 +63,9 @@ object TwitterAccount {
                 }
             }
         }
+
+        TwitterResolver.fetchRssChannelUser(clean)?.let { return it }
+        TwitterResolver.fetchGuestUser(clean)?.let { return it }
 
         if (notFoundSeen) {
             throw PlatformException("Akun X/Twitter @$clean tidak ditemukan.")
@@ -222,6 +230,7 @@ object TwitterResolver {
         if (rawUrl.isNullOrBlank()) return null
         return if (rawUrl.contains("pbs.twimg.com/profile_images/", ignoreCase = true)) {
             rawUrl.replace("_normal.", "_400x400.", ignoreCase = true)
+                .replace("_200x200.", "_400x400.", ignoreCase = true)
         } else {
             rawUrl
         }
@@ -696,27 +705,9 @@ object TwitterResolver {
         val clean = handle.removePrefix("@").trim()
         if (clean.isBlank()) return emptyList()
 
-        val feedUrls = listOf(
-            "https://fxtwitter.com/$clean/media.xml",
-            "https://fixupx.com/$clean/media.xml",
-        )
-        var rssItems: List<PlatformApi.PostRef> = emptyList()
-        for (feedUrl in feedUrls) {
-            val body = runCatching {
-                Http.getText(
-                    feedUrl,
-                    headers = mapOf(
-                        "User-Agent" to Http.UA_WEB,
-                        "Accept" to "application/rss+xml,application/xml,text/xml,*/*;q=0.8",
-                    ),
-                )
-            }.getOrNull() ?: continue
-            val parsed = runCatching { parseFxTwitterMediaRss(body, clean) }.getOrNull().orEmpty()
-            if (parsed.isNotEmpty()) {
-                rssItems = parsed
-                break
-            }
-        }
+        val rssItems = fetchFromMediaRss(clean) { body ->
+            parseFxTwitterMediaRss(body, clean).takeIf { it.isNotEmpty() }
+        }.orEmpty()
 
         if (rssItems.isNotEmpty()) {
             val sorted = rssItems.distinctBy { it.id }.sortedByDescending { it.createdAt }.take(limit)
@@ -751,16 +742,53 @@ object TwitterResolver {
         return authPosts.distinctBy { it.id }.sortedByDescending { it.createdAt }.take(limit)
     }
 
-    internal fun fetchAuthenticatedUser(handle: String, session: TwitterSession): AccountCheck? {
-        val vars = linkedMapOf<String, Any?>(
-            "screenName" to handle,
-            "withIdentity" to false,
-            "__relay_internal__pv__xclientsfeaturesappviewercansendmoneyrelayprovider" to false,
-            "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider" to true,
+    private inline fun <T> fetchFromMediaRss(handle: String, parse: (String) -> T?): T? {
+        val clean = handle.removePrefix("@").trim()
+        if (clean.isBlank()) return null
+        val feedUrls = listOf(
+            "https://fxtwitter.com/$clean/media.xml",
+            "https://fixupx.com/$clean/media.xml",
         )
-        val body = callGraphQl(OP_USER_BY_SCREEN_NAME, session, vars)
+        for (feedUrl in feedUrls) {
+            for (attempt in 0 until 2) {
+                val body = runCatching {
+                    Http.getText(
+                        feedUrl,
+                        headers = mapOf(
+                            "User-Agent" to Http.UA_WEB,
+                            "Accept" to "application/rss+xml,application/xml,text/xml,*/*;q=0.8",
+                        ),
+                    )
+                }.getOrNull()
+                if (!body.isNullOrBlank()) {
+                    val parsed = runCatching { parse(body) }.getOrNull()
+                    if (parsed != null) return parsed
+                }
+                if (attempt == 0) runCatching { Thread.sleep(200) }
+            }
+        }
+        return null
+    }
+
+    internal fun fetchRssChannelUser(handle: String): AccountCheck? =
+        fetchFromMediaRss(handle) { body -> parseFxTwitterChannelUser(body, handle) }
+
+    private fun userByScreenNameVars(handle: String, isLoggedIn: Boolean): LinkedHashMap<String, Any?> = linkedMapOf(
+        "screenName" to handle,
+        "withIdentity" to false,
+        "__relay_internal__pv__xclientsfeaturesappviewercansendmoneyrelayprovider" to false,
+        "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider" to isLoggedIn,
+    )
+
+    internal fun fetchAuthenticatedUser(handle: String, session: TwitterSession): AccountCheck? {
+        val body = callGraphQl(OP_USER_BY_SCREEN_NAME, session, userByScreenNameVars(handle, isLoggedIn = true))
         return parseGraphQlUserByScreenName(body, handle)
     }
+
+    internal fun fetchGuestUser(handle: String): AccountCheck? = runCatching {
+        val body = callGraphQl(OP_USER_BY_SCREEN_NAME, null, userByScreenNameVars(handle, isLoggedIn = false))
+        parseGraphQlUserByScreenName(body, handle)
+    }.getOrNull()
 
     private fun fetchAuthenticatedTimeline(handle: String, session: TwitterSession): List<PlatformApi.PostRef> {
         val vars = linkedMapOf<String, Any?>(
@@ -817,7 +845,7 @@ object TwitterResolver {
 
     private fun callGraphQl(
         opName: String,
-        session: TwitterSession,
+        session: TwitterSession?,
         initialVars: Map<String, Any?>,
     ): String {
         val vars = LinkedHashMap<String, Any?>(initialVars)
@@ -837,7 +865,11 @@ object TwitterResolver {
             }.toString()
             val encodedVars = URLEncoder.encode(varsJson, "UTF-8")
             val url = "https://api.x.com/graphql/$qid/$opName?variables=$encodedVars"
-            val (code, body) = executeAuthenticatedXGet(url, session)
+            val (code, body) = if (session != null) {
+                executeAuthenticatedXGet(url, session)
+            } else {
+                executeGuestXGet(url)
+            }
 
             if (code in 200..299 && body.isNotBlank()) return body
 
@@ -855,7 +887,7 @@ object TwitterResolver {
                     var changed = false
                     for (mv in missingVars) {
                         if (!vars.containsKey(mv)) {
-                            vars[mv] = mv.contains("isloggedin", ignoreCase = true)
+                            vars[mv] = session != null && mv.contains("isloggedin", ignoreCase = true)
                             changed = true
                         }
                     }
@@ -863,12 +895,39 @@ object TwitterResolver {
                 }
             }
 
-            if (code == 401 || code == 403) {
+            if (session != null && (code == 401 || code == 403)) {
                 throw ResolveException("Session ID X/Twitter tidak valid atau kedaluwarsa (HTTP $code).")
             }
             throw ResolveException("HTTP $code dari X GraphQL ($opName)")
         }
         throw ResolveException("Gagal memanggil X GraphQL ($opName) setelah beberapa percobaan.")
+    }
+
+    private fun executeGuestXGet(url: String): Pair<Int, String> {
+        val tokenReq = Request.Builder()
+            .url("https://api.x.com/1.1/guest/activate.json")
+            .post(ByteArray(0).toRequestBody(null))
+            .header("User-Agent", Http.UA_WEB)
+            .header("Authorization", X_WEB_BEARER)
+            .build()
+        val guestToken = Http.client.newCall(tokenReq).execute().use { resp ->
+            if (!resp.isSuccessful) return resp.code to ""
+            val body = resp.body?.string().orEmpty()
+            json.parseToJsonElement(body).jsonObject["guest_token"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        } ?: return 403 to ""
+
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", Http.UA_WEB)
+            .header("Authorization", X_WEB_BEARER)
+            .header("x-guest-token", guestToken)
+            .header("x-twitter-active-user", "yes")
+            .header("x-twitter-client-language", "en")
+            .header("Referer", "https://x.com/")
+            .build()
+        return Http.client.newCall(req).execute().use { resp ->
+            resp.code to resp.body?.string().orEmpty()
+        }
     }
 
     internal fun extractMissingRelayVariables(errorBody: String): List<String> {
@@ -985,16 +1044,61 @@ object TwitterResolver {
         return out
     }
 
-    internal fun parseFxTwitterMediaRss(xml: String, expectedHandle: String): List<PlatformApi.PostRef> {
-        val trimmed = xml.trim()
-        if (!trimmed.contains("<item", ignoreCase = true)) return emptyList()
-
+    private fun parseXmlDocument(xml: String): Document {
         val factory = DocumentBuilderFactory.newInstance().apply {
             isNamespaceAware = true
             runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
             runCatching { setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true) }
         }
-        val doc = factory.newDocumentBuilder().parse(InputSource(StringReader(trimmed)))
+        return factory.newDocumentBuilder().parse(InputSource(StringReader(xml.trim())))
+    }
+
+    private fun directChild(parent: Element, tagName: String): Element? {
+        val children = parent.childNodes
+        for (i in 0 until children.length) {
+            val node = children.item(i) as? Element ?: continue
+            if (node.tagName.equals(tagName, ignoreCase = true) ||
+                node.localName?.equals(tagName, ignoreCase = true) == true
+            ) {
+                return node
+            }
+        }
+        return null
+    }
+
+    internal fun parseFxTwitterChannelUser(xml: String, expectedHandle: String): AccountCheck? {
+        val trimmed = xml.trim()
+        if (!trimmed.contains("<channel", ignoreCase = true)) return null
+        val doc = runCatching { parseXmlDocument(trimmed) }.getOrNull() ?: return null
+        val channel = doc.getElementsByTagName("channel").item(0) as? Element ?: return null
+
+        val title = directChild(channel, "title")?.textContent?.trim().orEmpty()
+        val link = directChild(channel, "link")?.textContent?.trim().orEmpty()
+
+        val titleHandle = Regex("""\(@([A-Za-z0-9_]{1,30})\)\s*$""")
+            .find(title)
+            ?.groupValues
+            ?.getOrNull(1)
+        val linkHandle = link.takeIf { it.isNotBlank() }?.let { extractAuthorHandle(it) }
+        val handle = titleHandle ?: linkHandle ?: return null
+        if (!handle.equals(expectedHandle, ignoreCase = true)) return null
+
+        val displayName = title
+            .replace(Regex("""\s*\(@[A-Za-z0-9_]{1,30}\)\s*$"""), "")
+            .trim()
+            .ifBlank { handle }
+        val rawAvatar = directChild(channel, "image")
+            ?.let { directChild(it, "url")?.textContent?.trim() }
+            ?.takeIf { it.startsWith("http", ignoreCase = true) }
+
+        return AccountCheck(handle, displayName, upgradeAvatarUrl(rawAvatar))
+    }
+
+    internal fun parseFxTwitterMediaRss(xml: String, expectedHandle: String): List<PlatformApi.PostRef> {
+        val trimmed = xml.trim()
+        if (!trimmed.contains("<item", ignoreCase = true)) return emptyList()
+
+        val doc = parseXmlDocument(trimmed)
         val items: NodeList = doc.getElementsByTagName("item")
         val out = mutableListOf<PlatformApi.PostRef>()
 

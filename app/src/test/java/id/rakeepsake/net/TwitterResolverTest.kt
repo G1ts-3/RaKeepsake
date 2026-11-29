@@ -455,4 +455,36 @@ class TwitterResolverTest {
         assertEquals("NewUserTweetsHash123", defs["UserTweets"])
         assertEquals("NewRestIdHash456", defs["TweetResultByRestId"])
     }
+
+    @Test
+    fun parseFxTwitterChannelUser_extractsProfileAndUpgrades200x200Avatar() {
+        val xml = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Freya Jayawardana (@Freya_JKT48)</title>
+                <link>https://fxtwitter.com/Freya_JKT48</link>
+                <description>Media from @Freya_JKT48 via FxTwitter.</description>
+                <image>
+                  <url>https://pbs.twimg.com/profile_images/2114895281833848832/5ba_hujr_200x200.jpg</url>
+                  <title>Freya Jayawardana (@Freya_JKT48)</title>
+                </image>
+                <item>
+                  <title>Ignore item title</title>
+                  <link>https://x.com/Freya_JKT48/status/1234567890</link>
+                </item>
+              </channel>
+            </rss>
+        """.trimIndent()
+
+        val acc = TwitterResolver.parseFxTwitterChannelUser(xml, "freya_jkt48")
+        assertNotNull(acc)
+        assertEquals("Freya_JKT48", acc!!.handle)
+        assertEquals("Freya Jayawardana", acc.displayName)
+        assertEquals(
+            "https://pbs.twimg.com/profile_images/2114895281833848832/5ba_hujr_400x400.jpg",
+            acc.avatarUrl,
+        )
+        assertNull(TwitterResolver.parseFxTwitterChannelUser(xml, "other_member"))
+    }
 }

@@ -1,8 +1,10 @@
 package id.rakeepsake.data
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
 
 class RosterTransferTest {
 
@@ -71,5 +73,30 @@ class RosterTransferTest {
         val exported = RosterTransfer.exportToJson(listOf(twitterAcc))
         assertTrue(exported.contains("media_twitter"))
         assertTrue(exported.contains("Aralie_JKT48"))
+    }
+
+    @Test
+    fun bundledMembersJson_includesValidJkt48TwitterHandles() {
+        val candidates = listOf(
+            File("src/main/assets/members.json"),
+            File("app/src/main/assets/members.json"),
+        )
+        val file = candidates.firstOrNull { it.isFile }
+            ?: error("Bundled members.json not found in test working dir: ${File(".").absolutePath}")
+
+        val entries = RosterTransfer.parseJson(file.readText())
+        assertTrue("Expected >= 50 JKT48 roster entries", entries.size >= 50)
+
+        val twitterEntries = entries.filter { it.twitterUser.isNotBlank() }
+        assertTrue("Expected >= 45 members with Twitter/X handles, got ${twitterEntries.size}", twitterEntries.size >= 45)
+        for (m in twitterEntries) {
+            assertFalse("Handle must not keep @: ${m.twitterUser}", m.twitterUser.startsWith("@"))
+            assertTrue("Invalid X handle for ${m.name}: ${m.twitterUser}", m.twitterUser.matches(Regex("[A-Za-z0-9_]{1,30}")))
+        }
+
+        val freya = entries.first { it.name.equals("Freya", ignoreCase = true) }
+        assertEquals("Freya_JKT48", freya.twitterUser)
+        val jkt48 = entries.first { it.name.equals("JKT48", ignoreCase = true) }
+        assertEquals("officialJKT48", jkt48.twitterUser)
     }
 }

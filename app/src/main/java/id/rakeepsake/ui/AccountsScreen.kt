@@ -1088,10 +1088,15 @@ private fun AddAccountDialog(
     }
     var pickedMember by remember { mutableStateOf<RosterTransfer.MemberEntry?>(null) }
     val filteredMembers = remember(memberList, memberSearch) {
-        if (memberSearch.isBlank()) memberList
+        val q = memberSearch.trim().removePrefix("@")
+        if (q.isBlank()) memberList
         else memberList.filter {
-            it.name.contains(memberSearch, ignoreCase = true) ||
-                it.fullName.contains(memberSearch, ignoreCase = true)
+            it.name.contains(q, ignoreCase = true) ||
+                it.fullName.contains(q, ignoreCase = true) ||
+                it.twitterUser.contains(q, ignoreCase = true) ||
+                it.tiktokUser.contains(q, ignoreCase = true) ||
+                it.showroomKey.contains(q, ignoreCase = true) ||
+                it.idnUser.contains(q, ignoreCase = true)
         }
     }
 
@@ -1130,7 +1135,10 @@ private fun AddAccountDialog(
                         value = input,
                         onValueChange = {
                             input = it
-                            if (it.isBlank()) pickedMember = null
+                            val curMember = pickedMember
+                            if (it.isBlank() || (curMember != null && !memberHasHandle(curMember, it))) {
+                                pickedMember = null
+                            }
                             error = null
                         },
                         placeholder = {
@@ -1211,7 +1219,8 @@ private fun AddAccountDialog(
                             Icon(Icons.Filled.PeopleAlt, null, tint = Ra.colors.sun, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(8.dp))
                             Text(
-                                text = pickedMember?.let { "Dipilih: ${it.name}" } ?: "Pilih cepat member JKT48",
+                                text = pickedMember?.let { "Dipilih: ${it.name} (${effectivePlatform.label})" }
+                                    ?: "Pilih cepat member JKT48",
                                 style = MaterialTheme.typography.labelLarge,
                                 color = if (pickedMember != null || showMemberPicker) Ra.colors.sun else Ra.colors.textSecondary,
                                 maxLines = 1,
@@ -1233,7 +1242,7 @@ private fun AddAccountDialog(
                             onValueChange = { memberSearch = it },
                             placeholder = {
                                 Text(
-                                    "Cari nama member…",
+                                    "Cari nama atau @username…",
                                     color = Ra.colors.textMuted,
                                     maxLines = 1,
                                     softWrap = false,
@@ -1279,7 +1288,7 @@ private fun AddAccountDialog(
                                         val isSelected = pickedMember == m
                                         val platformsBadge = buildList {
                                             if (m.tiktokUser.isNotBlank()) add("TT")
-                                            if (m.twitterUser.isNotBlank()) add("TW")
+                                            if (m.twitterUser.isNotBlank()) add("X")
                                             if (m.showroomKey.isNotBlank()) add("SR")
                                             if (m.idnUser.isNotBlank()) add("IDN")
                                         }.joinToString("·")
@@ -1291,23 +1300,9 @@ private fun AddAccountDialog(
                                                     showMemberPicker = false
                                                     memberSearch = ""
                                                     error = null
-                                                    when {
-                                                        m.tiktokUser.isNotBlank() -> {
-                                                            manualPlatform = Platform.TIKTOK
-                                                            input = "@" + m.tiktokUser
-                                                        }
-                                                        m.twitterUser.isNotBlank() -> {
-                                                            manualPlatform = Platform.TWITTER
-                                                            input = "@" + m.twitterUser
-                                                        }
-                                                        m.idnUser.isNotBlank() -> {
-                                                            manualPlatform = Platform.IDN
-                                                            input = m.idnUser
-                                                        }
-                                                        m.showroomKey.isNotBlank() -> {
-                                                            manualPlatform = Platform.SHOWROOM
-                                                            input = m.showroomKey
-                                                        }
+                                                    pickMemberDefaultSelection(m, manualPlatform)?.let { (plat, handle) ->
+                                                        manualPlatform = plat
+                                                        input = handle
                                                     }
                                                 }
                                                 .background(if (isSelected) Ra.colors.sunDim.copy(alpha = 0.5f) else Color.Transparent)
@@ -1356,9 +1351,20 @@ private fun AddAccountDialog(
                     }
 
                     pickedMember?.let { m ->
+                        val title = if (m.fullName.isNotBlank() && !m.fullName.equals(m.name, ignoreCase = true)) {
+                            "Akun ${m.name} (${m.fullName}):"
+                        } else {
+                            "Akun ${m.name}:"
+                        }
+                        val chipOptions = listOf(
+                            Platform.TIKTOK to "TikTok",
+                            Platform.TWITTER to "Twitter / X",
+                            Platform.SHOWROOM to "SHOWROOM",
+                            Platform.IDN to "IDN",
+                        )
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text(
-                                "Akun ${m.name} (${m.fullName}):",
+                                title,
                                 style = MaterialTheme.typography.labelMedium,
                                 color = Ra.colors.textMuted,
                                 maxLines = 1,
@@ -1368,35 +1374,13 @@ private fun AddAccountDialog(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                                 modifier = Modifier.horizontalScroll(rememberScrollState()),
                             ) {
-                                if (m.tiktokUser.isNotBlank()) {
-                                    val active = manualPlatform == Platform.TIKTOK && input.removePrefix("@").equals(m.tiktokUser, ignoreCase = true)
-                                    RaChip("TikTok", active = active) {
-                                        manualPlatform = Platform.TIKTOK
-                                        input = "@" + m.tiktokUser
-                                        error = null
-                                    }
-                                }
-                                if (m.twitterUser.isNotBlank()) {
-                                    val active = manualPlatform == Platform.TWITTER && input.removePrefix("@").equals(m.twitterUser, ignoreCase = true)
-                                    RaChip("Twitter / X", active = active) {
-                                        manualPlatform = Platform.TWITTER
-                                        input = "@" + m.twitterUser
-                                        error = null
-                                    }
-                                }
-                                if (m.showroomKey.isNotBlank()) {
-                                    val active = manualPlatform == Platform.SHOWROOM && input.equals(m.showroomKey, ignoreCase = true)
-                                    RaChip("SHOWROOM", active = active) {
-                                        manualPlatform = Platform.SHOWROOM
-                                        input = m.showroomKey
-                                        error = null
-                                    }
-                                }
-                                if (m.idnUser.isNotBlank()) {
-                                    val active = manualPlatform == Platform.IDN && input.equals(m.idnUser, ignoreCase = true)
-                                    RaChip("IDN", active = active) {
-                                        manualPlatform = Platform.IDN
-                                        input = m.idnUser
+                                chipOptions.forEach { (platform, chipLabel) ->
+                                    val handle = memberHandleFor(m, platform) ?: return@forEach
+                                    val active = manualPlatform == platform &&
+                                        input.trim().removePrefix("@").equals(handle.removePrefix("@"), ignoreCase = true)
+                                    RaChip(chipLabel, active = active) {
+                                        manualPlatform = platform
+                                        input = handle
                                         error = null
                                     }
                                 }
@@ -1415,7 +1399,7 @@ private fun AddAccountDialog(
                         Spacer(Modifier.width(8.dp))
                         RaBadge(detectedPlatform.label, dot = true)
                     }
-                } else {
+                } else if (pickedMember == null) {
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(
                             "Pilih platform (bila hanya username):",
@@ -1548,6 +1532,34 @@ private fun AddAccountDialog(
             }
         },
     )
+}
+
+private fun memberHandleFor(m: RosterTransfer.MemberEntry, platform: Platform): String? = when (platform) {
+    Platform.TIKTOK -> m.tiktokUser.takeIf { it.isNotBlank() }?.let { "@$it" }
+    Platform.TWITTER -> m.twitterUser.takeIf { it.isNotBlank() }?.let { "@$it" }
+    Platform.IDN -> m.idnUser.takeIf { it.isNotBlank() }
+    Platform.SHOWROOM -> m.showroomKey.takeIf { it.isNotBlank() }
+}
+
+private fun memberHasHandle(m: RosterTransfer.MemberEntry, rawInput: String): Boolean {
+    val norm = rawInput.trim().removePrefix("@")
+    if (norm.isBlank()) return false
+    return Platform.values().any { p ->
+        val h = memberHandleFor(m, p)?.removePrefix("@") ?: return@any false
+        norm.equals(h, ignoreCase = true)
+    }
+}
+
+private fun pickMemberDefaultSelection(
+    m: RosterTransfer.MemberEntry,
+    preferred: Platform,
+): Pair<Platform, String>? {
+    val order = listOf(preferred, Platform.TIKTOK, Platform.TWITTER, Platform.IDN, Platform.SHOWROOM).distinct()
+    for (p in order) {
+        val handle = memberHandleFor(m, p)
+        if (!handle.isNullOrBlank()) return p to handle
+    }
+    return null
 }
 
 @Composable
