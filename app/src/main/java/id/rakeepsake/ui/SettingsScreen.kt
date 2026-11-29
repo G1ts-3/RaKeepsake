@@ -15,6 +15,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -24,6 +25,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -80,7 +82,11 @@ import id.rakeepsake.data.ScheduleWindow
 import id.rakeepsake.monitor.LiveMonitorService
 import id.rakeepsake.net.AppUpdater
 import id.rakeepsake.util.Humanizer
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Tab Setelan:
@@ -96,6 +102,7 @@ fun SettingsScreen(
     modifier: Modifier,
     onRequestNotif: () -> Unit,
     isActiveTab: Boolean = true,
+    isActiveFlow: StateFlow<Boolean>? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -124,6 +131,10 @@ fun SettingsScreen(
     val tiktokSession = settings.tiktokSession
     var tiktokSessionField by remember(tiktokSession) { mutableStateOf(tiktokSession) }
     var revealSession by remember { mutableStateOf(false) }
+
+    val twitterSession = settings.twitterSession
+    var twitterSessionField by remember(twitterSession) { mutableStateOf(twitterSession) }
+    var revealTwitterSession by remember { mutableStateOf(false) }
 
     val relayUrl = settings.relayUrl
     var relayField by remember(relayUrl) { mutableStateOf(relayUrl) }
@@ -154,34 +165,39 @@ fun SettingsScreen(
     var expandAdvanced by rememberSaveable { mutableStateOf(false) }
 
     val isXiaomi = remember { android.os.Build.MANUFACTURER.lowercase() in listOf("xiaomi", "redmi", "poco") }
-    var batteryIgnored by remember {
-        mutableStateOf(
-            (context.getSystemService(Context.POWER_SERVICE) as PowerManager)
-                .isIgnoringBatteryOptimizations(context.packageName),
-        )
+    var batteryIgnored by remember { mutableStateOf(true) }
+    var hasAllFilesAccess by remember { mutableStateOf(true) }
+    var canInstallApks by remember { mutableStateOf(true) }
+
+    suspend fun refreshSystemFlags() {
+        val (bat, files, apk) = withContext(Dispatchers.IO) {
+            val b = (context.getSystemService(Context.POWER_SERVICE) as PowerManager)
+                .isIgnoringBatteryOptimizations(context.packageName)
+            val f = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R ||
+                android.os.Environment.isExternalStorageManager()
+            val a = container.updater.canRequestPackageInstalls(context)
+            Triple(b, f, a)
+        }
+        batteryIgnored = bat
+        hasAllFilesAccess = files
+        canInstallApks = apk
     }
-    var hasAllFilesAccess by remember {
-        mutableStateOf(
-            android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R ||
-                android.os.Environment.isExternalStorageManager(),
-        )
+
+    LaunchedEffect(Unit) {
+        refreshSystemFlags()
     }
-    var canInstallApks by remember {
-        mutableStateOf(container.updater.canRequestPackageInstalls(context))
-    }
+
     DisposableEffect(lifecycleOwner) {
         val obs = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_RESUME) {
-                batteryIgnored = (context.getSystemService(Context.POWER_SERVICE) as PowerManager)
-                    .isIgnoringBatteryOptimizations(context.packageName)
-                hasAllFilesAccess = android.os.Build.VERSION.SDK_INT < android.os.Build.VERSION_CODES.R ||
-                    android.os.Environment.isExternalStorageManager()
-                canInstallApks = container.updater.canRequestPackageInstalls(context)
-                if (waitingInstallPermission && canInstallApks) {
-                    waitingInstallPermission = false
-                    val cur = container.updater.state.value
-                    if (cur is AppUpdater.UpdateState.ReadyToInstall) {
-                        container.updater.launchInstaller(context, cur.apkFile)
+                scope.launch {
+                    refreshSystemFlags()
+                    if (waitingInstallPermission && canInstallApks) {
+                        waitingInstallPermission = false
+                        val cur = container.updater.state.value
+                        if (cur is AppUpdater.UpdateState.ReadyToInstall) {
+                            container.updater.launchInstaller(context, cur.apkFile)
+                        }
                     }
                 }
             }
@@ -192,15 +208,30 @@ fun SettingsScreen(
 
     // Aktifkan FLAG_SECURE saat bagian Lanjutan/Session ID dibuka atau pengguna mengaktifkan perlindungan screenshot
     val window = (context as? Activity)?.window
-    DisposableEffect(isActiveTab, expandAdvanced, revealSession, hideSettingsScreenshots) {
-        val shouldSecure = isActiveTab && hideSettingsScreenshots && (expandAdvanced || revealSession)
-        if (shouldSecure) {
-            window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        } else {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    val secureAppliedRef = remember { booleanArrayOf(false) }
+    LaunchedEffect(expandAdvanced, revealSession, revealTwitterSession, hideSettingsScreenshots, isActiveFlow, isActiveTab) {
+        val applySecure: (Boolean) -> Unit = { active ->
+            val shouldSecure = active && hideSettingsScreenshots && (expandAdvanced || revealSession || revealTwitterSession)
+            if (shouldSecure && !secureAppliedRef[0]) {
+                window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                secureAppliedRef[0] = true
+            } else if (!shouldSecure && secureAppliedRef[0]) {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                secureAppliedRef[0] = false
+            }
         }
+        if (isActiveFlow != null) {
+            isActiveFlow.collectLatest { active -> applySecure(active) }
+        } else {
+            applySecure(isActiveTab)
+        }
+    }
+    DisposableEffect(Unit) {
         onDispose {
-            window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            if (secureAppliedRef[0]) {
+                window?.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+                secureAppliedRef[0] = false
+            }
         }
     }
 
@@ -214,14 +245,18 @@ fun SettingsScreen(
         }
     }
 
-    Column(
-        modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+    LazyColumn(
+        modifier = modifier.fillMaxSize(),
+        contentPadding = PaddingValues(bottom = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        ScreenHeader("Setelan", "Cara kerja RaKeepsake", null)
+        item(key = "hdr") {
+            ScreenHeader("Setelan", "Cara kerja RaKeepsake", null)
+        }
 
         // ---- 1. KARTU MEREK & KENANGAN (dinaikkan ke atas sesuai Audit §4.7 #3) ----
-        Surface(
+        item(key = "brand") {
+            Surface(
             onClick = { showAboutDialog = true },
             color = Ra.colors.surfaceAlt,
             shape = RoundedCornerShape(20.dp),
@@ -275,6 +310,7 @@ fun SettingsScreen(
                 Icon(Icons.Outlined.Info, "Tentang RaKeepsake", tint = Ra.colors.textMuted, modifier = Modifier.size(20.dp))
             }
         }
+        }
 
         // ---- 1b. KARTU PEMBARUAN MENONJOL JIKA VERSI BARU TERSEDIA ----
         val bannerUpdateInfo = when (val st = updateState) {
@@ -284,7 +320,8 @@ fun SettingsScreen(
             else -> null
         }
         if (bannerUpdateInfo != null) {
-            Surface(
+            item(key = "update_banner") {
+                Surface(
                 onClick = { showUpdateDialog = true },
                 color = Ra.colors.sunDim,
                 shape = RoundedCornerShape(20.dp),
@@ -336,10 +373,12 @@ fun SettingsScreen(
                     }
                 }
             }
+            }
         }
 
         // ---- 2. RINGKASAN PENYIMPANAN ----
-        Surface(
+        item(key = "storage") {
+            Surface(
             color = Ra.colors.surface,
             shape = RoundedCornerShape(20.dp),
             modifier = Modifier.padding(horizontal = 16.dp).fillMaxWidth(),
@@ -402,10 +441,13 @@ fun SettingsScreen(
                 )
             }
         }
+        }
 
         // ---- 2b. PEMBARUAN APLIKASI ----
-        SectionLabel("PEMBARUAN APLIKASI")
-        SettingGroup {
+        item(key = "sec_update") {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionLabel("PEMBARUAN APLIKASI")
+                SettingGroup {
             val updateSubtitle = when (val st = updateState) {
                 is AppUpdater.UpdateState.Checking -> "Memeriksa rilis terbaru di GitHub…"
                 is AppUpdater.UpdateState.Available -> "Versi baru v${st.info.versionName} tersedia · ketuk untuk unduh"
@@ -458,10 +500,14 @@ fun SettingsScreen(
                 onToggle = { on -> scope.launch { container.settings.setAutoUpdateCheck(on) } },
             )
         }
+            }
+        }
 
         // ---- 3. PEREKAMAN & PEMANTAUAN ----
-        SectionLabel("PEREKAMAN & PEMANTAUAN")
-        SettingGroup {
+        item(key = "sec_record") {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionLabel("PEREKAMAN & PEMANTAUAN")
+                SettingGroup {
             SettingRow(
                 title = "Monitor aktif",
                 subtitle = "Cek status siaran kreator di latar belakang",
@@ -527,10 +573,14 @@ fun SettingsScreen(
                 onToggle = { on -> scope.launch { container.settings.setMaxParallel(if (on) 1 else 3) } },
             )
         }
+            }
+        }
 
         // ---- 4. UNDUHAN & PENYIMPANAN ----
-        SectionLabel("UNDUHAN & PENYIMPANAN")
-        SettingGroup {
+        item(key = "sec_download") {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionLabel("UNDUHAN & PENYIMPANAN")
+                SettingGroup {
             SettingRow(
                 title = "Hanya lewat Wi-Fi",
                 subtitle = "Tunda unduhan postingan saat memakai data seluler",
@@ -561,13 +611,21 @@ fun SettingsScreen(
                 onToggle = { on -> scope.launch { container.settings.setDeleteAfterMove(on) } },
             )
         }
+            }
+        }
 
         // ---- 4b. CLOUD (GOOGLE DRIVE) ----
-        CloudSettingsSection(container = container)
+        item(key = "sec_cloud") {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                CloudSettingsSection(container = container)
+            }
+        }
 
         // ---- 5. NOTIFIKASI & IZIN + KETAHANAN LATAR BELAKANG ----
-        SectionLabel("NOTIFIKASI & KETAHANAN")
-        SettingGroup {
+        item(key = "sec_notif") {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionLabel("NOTIFIKASI & KETAHANAN")
+                SettingGroup {
             SettingRow(
                 title = "Izin notifikasi",
                 subtitle = "Beritahu saat live mulai & unduhan selesai",
@@ -670,10 +728,14 @@ fun SettingsScreen(
                 }
             }
         }
+            }
+        }
 
         // ---- 6. LANJUTAN (Dilipat default dengan perlindungan Session ID - Audit §3.5 S1, §4.7 #1 & #2) ----
-        SectionLabel("LANJUTAN")
-        SettingGroup {
+        item(key = "sec_adv") {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                SectionLabel("LANJUTAN")
+                SettingGroup {
             Row(
                 Modifier
                     .fillMaxWidth()
@@ -715,11 +777,38 @@ fun SettingsScreen(
                     OutlinedButton(
                         onClick = {
                             scope.launch { container.settings.setTiktokSession(tiktokSessionField) }
-                            Toast.makeText(context, "Session ID disimpan dengan aman", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "Session ID TikTok disimpan dengan aman", Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
-                        Text("Simpan Session ID", color = Ra.colors.sun)
+                        Text("Simpan Session TikTok", color = Ra.colors.sun)
+                    }
+
+                    SecretField(
+                        value = twitterSessionField,
+                        onValueChange = { twitterSessionField = it },
+                        label = "X / Twitter Session ID (opsional)",
+                        placeholder = "auth_token atau auth_token=...; ct0=...",
+                        revealed = revealTwitterSession,
+                        onToggleReveal = { revealTwitterSession = !revealTwitterSession },
+                        onInfoClick = {
+                            infoPopup = "Apa itu Session ID X / Twitter?" to
+                                "Cookie sesi akun X (`auth_token` saja, atau string cookie `auth_token=...; ct0=...`) dipakai agar aplikasi bisa mengunduh foto/video dari akun privat yang sudah Anda follow dan disetujui. Ambil nilai cookie dari x.com di browser, kosongkan jika tidak diperlukan, dan jaga kerahasiaannya seperti kata sandi."
+                        },
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch { container.settings.setTwitterSession(twitterSessionField) }
+                            val msg = if (twitterSessionField.isBlank()) {
+                                "Session ID X dikosongkan"
+                            } else {
+                                "Session ID X disimpan dengan aman"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("Simpan Session X", color = Ra.colors.sun)
                     }
 
                     Row(
@@ -829,8 +918,8 @@ fun SettingsScreen(
                 }
             }
         }
-
-        Spacer(Modifier.height(12.dp))
+            }
+        }
     }
 
     // Dialog Pembaruan Aplikasi
@@ -889,7 +978,7 @@ fun SettingsScreen(
                         color = Ra.colors.textSecondary,
                     )
                     Text(
-                        "Dibuat agar kamu tak pernah lagi melewatkan momen siaran langsung, story, maupun postingan kreator favorit di SHOWROOM, IDN Live, dan TikTok.",
+                        "Dibuat agar kamu tak pernah lagi melewatkan momen siaran langsung, story, maupun postingan kreator favorit di SHOWROOM, IDN Live, TikTok, dan Twitter / X.",
                         style = MaterialTheme.typography.bodySmall,
                         color = Ra.colors.textMuted,
                     )

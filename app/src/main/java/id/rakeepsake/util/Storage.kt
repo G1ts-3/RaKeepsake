@@ -50,6 +50,7 @@ object Storage {
     ): String {
         val plat = when (platform.uppercase()) {
             "TIKTOK" -> "tt"
+            "TWITTER" -> "tw"
             "IDN" -> "idn"
             "SHOWROOM" -> "sr"
             else -> platform.lowercase().take(5)
@@ -178,9 +179,12 @@ object Storage {
 
     fun publishImage(context: Context, file: File, relativeDir: String, displayName: String): Uri? {
         val nowSec = System.currentTimeMillis() / 1000L
+        val mime = mimeFor(displayName.substringAfterLast('.')).let {
+            if (it.startsWith("image/")) it else "image/jpeg"
+        }
         val values = ContentValues().apply {
             put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
-            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            put(MediaStore.Images.Media.MIME_TYPE, mime)
             put(MediaStore.Images.Media.RELATIVE_PATH, "Pictures/$relativeDir")
             put(MediaStore.Images.Media.DATE_ADDED, nowSec)
             put(MediaStore.Images.Media.DATE_MODIFIED, nowSec)
@@ -199,7 +203,7 @@ object Storage {
                     if (c.moveToFirst()) c.getString(0) else null
                 }
                 if (!realPath.isNullOrBlank()) {
-                    MediaScannerConnection.scanFile(context, arrayOf(realPath), arrayOf("image/jpeg"), null)
+                    MediaScannerConnection.scanFile(context, arrayOf(realPath), arrayOf(mime), null)
                 }
                 resolver.notifyChange(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, null)
                 resolver.notifyChange(uri, null)

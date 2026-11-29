@@ -114,7 +114,12 @@ class MainActivity : ComponentActivity() {
             else -> null
         }?.trim()
         if (url.isNullOrBlank()) return
-        val link = if (url.contains("tiktok.com") || url.contains("showroom-live.com") || url.contains("idn.app")) {
+        val link = if (
+            url.contains("tiktok.com") ||
+            url.contains("showroom-live.com") ||
+            url.contains("idn.app") ||
+            id.rakeepsake.net.TwitterResolver.isTwitterUrl(url)
+        ) {
             url
         } else {
             // Tautan dibagikan dengan teks tambahan: cari pola URL di dalamnya.
@@ -122,7 +127,7 @@ class MainActivity : ComponentActivity() {
         }
         if (link != null) {
             startTab = 0
-            if (link.contains("tiktok.com", ignoreCase = true)) {
+            if (link.contains("tiktok.com", ignoreCase = true) || id.rakeepsake.net.TwitterResolver.isTwitterUrl(link)) {
                 pendingLink = null
                 scope.launch(Dispatchers.IO) { enqueue(link) }
             } else {
@@ -132,6 +137,33 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun enqueue(link: String) {
+        if (id.rakeepsake.net.TwitterResolver.isTwitterUrl(link)) {
+            val cleanUrl = id.rakeepsake.net.TwitterResolver.extractUrl(link)
+            val author = id.rakeepsake.net.TwitterResolver.extractAuthorHandle(cleanUrl) ?: "twitter"
+            val newPostId = "manual_tw_${System.currentTimeMillis()}"
+            container.db.posts().insert(
+                id.rakeepsake.data.Post(
+                    postId = newPostId,
+                    type = "VIDEO",
+                    caption = cleanUrl.take(200),
+                    author = author,
+                    status = "QUEUED",
+                    sourceUrl = cleanUrl,
+                ),
+            )
+            PostWatchWorker.enqueueDownload(
+                this,
+                postId = newPostId,
+                url = cleanUrl,
+                author = author,
+                caption = "",
+                type = "VIDEO",
+                audioOnly = false,
+                sourceUrl = cleanUrl,
+                platform = id.rakeepsake.data.Platform.TWITTER.name,
+            )
+            return
+        }
         val cleanUrl = id.rakeepsake.net.TiktokResolver.extractUrl(link)
         if (cleanUrl.contains("tiktok.com", ignoreCase = true)) {
             val author = id.rakeepsake.net.TiktokResolver.extractAuthorHandle(cleanUrl) ?: "tiktok"

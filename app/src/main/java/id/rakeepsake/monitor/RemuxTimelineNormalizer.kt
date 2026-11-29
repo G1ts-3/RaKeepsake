@@ -32,9 +32,15 @@ internal class RemuxTimelineNormalizer {
     private var globalBaseRawPts: Long? = null
     private var latestSharedEpoch: SharedEpoch? = null
 
-    fun nextPtsUs(trackId: Int, rawTimeUs: Long, isVideo: Boolean, stepUs: Long): Long? {
+    fun nextPtsUs(
+        trackId: Int,
+        rawTimeUs: Long,
+        isVideo: Boolean,
+        stepUs: Long,
+        hasValidPts: Boolean = rawTimeUs >= 0L,
+    ): Long? {
         val existing = tracks[trackId]
-        val effectiveRaw = if (rawTimeUs < 0L) {
+        val effectiveRaw = if (!hasValidPts) {
             if (existing == null) return null
             existing.maxSeenRaw + existing.stepUs
         } else {
@@ -52,7 +58,7 @@ internal class RemuxTimelineNormalizer {
                 firstRawPts = effectiveRaw,
                 maxSeenRaw = effectiveRaw,
                 segmentOffsetUs = initialOffset,
-                segmentFloorUs = initialOffset,
+                segmentFloorUs = if (isVideo) 0L else initialOffset,
                 lastEmittedAudioUs = if (!isVideo) initialOffset else -1L,
             )
             if (isVideo) state.recentVideoPts.addLast(initialOffset)

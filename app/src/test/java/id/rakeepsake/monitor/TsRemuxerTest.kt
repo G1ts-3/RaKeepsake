@@ -127,4 +127,60 @@ class TsRemuxerTest {
         assertEquals(5_040_000L, afterReconnect)
         assertEquals(5_080_000L, normalizer.nextPtsUs(0, 40_000L, isVideo = true, stepUs = 40_000L))
     }
+
+    @Test
+    fun normalizer_handlesFlvSignedNegativeInitialPts() {
+        val normalizer = RemuxTimelineNormalizer()
+        val f0 = normalizer.nextPtsUs(0, 0L, isVideo = true, stepUs = 40_000L, hasValidPts = true)!!
+        val f1P = normalizer.nextPtsUs(0, 120_000L, isVideo = true, stepUs = 40_000L, hasValidPts = true)!!
+        val f2B = normalizer.nextPtsUs(0, -40_000L, isVideo = true, stepUs = 40_000L, hasValidPts = true)!!
+        assertEquals(0L, f0)
+        assertEquals(120_000L, f1P)
+        // B-frame open-GOP di-clamp aman ke depan I-frame (1_000L < P 120_000L), bukan dianggap missing PTS -> 160_000L
+        assertEquals(1_000L, f2B)
+    }
+
+    @Test
+    fun repairer_detectsCrushedV024SamplesVsHealthySamples() {
+        // Pola v0.2.4: I(0), P(160.7), B(160.8), B(160.9), B(161.0), P(320.7), B(320.8)...
+        val crushed = mutableListOf(0L)
+        for (g in 1..6) {
+            val base = g * 160_000L
+            crushed.add(base)
+            crushed.add(base + 100L)
+            crushed.add(base + 200L)
+            crushed.add(base + 300L)
+        }
+        assertTrue(Mp4BFrameRepairer.needsRepairFromSampleTimes(crushed))
+
+        // Pola sehat v0.2.5: I(0), P(160), B(40), B(80), B(120), P(320), B(200)...
+        val healthy = listOf(0L, 160_000L, 40_000L, 80_000L, 120_000L, 320_000L, 200_000L, 240_000L, 280_000L, 480_000L, 360_000L, 400_000L, 440_000L)
+        assertEquals(false, Mp4BFrameRepairer.needsRepairFromSampleTimes(healthy))
+    }
+
+    @Test
+    fun repairer_reconstructsBFrameTimestampsFromPoc() {
+        val rawPts = listOf(
+            0L,
+            160_000L, 160_100L, 160_200L, 160_300L,
+            320_000L, 320_100L, 320_200L, 320_300L,
+        )
+        val slices = listOf(
+            Mp4BFrameRepairer.ParsedSliceInfo(5, 3, 2, 0),  // I
+            Mp4BFrameRepairer.ParsedSliceInfo(1, 2, 0, 8),  // P
+            Mp4BFrameRepairer.ParsedSliceInfo(1, 0, 1, 2),  // B
+            Mp4BFrameRepairer.ParsedSliceInfo(1, 0, 1, 4),  // B
+            Mp4BFrameRepairer.ParsedSliceInfo(1, 0, 1, 6),  // B
+            Mp4BFrameRepairer.ParsedSliceInfo(1, 2, 0, 16), // P
+            Mp4BFrameRepairer.ParsedSliceInfo(1, 0, 1, 10), // B
+            Mp4BFrameRepairer.ParsedSliceInfo(1, 0, 1, 12), // B
+            Mp4BFrameRepairer.ParsedSliceInfo(1, 0, 1, 14), // B
+        )
+
+        val fixed = Mp4BFrameRepairer.reconstructTimestamps(rawPts, slices)
+        assertEquals(
+            listOf(0L, 160_000L, 40_000L, 80_000L, 120_000L, 320_000L, 200_000L, 240_000L, 280_000L),
+            fixed.toList(),
+        )
+    }
 }

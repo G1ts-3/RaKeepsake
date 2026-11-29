@@ -40,20 +40,33 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             container: AppContainer,
             account: Account,
             sessionCookie: String? = null,
+            twitterCookie: String? = null,
         ): Int {
-            if (account.platform != Platform.TIKTOK.name) return 0
-            val cookie = sessionCookie ?: runCatching { container.settings.tiktokSession.first() }.getOrNull()
-            val downloadAudioAlso = runCatching { container.settings.audioOnly.first() }.getOrDefault(false)
-            android.util.Log.d("RaPostWatch", "Memeriksa akun: ${account.handle}")
-            val posts = PlatformApi.tiktokRecentPosts(account.handle, limit = 12, cookie = cookie)
-            android.util.Log.d("RaPostWatch", "Akun ${account.handle} dapat ${posts.size} post/story")
+            val isTwitter = account.platform == Platform.TWITTER.name
+            if (!isTwitter && account.platform != Platform.TIKTOK.name) return 0
+            val cookie = if (!isTwitter) {
+                sessionCookie ?: runCatching { container.settings.tiktokSession.first() }.getOrNull()
+            } else null
+            val twCookie = if (isTwitter) {
+                twitterCookie ?: runCatching { container.settings.twitterSession.first() }.getOrNull()
+            } else null
+            val downloadAudioAlso = if (!isTwitter) {
+                runCatching { container.settings.audioOnly.first() }.getOrDefault(false)
+            } else false
+            android.util.Log.d("RaPostWatch", "Memeriksa akun (${account.platform}): ${account.handle}")
+            val posts = if (isTwitter) {
+                PlatformApi.twitterRecentPosts(account.handle, limit = 12, sessionCookie = twCookie)
+            } else {
+                PlatformApi.tiktokRecentPosts(account.handle, limit = 12, cookie = cookie)
+            }
+            android.util.Log.d("RaPostWatch", "Akun ${account.handle} dapat ${posts.size} item")
             if (posts.isEmpty()) return 0
 
             var newCount = 0
             val newest = posts.maxByOrNull { it.createdAt } ?: return 0
             val now = System.currentTimeMillis()
             for (ref in posts) {
-                val postId = "tt_${account.handle}_${ref.id}"
+                val postId = if (isTwitter) "tw_${account.handle}_${ref.id}" else "tt_${account.handle}_${ref.id}"
                 val exists = container.db.posts().byPostId(postId)
                 android.util.Log.d("RaPostWatch", "Post $postId exists=${exists != null} status=${exists?.status} isStory=${ref.isStory} createdAt=${ref.createdAt}")
                 if (exists == null) {
@@ -66,12 +79,20 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                         continue
                     }
 
-                    val type = if (ref.isStory) "STORY" else if (ref.isPhoto) "PHOTO" else "VIDEO"
+                    val hasVideoMedia = ref.mediaUrls.any {
+                        !it.contains("pbs.twimg.com", ignoreCase = true) &&
+                            (it.contains(".mp4", ignoreCase = true) || it.contains("video.twimg.com", ignoreCase = true))
+                    }
+                    val type = when {
+                        ref.isStory -> "STORY"
+                        ref.isPhoto && !hasVideoMedia -> "PHOTO"
+                        else -> "VIDEO"
+                    }
                     val caption = ref.caption.ifBlank { if (ref.isStory) "Story @${account.handle}" else "Postingan @${account.handle}" }
-                    val sourcePageUrl = if (ref.isStory) {
-                        "https://www.tiktok.com/@${account.handle}/story/${ref.id}"
-                    } else {
-                        "https://www.tiktok.com/@${account.handle}/video/${ref.id}"
+                    val sourcePageUrl = when {
+                        isTwitter -> "https://x.com/${account.handle}/status/${ref.id}"
+                        ref.isStory -> "https://www.tiktok.com/@${account.handle}/story/${ref.id}"
+                        else -> "https://www.tiktok.com/@${account.handle}/video/${ref.id}"
                     }
                     container.db.posts().insert(
                         Post(
@@ -90,7 +111,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                     } else {
                         sourcePageUrl
                     }
-                    val ext = if (ref.isPhoto) "jpg" else "mp4"
+                    val ext = if (type == "PHOTO") "jpg" else "mp4"
                     android.util.Log.d("RaPostWatch", "Enqueue download untuk $postId url: $downloadUrl")
                     enqueueDownload(
                         context,
@@ -105,6 +126,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                         audioOnly = downloadAudioAlso,
                         mediaCookies = ref.mediaCookies,
                         sourceUrl = sourcePageUrl,
+                        platform = account.platform,
                     )
                     newCount++
                 }
@@ -115,17 +137,18 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
 
         suspend fun checkAccounts(context: Context, container: AppContainer) = coroutineScope {
             val sessionCookie = runCatching { container.settings.tiktokSession.first() }.getOrNull()
+            val twCookie = runCatching { container.settings.twitterSession.first() }.getOrNull()
             android.util.Log.d("RaPostWatch", "checkAccounts dipanggil. Sesi cookie: ${sessionCookie?.take(8)}...")
             val accounts = container.db.accounts().allOnce()
-                .filter { it.platform == Platform.TIKTOK.name && it.watchPosts }
-            android.util.Log.d("RaPostWatch", "Jumlah akun TikTok watchPosts: ${accounts.size}")
+                .filter { it.watchPosts && (it.platform == Platform.TIKTOK.name || it.platform == Platform.TWITTER.name) }
+            android.util.Log.d("RaPostWatch", "Jumlah akun watchPosts: ${accounts.size}")
 
             val semaphore = Semaphore(3)
             val jobs = accounts.map { account ->
                 async(Dispatchers.IO) {
                     semaphore.withPermit {
                         try {
-                            checkSingleAccount(context, container, account, sessionCookie)
+                            checkSingleAccount(context, container, account, sessionCookie, twCookie)
                         } catch (e: Exception) {
                             android.util.Log.w("RaPostWatch", "Gagal cek akun ${account.handle}: ${e.message}", e)
                             0
@@ -148,6 +171,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             audioOnly: Boolean = false,
             mediaCookies: String? = null,
             sourceUrl: String = "",
+            platform: String = Platform.TIKTOK.name,
         ) {
             val data = Data.Builder()
                 .putString(DownloadWorker.KEY_POST_ID, postId)
@@ -157,6 +181,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 .putLong(DownloadWorker.KEY_ACCOUNT_ID, accountId)
                 .putString(DownloadWorker.KEY_TYPE, type)
                 .putString(DownloadWorker.KEY_EXT, ext)
+                .putString(DownloadWorker.KEY_PLATFORM, platform)
                 .apply {
                     audioUrl?.let { putString(DownloadWorker.KEY_AUDIO_URL, it) }
                     putBoolean(DownloadWorker.KEY_AUDIO_ONLY, audioOnly)

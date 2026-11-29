@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -52,6 +53,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 enum class Platform(val label: String, val hint: String) {
     TIKTOK("TikTok", "username (mis. johndoe)"),
+    TWITTER("Twitter / X", "username (mis. officialJKT48)"),
     SHOWROOM("SHOWROOM", "room_url_key dari profil (mis. name.of.room)"),
     IDN("IDN Live", "slug live (mis. username)");
 }
@@ -121,7 +123,7 @@ interface AccountDao {
     @Query("UPDATE accounts SET recordLive = :recordLive WHERE id IN (:ids)")
     suspend fun setRecordLiveBulk(ids: List<Long>, recordLive: Boolean)
 
-    @Query("UPDATE accounts SET watchPosts = :watchPosts WHERE id IN (:ids) AND platform = 'TIKTOK'")
+    @Query("UPDATE accounts SET watchPosts = :watchPosts WHERE id IN (:ids) AND platform IN ('TIKTOK', 'TWITTER')")
     suspend fun setWatchPostsBulk(ids: List<Long>, watchPosts: Boolean)
 
     @Query("SELECT * FROM accounts WHERE id = :id")
@@ -319,14 +321,20 @@ class AppContainer(context: Context) {
     private val _totalBytes = MutableStateFlow(0L)
     val totalBytes: StateFlow<Long> = _totalBytes.asStateFlow()
 
+    private data class AvatarSyncAttempt(val atMs: Long, val succeeded: Boolean)
+
     private val refreshRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
     private val avatarSyncMutex = Mutex()
-    private val avatarCooldownAt = ConcurrentHashMap<Long, Long>()
+    private val avatarAttempts = ConcurrentHashMap<Long, AvatarSyncAttempt>()
 
     init {
         ioScope.launch {
             kotlinx.coroutines.delay(250L)
             reloadLibraryNow()
+        }
+        ioScope.launch {
+            delay(1500L)
+            syncAvatarsInternal()
         }
         ioScope.launch {
             refreshRequests.debounce(350L).collect {
@@ -361,27 +369,35 @@ class AppContainer(context: Context) {
                 val nowMs = System.currentTimeMillis()
                 val nowSec = nowMs / 1000L
                 val accounts = db.accounts().allOnce()
+                val twitterCookie = runCatching { settings.twitterSession.first() }.getOrNull()
                 var fetched = 0
                 for (acc in accounts) {
                     val forced = acc.id in forceAccountIds
                     val stale = PlatformApi.isAvatarUrlExpiredOrBlank(acc.avatarUrl, nowSec)
                     if (!forced && !stale) continue
-                    val lastAttempt = avatarCooldownAt[acc.id] ?: 0L
-                    if (nowMs - lastAttempt < 10 * 60_000L) continue
-                    avatarCooldownAt[acc.id] = nowMs
+                    val last = avatarAttempts[acc.id]
+                    val minIntervalMs = when {
+                        forced -> 15_000L
+                        last?.succeeded == true -> 10 * 60_000L
+                        else -> 30_000L
+                    }
+                    if (last != null && nowMs - last.atMs < minIntervalMs) continue
+                    if (fetched > 0) delay(200L)
 
-                    runCatching {
-                        PlatformApi.fetchAccountAvatar(acc.platform, acc.handle)
-                    }.onSuccess { freshAvatar ->
-                        if (!freshAvatar.isNullOrBlank() && freshAvatar != acc.avatarUrl) {
-                            db.accounts().setAvatarUrl(acc.id, freshAvatar)
-                            android.util.Log.i("AppContainer", "Avatar diperbarui untuk @${acc.handle}")
-                        }
+                    val freshAvatar = runCatching {
+                        PlatformApi.fetchAccountAvatar(acc.platform, acc.handle, twitterCookie = twitterCookie)
                     }.onFailure { t ->
                         android.util.Log.w("AppContainer", "Gagal ambil avatar @${acc.handle}: ${t.message}")
+                    }.getOrNull()
+
+                    val validFresh = !freshAvatar.isNullOrBlank() &&
+                        !PlatformApi.isAvatarUrlExpiredOrBlank(freshAvatar, System.currentTimeMillis() / 1000L)
+                    avatarAttempts[acc.id] = AvatarSyncAttempt(System.currentTimeMillis(), validFresh)
+                    if (!freshAvatar.isNullOrBlank() && freshAvatar != acc.avatarUrl) {
+                        db.accounts().setAvatarUrl(acc.id, freshAvatar)
+                        android.util.Log.i("AppContainer", "Avatar diperbarui untuk @${acc.handle}")
                     }
                     fetched++
-                    if (fetched > 0) delay(150L)
                 }
             }.onFailure { e ->
                 android.util.Log.w("AppContainer", "Sinkronisasi avatar gagal: ${e.message}")

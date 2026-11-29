@@ -26,6 +26,7 @@ object RosterTransfer {
         val showroomKey: String = "",
         val idnUser: String = "",
         val tiktokUser: String = "",
+        val twitterUser: String = "",
     )
 
     /**
@@ -91,6 +92,7 @@ object RosterTransfer {
                     var sr = m.str("media_showroom").trim()
                     var idn = m.str("media_idn").trim()
                     var tt = m.str("media_tiktok").trim()
+                    var tw = m.str("media_twitter").trim()
 
                     // Periksa nested object "platform" jika ada
                     val p = m["platform"] as? JsonObject
@@ -98,15 +100,17 @@ object RosterTransfer {
                         if (sr.isBlank()) sr = p.str("Showroom_user").ifBlank { p.str("media_showroom") }.trim()
                         if (idn.isBlank()) idn = p.str("IDN_user").ifBlank { p.str("media_idn") }.trim()
                         if (tt.isBlank()) tt = p.str("TikTok_user").ifBlank { p.str("tiktok_user").ifBlank { p.str("media_tiktok") } }.trim()
+                        if (tw.isBlank()) tw = p.str("Twitter_user").ifBlank { p.str("twitter_user").ifBlank { p.str("X_user").ifBlank { p.str("media_twitter") } } }.trim()
                     }
 
                     if (sr.contains("/")) sr = sr.substringAfterLast("/").substringAfterLast("=")
                     if (sr.contains("?")) sr = sr.substringBefore("?")
                     idn = idn.removePrefix("@")
                     tt = tt.removePrefix("@")
+                    tw = tw.removePrefix("@")
 
-                    if (sr.isNotBlank() || idn.isNotBlank() || tt.isNotBlank()) {
-                        list.add(MemberEntry(name, fullName, sr, idn, tt))
+                    if (sr.isNotBlank() || idn.isNotBlank() || tt.isNotBlank() || tw.isNotBlank()) {
+                        list.add(MemberEntry(name, fullName, sr, idn, tt, tw))
                     }
                 }
             } else if (parsed is JsonArray) {
@@ -122,6 +126,7 @@ object RosterTransfer {
                         var idn = item.str("idn_username").trim().removePrefix("@")
                         var sr = ""
                         var tt = ""
+                        var tw = ""
                         val socials = item["socials"] as? JsonArray
                         if (socials != null) {
                             for (el in socials) {
@@ -131,6 +136,10 @@ object RosterTransfer {
                                 when {
                                     title.contains("tiktok") && tt.isBlank() -> {
                                         tt = Regex("tiktok\\.com/@([^/?#]+)", RegexOption.IGNORE_CASE)
+                                            .find(surl)?.groupValues?.getOrNull(1)?.trim().orEmpty()
+                                    }
+                                    (title.contains("twitter") || title == "x") && tw.isBlank() -> {
+                                        tw = Regex("(?:x|twitter)\\.com/@?([A-Za-z0-9_]+)", RegexOption.IGNORE_CASE)
                                             .find(surl)?.groupValues?.getOrNull(1)?.trim().orEmpty()
                                     }
                                     title.contains("showroom") && sr.isBlank() -> {
@@ -144,8 +153,8 @@ object RosterTransfer {
                                 }
                             }
                         }
-                        if (sr.isNotBlank() || idn.isNotBlank() || tt.isNotBlank()) {
-                            list.add(MemberEntry(nick, fullName.ifBlank { nick }, sr, idn, tt))
+                        if (sr.isNotBlank() || idn.isNotBlank() || tt.isNotBlank() || tw.isNotBlank()) {
+                            list.add(MemberEntry(nick, fullName.ifBlank { nick }, sr, idn, tt, tw))
                         }
                     } else {
                         val name = item.str("displayName").ifBlank { item.str("handle", "Akun ${i + 1}") }
@@ -153,6 +162,7 @@ object RosterTransfer {
                         val handle = item.str("handle").trim().removePrefix("@")
                         when (platform) {
                             "TIKTOK" -> list.add(MemberEntry(name = name, tiktokUser = handle))
+                            "TWITTER", "X" -> list.add(MemberEntry(name = name, twitterUser = handle))
                             "SHOWROOM" -> list.add(MemberEntry(name = name, showroomKey = handle))
                             "IDN" -> list.add(MemberEntry(name = name, idnUser = handle))
                         }
@@ -178,6 +188,17 @@ object RosterTransfer {
                         handle = m.tiktokUser,
                         displayName = displayName,
                         recordLive = true,
+                        watchPosts = true,
+                    )
+                )
+            }
+            if (m.twitterUser.isNotBlank()) {
+                out.add(
+                    Account(
+                        platform = Platform.TWITTER.name,
+                        handle = m.twitterUser,
+                        displayName = displayName,
+                        recordLive = false,
                         watchPosts = true,
                     )
                 )
@@ -237,15 +258,18 @@ object RosterTransfer {
                                 put("nama_panggilan", displayName)
                                 put("nama_lengkap", displayName)
                                 val tt = accs.firstOrNull { it.platform.equals("TIKTOK", true) }?.handle
+                                val tw = accs.firstOrNull { it.platform.equals("TWITTER", true) }?.handle
                                 val sr = accs.firstOrNull { it.platform.equals("SHOWROOM", true) }?.handle
                                 val idn = accs.firstOrNull { it.platform.equals("IDN", true) }?.handle
                                 tt?.let { put("media_tiktok", it) }
+                                tw?.let { put("media_twitter", it) }
                                 sr?.let { put("media_showroom", it) }
                                 idn?.let { put("media_idn", it) }
                                 put(
                                     "platform",
                                     buildJsonObject {
                                         tt?.let { put("TikTok_user", it) }
+                                        tw?.let { put("Twitter_user", it) }
                                         sr?.let { put("Showroom_user", it) }
                                         idn?.let { put("IDN_user", it) }
                                     },

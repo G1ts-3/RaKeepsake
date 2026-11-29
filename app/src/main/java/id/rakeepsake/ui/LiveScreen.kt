@@ -49,8 +49,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -69,9 +69,12 @@ import id.rakeepsake.data.AppContainer
 import id.rakeepsake.data.Platform
 import id.rakeepsake.monitor.LiveMonitorService
 import id.rakeepsake.monitor.LiveStateHolder
+import id.rakeepsake.net.PlatformApi
 import id.rakeepsake.util.Humanizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 
 /**
@@ -85,6 +88,7 @@ fun LiveScreen(
     container: AppContainer,
     modifier: Modifier,
     isActiveTab: Boolean = true,
+    isActiveFlow: StateFlow<Boolean>? = null,
     onNavigateToAccounts: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
@@ -95,17 +99,46 @@ fun LiveScreen(
     val settings by container.settingsFlow.collectAsState()
     val monitorWanted = settings.monitorWanted
 
+    val pendingAvatarIds = remember(accounts) {
+        accounts.filter { PlatformApi.isAvatarUrlExpiredOrBlank(it.avatarUrl) }.map { it.id }
+    }
+    LaunchedEffect(pendingAvatarIds) {
+        if (pendingAvatarIds.isNotEmpty()) {
+            container.syncAvatarsAsync(pendingAvatarIds.toSet())
+        }
+    }
+
     var platformFilter by rememberSaveable { mutableStateOf("Semua") }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
 
-    // Refresh UI 1 dtk bila sedang merekam di tab aktif; saat idle cukup tiap 30 dtk agar frame idle 0% jank
-    val tick by produceState(System.currentTimeMillis(), isActiveTab) {
-        if (isActiveTab) {
+    // Perbarui UI hanya saat status rekaman/live berubah atau sedang aktif merekam (0 rekomposisi saat idle/pindah tab)
+    var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(isActiveFlow, isActiveTab) {
+        var lastRecSize = LiveStateHolder.recording.size
+        var lastLiveSize = LiveStateHolder.liveNow.size
+        var lastBytes = if (lastRecSize > 0) LiveStateHolder.recording.values.sumOf { it.sizeBytes } else 0L
+        suspend fun pollActiveLoop() {
             while (true) {
-                delay(if (LiveStateHolder.recording.isNotEmpty()) 1000L else 30_000L)
-                value = System.currentTimeMillis()
+                val recSize = LiveStateHolder.recording.size
+                val liveSize = LiveStateHolder.liveNow.size
+                val bytes = if (recSize > 0) LiveStateHolder.recording.values.sumOf { it.sizeBytes } else 0L
+                val isRec = recSize > 0
+                if (isRec || recSize != lastRecSize || liveSize != lastLiveSize || bytes != lastBytes) {
+                    lastRecSize = recSize
+                    lastLiveSize = liveSize
+                    lastBytes = bytes
+                    tick = System.currentTimeMillis()
+                }
+                delay(if (isRec) 1000L else 1500L)
             }
+        }
+        if (isActiveFlow != null) {
+            isActiveFlow.collectLatest { active ->
+                if (active) pollActiveLoop()
+            }
+        } else if (isActiveTab) {
+            pollActiveLoop()
         }
     }
 
@@ -121,12 +154,15 @@ fun LiveScreen(
         prevLiveSignature = curTotal
     }
 
-    val tiktokCount = remember(accounts) { accounts.count { it.platform == Platform.TIKTOK.name } }
-    val srCount = remember(accounts) { accounts.count { it.platform == Platform.SHOWROOM.name } }
-    val idnCount = remember(accounts) { accounts.count { it.platform == Platform.IDN.name } }
+    val liveEligibleAccounts = remember(accounts) {
+        accounts.filter { it.platform != Platform.TWITTER.name }
+    }
+    val tiktokCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.TIKTOK.name } }
+    val srCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.SHOWROOM.name } }
+    val idnCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.IDN.name } }
 
-    val filtered = remember(accounts, platformFilter, searchQuery) {
-        accounts.filter { account ->
+    val filtered = remember(liveEligibleAccounts, platformFilter, searchQuery) {
+        liveEligibleAccounts.filter { account ->
             val matchPlatform = when (platformFilter) {
                 "TikTok" -> account.platform == Platform.TIKTOK.name
                 "SHOWROOM" -> account.platform == Platform.SHOWROOM.name
@@ -160,7 +196,7 @@ fun LiveScreen(
         val subtitle = when {
             activeHeaderCount > 0 -> "$activeHeaderCount live sekarang · $recordingCount direkam"
             monitorWanted -> buildString {
-                append("${accounts.size} dipantau")
+                append("${liveEligibleAccounts.size} dipantau")
                 if (tiktokCount > 0) append(" · $tiktokCount TikTok")
                 if (srCount > 0) append(" · $srCount SR")
                 if (idnCount > 0) append(" · $idnCount IDN")
@@ -222,7 +258,7 @@ fun LiveScreen(
 
         ScrollCollapsibleBody(
             canCollapse = { hdrPx -> filtered.isNotEmpty() && listState.hasRealOverflow(hdrPx) },
-            resetKey = listOf(platformFilter, searchQuery, accounts.size, monitorWanted),
+            resetKey = listOf(platformFilter, searchQuery, liveEligibleAccounts.size, monitorWanted),
             onAutoResetScroll = {
                 if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
                     listState.animateScrollToItem(0)
@@ -264,7 +300,7 @@ fun LiveScreen(
                             .padding(horizontal = 16.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        RaChip("Semua (${accounts.size})", platformFilter == "Semua") { platformFilter = "Semua" }
+                        RaChip("Semua (${liveEligibleAccounts.size})", platformFilter == "Semua") { platformFilter = "Semua" }
                         RaChip("TikTok ($tiktokCount)", platformFilter == "TikTok") { platformFilter = "TikTok" }
                         RaChip("SHOWROOM ($srCount)", platformFilter == "SHOWROOM") { platformFilter = "SHOWROOM" }
                         RaChip("IDN ($idnCount)", platformFilter == "IDN") { platformFilter = "IDN" }
@@ -275,7 +311,7 @@ fun LiveScreen(
         ) { bottomPadding ->
             if (filtered.isEmpty()) {
                 Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) {
-                    if (accounts.isEmpty()) {
+                    if (liveEligibleAccounts.isEmpty()) {
                         EmptyState(
                             message = "Belum ada akun yang dipantau.\nTambahkan kreator favoritmu untuk rekam live otomatis.",
                             actionLabel = if (onNavigateToAccounts != null) "Tambah Akun" else null,

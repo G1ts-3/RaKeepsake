@@ -24,7 +24,7 @@ object Humanizer {
     )
 
     private val STD_REGEX = Regex(
-        "^(tt|idn|sr)_(live|story|post)_(.+?)_(minggu|senin|selasa|rabu|kamis|jumat|sabtu)_(\\d{2}-\\d{2}-\\d{4})(?:_(.+))?$",
+        "^(tt|tw|idn|sr)_(live|story|post)_(.+?)_(minggu|senin|selasa|rabu|kamis|jumat|sabtu)_(\\d{2}-\\d{2}-\\d{4})(?:_(.+))?$",
         RegexOption.IGNORE_CASE,
     )
     private val DUP_PAREN_REGEX = Regex("\\((\\d+)\\)$")
@@ -58,9 +58,10 @@ object Humanizer {
 
             val platformLabel = when (platCode) {
                 "tt" -> "TikTok"
+                "tw" -> "Twitter / X"
                 "sr" -> "SHOWROOM"
                 "idn" -> "IDN Live"
-                else -> "TikTok"
+                else -> "Lainnya"
             }
 
             val acc = accountByHandle[handle.lowercase()]

@@ -208,8 +208,9 @@ class LiveMonitorService : LifecycleService() {
                 }
             }
 
-            // Periksa seluruh akun yang belum aktif direkam
+            // Periksa seluruh akun live yang belum aktif direkam (Twitter hanya dipantau postingannya)
             val toCheck = accounts.filter { account ->
+                if (account.platform == Platform.TWITTER.name) return@filter false
                 val key = "${account.platform}:${account.handle}"
                 if (active.containsKey(account.id)) return@filter false
                 val cooldownEnd = seen[key] ?: 0

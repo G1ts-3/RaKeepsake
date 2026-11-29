@@ -1,5 +1,8 @@
 package id.rakeepsake.net
 
+import id.rakeepsake.data.Platform
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -81,5 +84,89 @@ class PlatformApiTest {
         assertFalse(PlatformApi.isAvatarUrlExpiredOrBlank("https://p16.tiktokcdn.com/a.jpg?x-expires=1795867200&sig=abc", now))
         // URL tanpa parameter x-expires (mis. SHOWROOM/IDN)
         assertFalse(PlatformApi.isAvatarUrlExpiredOrBlank("https://cdn.idn.media/avatar.webp?v=123", now))
+    }
+
+    @Test
+    fun parseTikTokOpenGraphFromHtml_extractsUnescapedAvatarAndStripsSuffix() {
+        val html = """
+            <html><head>
+            <meta property="al:android:url" content="snssdk1180://user/profile/7677434484019381268?ug_medium=card&amp;refer=facebook"/>
+            <meta property="og:url" content="https://www.tiktok.com/@num.1baddie"/>
+            <meta property="og:image" content="https://p16-common-sign.tiktokcdn.com/tos-alisg-avt-0068/abc~720.jpeg?x-expires=1795953600&amp;x-signature=sig%3D"/>
+            <meta property="og:title" content="CRACKINSHIT on TikTok"/>
+            </head></html>
+        """.trimIndent()
+
+        val prof = PlatformApi.parseTikTokOpenGraphFromHtml(html, "Num.1Baddie")
+        assertNotNull(prof)
+        assertEquals("num.1baddie", prof!!.uniqueId)
+        assertEquals("CRACKINSHIT", prof.nickname)
+        assertEquals("7677434484019381268", prof.userId)
+        assertEquals(
+            "https://p16-common-sign.tiktokcdn.com/tos-alisg-avt-0068/abc~720.jpeg?x-expires=1795953600&x-signature=sig%3D",
+            prof.avatarUrl,
+        )
+
+        val reversedAttrHtml = """
+            <meta content="https://p16-common-sign.tiktokcdn.com/avt.jpeg?x=1&amp;y=2" property="og:image"/>
+            <meta content="Bella di TikTok" property="og:title"/>
+            <meta content="https://www.tiktok.com/@bella" property="og:url"/>
+        """.trimIndent()
+        val rev = PlatformApi.parseTikTokOpenGraphFromHtml(reversedAttrHtml, "bella")
+        assertNotNull(rev)
+        assertEquals("Bella", rev!!.nickname)
+        assertEquals("https://p16-common-sign.tiktokcdn.com/avt.jpeg?x=1&y=2", rev.avatarUrl)
+    }
+
+    @Test
+    fun parseTikTokOpenGraphFromHtml_rejectsGenericPlaceholdersAndMismatchedHandles() {
+        val placeholderHtml = """
+            <html><head>
+            <meta property="al:android:url" content="snssdk1180://feed?ug_medium=card&amp;refer=facebook"/>
+            <meta property="og:url" content="https://www.tiktok.com/@missing_user"/>
+            <meta property="og:image" content="https://lf16-tiktok-common.ibytedtos.com/obj/tiktok-web-common-sg/poster-square.png"/>
+            <meta property="og:title" content="Visit TikTok to discover profiles!"/>
+            </head></html>
+        """.trimIndent()
+        assertNull(PlatformApi.parseTikTokOpenGraphFromHtml(placeholderHtml, "missing_user"))
+
+        val wrongHandleHtml = """
+            <meta property="og:url" content="https://www.tiktok.com/@someone_else"/>
+            <meta property="og:image" content="https://p16-common-sign.tiktokcdn.com/avt.jpeg"/>
+            <meta property="og:title" content="Someone on TikTok"/>
+        """.trimIndent()
+        assertNull(PlatformApi.parseTikTokOpenGraphFromHtml(wrongHandleHtml, "target_user"))
+    }
+
+    @Test
+    fun extractAvatarUrl_prefersDecodableFormatOverHeicOrAvif() {
+        val jsonObj = Json.parseToJsonElement(
+            """
+            {
+              "avatarLarger": "https://p16-sign.tiktokcdn.com/avt~1080.heic?x=1",
+              "avatarMedium": {
+                "url_list": [
+                  "https://p16-sign.tiktokcdn.com/avt~720.avif?x=1",
+                  "https://p16-sign.tiktokcdn.com/avt~720.jpeg?x=1"
+                ]
+              },
+              "avatar_thumb": "https://p16-sign.tiktokcdn.com/avt~100.webp?x=1"
+            }
+            """.trimIndent(),
+        ).jsonObject
+
+        assertEquals(
+            "https://p16-sign.tiktokcdn.com/avt~720.jpeg?x=1",
+            PlatformApi.extractAvatarUrl(jsonObj),
+        )
+    }
+
+    @Test
+    fun detectPlatformHint_identifiesTwitterAndTiktokWithoutStealingPlainHandles() {
+        assertEquals(Platform.TWITTER, PlatformApi.detectPlatformHint("https://x.com/officialJKT48"))
+        assertEquals(Platform.TWITTER, PlatformApi.detectPlatformHint("https://twitter.com/Delynn_JKT48/status/123"))
+        assertEquals(Platform.TWITTER, PlatformApi.detectPlatformHint("https://t.co/xyz"))
+        assertEquals(Platform.TIKTOK, PlatformApi.detectPlatformHint("https://www.tiktok.com/@freyajkt48"))
+        assertNull(PlatformApi.detectPlatformHint("@officialJKT48"))
     }
 }

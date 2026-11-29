@@ -91,13 +91,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -134,14 +136,18 @@ import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.data.Account
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.monitor.LiveStateHolder
+import id.rakeepsake.monitor.Mp4BFrameRepairer
 import id.rakeepsake.util.Humanizer
 import id.rakeepsake.util.MediaType
 import id.rakeepsake.util.Storage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -167,18 +173,36 @@ fun LibraryScreen(
     modifier: Modifier,
     snackbarHostState: SnackbarHostState? = null,
     isActiveTab: Boolean = true,
+    isActiveFlow: StateFlow<Boolean>? = null,
     onOpenMedia: ((Storage.LibEntry, String) -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
 
-    val recTick by produceState(System.currentTimeMillis(), isActiveTab) {
-        if (isActiveTab) {
+    var recTick by remember { mutableLongStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(isActiveFlow, isActiveTab) {
+        var lastRecSize = LiveStateHolder.recording.size
+        var lastBytes = if (lastRecSize > 0) LiveStateHolder.recording.values.sumOf { it.sizeBytes } else 0L
+        suspend fun pollRecLoop() {
             while (true) {
-                delay(if (LiveStateHolder.recording.isNotEmpty()) 1000L else 5000L)
-                value = System.currentTimeMillis()
+                val recSize = LiveStateHolder.recording.size
+                val bytes = if (recSize > 0) LiveStateHolder.recording.values.sumOf { it.sizeBytes } else 0L
+                val isRec = recSize > 0
+                if (isRec || recSize != lastRecSize || bytes != lastBytes) {
+                    lastRecSize = recSize
+                    lastBytes = bytes
+                    recTick = System.currentTimeMillis()
+                }
+                delay(if (isRec) 1000L else 1500L)
             }
+        }
+        if (isActiveFlow != null) {
+            isActiveFlow.collectLatest { active ->
+                if (active) pollRecLoop()
+            }
+        } else if (isActiveTab) {
+            pollRecLoop()
         }
     }
     val activeRecordings = remember(recTick, LiveStateHolder.recording.size) {
@@ -199,7 +223,8 @@ fun LibraryScreen(
     val selectedUris = remember { mutableStateListOf<String>() }
     val multiSelectActive = selectedUris.isNotEmpty()
     if (multiSelectActive) {
-        BackHandler { selectedUris.clear() }
+        val activeForBack by if (isActiveFlow != null) isActiveFlow.collectAsState() else rememberUpdatedState(isActiveTab)
+        BackHandler(enabled = activeForBack) { selectedUris.clear() }
     }
 
     val accounts by container.accountsFlow.collectAsState()
@@ -1472,6 +1497,7 @@ internal fun FullScreenMediaViewer(
     entry: Storage.LibEntry,
     humanTitle: String,
     onDismiss: () -> Unit,
+    onRepaired: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
@@ -1572,103 +1598,163 @@ internal fun FullScreenMediaViewer(
                 }
             }
             else -> {
-                val player = remember(entry.uri) {
-                    buildLocalMediaPlayer(context, entry.uri)
-                }
-                var isBuffering by remember(entry.uri) { mutableStateOf(true) }
-                var playerErrorMsg by remember(entry.uri) { mutableStateOf<String?>(null) }
+                var playableUri by remember(entry.uri) { mutableStateOf<Uri?>(null) }
+                var tempRepairFile by remember(entry.uri) { mutableStateOf<File?>(null) }
+                var repairingVideo by remember(entry.uri) { mutableStateOf(false) }
 
-                DisposableEffect(player) {
-                    val listener = object : Player.Listener {
-                        override fun onPlaybackStateChanged(playbackState: Int) {
-                            isBuffering = playbackState == Player.STATE_BUFFERING
+                LaunchedEffect(entry.uri) {
+                    val repairNeeded = withContext(Dispatchers.IO) {
+                        Mp4BFrameRepairer.needsRepair(context, entry.uri)
+                    }
+                    if (!repairNeeded) {
+                        playableUri = entry.uri
+                    } else {
+                        repairingVideo = true
+                        val repaired = withContext(Dispatchers.IO) {
+                            Mp4BFrameRepairer.repairUriForPlayback(context, entry.uri)
                         }
-
-                        override fun onPlayerError(error: PlaybackException) {
-                            isBuffering = false
-                            playerErrorMsg = error.localizedMessage ?: "Pemutar internal tidak dapat memutar berkas ini."
+                        repairingVideo = false
+                        if (repaired != null) {
+                            tempRepairFile = repaired.tempFallbackFile
+                            playableUri = repaired.playableUri
+                            if (repaired.replacedInPlace) {
+                                onRepaired?.invoke()
+                            }
+                            Toast.makeText(
+                                context,
+                                "Video diperbaiki agar mulus saat diputar",
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                        } else {
+                            playableUri = entry.uri
                         }
                     }
-                    player.addListener(listener)
+                }
+
+                DisposableEffect(entry.uri) {
                     onDispose {
-                        player.removeListener(listener)
-                        player.release()
+                        tempRepairFile?.let { runCatching { it.delete() } }
                     }
                 }
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            this.player = player
-                            keepScreenOn = true
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            )
-                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            useController = true
-                            controllerShowTimeoutMs = 3500
-                            controllerHideOnTouch = true
-                            setShowNextButton(false)
-                            setShowPreviousButton(false)
-                            setShowFastForwardButton(true)
-                            setShowRewindButton(true)
-                        }
-                    },
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
-                        .padding(bottom = 10.dp),
-                )
 
-                if (isBuffering && playerErrorMsg == null) {
-                    CircularProgressIndicator(
-                        color = Ra.colors.sun,
-                        modifier = Modifier.align(Alignment.Center),
-                    )
-                }
-                playerErrorMsg?.let { err ->
-                    Surface(
-                        color = Ra.colors.surfaceAlt.copy(alpha = 0.94f),
-                        shape = RoundedCornerShape(18.dp),
-                        border = BorderStroke(1.dp, Ra.colors.outline),
+                val activePlayUri = playableUri
+                if (activePlayUri == null) {
+                    Column(
                         modifier = Modifier
                             .align(Alignment.Center)
                             .padding(24.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        Column(
-                            modifier = Modifier.padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        CircularProgressIndicator(color = Ra.colors.sun)
+                        if (repairingVideo) {
+                            Text(
+                                text = "Memperbaiki frame video agar tidak patah-patah…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = Color.White,
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+                    }
+                } else {
+                    val player = remember(activePlayUri) {
+                        buildLocalMediaPlayer(context, activePlayUri)
+                    }
+                    var isBuffering by remember(activePlayUri) { mutableStateOf(true) }
+                    var playerErrorMsg by remember(activePlayUri) { mutableStateOf<String?>(null) }
+
+                    DisposableEffect(player) {
+                        val listener = object : Player.Listener {
+                            override fun onPlaybackStateChanged(playbackState: Int) {
+                                isBuffering = playbackState == Player.STATE_BUFFERING
+                            }
+
+                            override fun onPlayerError(error: PlaybackException) {
+                                isBuffering = false
+                                playerErrorMsg = error.localizedMessage ?: "Pemutar internal tidak dapat memutar berkas ini."
+                            }
+                        }
+                        player.addListener(listener)
+                        onDispose {
+                            player.removeListener(listener)
+                            player.release()
+                        }
+                    }
+                    AndroidView(
+                        factory = { ctx ->
+                            PlayerView(ctx).apply {
+                                this.player = player
+                                keepScreenOn = true
+                                layoutParams = ViewGroup.LayoutParams(
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                    ViewGroup.LayoutParams.MATCH_PARENT,
+                                )
+                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                useController = true
+                                controllerShowTimeoutMs = 3500
+                                controllerHideOnTouch = true
+                                setShowNextButton(false)
+                                setShowPreviousButton(false)
+                                setShowFastForwardButton(true)
+                                setShowRewindButton(true)
+                            }
+                        },
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom + WindowInsetsSides.Horizontal))
+                            .padding(bottom = 10.dp),
+                    )
+
+                    if (isBuffering && playerErrorMsg == null) {
+                        CircularProgressIndicator(
+                            color = Ra.colors.sun,
+                            modifier = Modifier.align(Alignment.Center),
+                        )
+                    }
+                    playerErrorMsg?.let { err ->
+                        Surface(
+                            color = Ra.colors.surfaceAlt.copy(alpha = 0.94f),
+                            shape = RoundedCornerShape(18.dp),
+                            border = BorderStroke(1.dp, Ra.colors.outline),
+                            modifier = Modifier
+                                .align(Alignment.Center)
+                                .padding(24.dp),
                         ) {
-                            Text(
-                                "Video gagal diputar di pemutar internal",
-                                style = MaterialTheme.typography.titleMedium,
-                                color = Ra.colors.text,
-                                textAlign = TextAlign.Center,
-                            )
-                            Text(
-                                err,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Ra.colors.textSecondary,
-                                textAlign = TextAlign.Center,
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                OutlinedButton(onClick = {
-                                    playerErrorMsg = null
-                                    isBuffering = true
-                                    player.prepare()
-                                    player.playWhenReady = true
-                                }) {
-                                    Text("Coba lagi", color = Ra.colors.text)
-                                }
-                                Button(
-                                    onClick = { openExternal() },
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = Ra.colors.sun,
-                                        contentColor = Ra.colors.onSun,
-                                    ),
-                                ) {
-                                    Text("Buka Eksternal")
+                            Column(
+                                modifier = Modifier.padding(20.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Text(
+                                    "Video gagal diputar di pemutar internal",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = Ra.colors.text,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Text(
+                                    err,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Ra.colors.textSecondary,
+                                    textAlign = TextAlign.Center,
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                    OutlinedButton(onClick = {
+                                        playerErrorMsg = null
+                                        isBuffering = true
+                                        player.prepare()
+                                        player.playWhenReady = true
+                                    }) {
+                                        Text("Coba lagi", color = Ra.colors.text)
+                                    }
+                                    Button(
+                                        onClick = { openExternal() },
+                                        colors = ButtonDefaults.buttonColors(
+                                            containerColor = Ra.colors.sun,
+                                            contentColor = Ra.colors.onSun,
+                                        ),
+                                    ) {
+                                        Text("Buka Eksternal")
+                                    }
                                 }
                             }
                         }

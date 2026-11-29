@@ -86,6 +86,10 @@ object FlvToMp4Remuxer {
             val bufferInfo = MediaCodec.BufferInfo()
             val normalizer = RemuxTimelineNormalizer()
             var hasSeenKeyframe = false
+            val audioStepUs = if (headers.sampleRate > 0) {
+                val samplesPerFrame = if ((headers.asc?.size ?: 0) >= 5 || headers.sampleRate >= 32000) 2048L else 1024L
+                (samplesPerFrame * 1_000_000L / headers.sampleRate).coerceIn(10_000L, 60_000L)
+            } else 42_667L
 
             FileInputStream(srcFlv).buffered(256 * 1024).use { bis ->
                 val skipHdr = ByteArray(13)
@@ -100,10 +104,10 @@ object FlvToMp4Remuxer {
                     val dataSize = ((tagHdr[1].toInt() and 0xFF) shl 16) or
                         ((tagHdr[2].toInt() and 0xFF) shl 8) or
                         (tagHdr[3].toInt() and 0xFF)
-                    val rawTsMs = ((tagHdr[7].toInt() and 0xFF) shl 24) or
-                        ((tagHdr[4].toInt() and 0xFF) shl 16) or
-                        ((tagHdr[5].toInt() and 0xFF) shl 8) or
-                        (tagHdr[6].toInt() and 0xFF)
+                    val rawTsMs = (((tagHdr[7].toInt() and 0xFF).toLong() shl 24) or
+                        ((tagHdr[4].toInt() and 0xFF).toLong() shl 16) or
+                        ((tagHdr[5].toInt() and 0xFF).toLong() shl 8) or
+                        (tagHdr[6].toInt() and 0xFF).toLong())
 
                     val data = ByteArray(dataSize)
                     if (readFully(bis, data) != dataSize) break
@@ -125,8 +129,8 @@ object FlvToMp4Remuxer {
                             var cts = (b2 shl 16) or (b3 shl 8) or b4
                             if ((cts and 0x800000) != 0) cts -= 0x1000000
 
-                            val rawPtsUs = (rawTsMs.toLong() + cts.toLong()) * 1000L
-                            val ptsUs = normalizer.nextPtsUs(0, rawPtsUs, isVideo = true, stepUs = 40_000L) ?: continue
+                            val rawPtsUs = (rawTsMs + cts.toLong()) * 1000L
+                            val ptsUs = normalizer.nextPtsUs(0, rawPtsUs, isVideo = true, stepUs = 40_000L, hasValidPts = true) ?: continue
 
                             if (sampleBuffer.capacity() < data.size + 128) {
                                 sampleBuffer = ByteBuffer.allocateDirect(data.size * 2)
@@ -164,7 +168,7 @@ object FlvToMp4Remuxer {
                         if (soundFormat == 10 && packetType == 1) { // Raw AAC frame
                             val aacLen = data.size - 2
                             if (aacLen > 0 && hasSeenKeyframe) {
-                                val ptsUs = normalizer.nextPtsUs(1, rawTsMs.toLong() * 1000L, isVideo = false, stepUs = 21_333L) ?: continue
+                                val ptsUs = normalizer.nextPtsUs(1, rawTsMs * 1000L, isVideo = false, stepUs = audioStepUs, hasValidPts = true) ?: continue
 
                                 if (sampleBuffer.capacity() < aacLen + 64) {
                                     sampleBuffer = ByteBuffer.allocateDirect(aacLen * 2)

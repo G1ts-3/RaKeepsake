@@ -168,7 +168,7 @@ object TsRemuxer {
         }
     }
 
-    private fun buildMedia3Format(src: MediaFormat, mime: String): Format? {
+    internal fun buildMedia3Format(src: MediaFormat, mime: String): Format? {
         val builder = Format.Builder().setSampleMimeType(mime)
         return when {
             mime.startsWith("video/") -> {

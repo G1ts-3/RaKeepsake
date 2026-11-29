@@ -83,6 +83,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -105,6 +106,8 @@ import id.rakeepsake.net.PlatformApi
 import id.rakeepsake.util.Humanizer
 import id.rakeepsake.work.PostWatchWorker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -115,7 +118,12 @@ import kotlinx.coroutines.withContext
  * - Ketuk kartu membuka Halaman Detail Oshi
  */
 @Composable
-fun AccountsScreen(container: AppContainer, modifier: Modifier) {
+fun AccountsScreen(
+    container: AppContainer,
+    modifier: Modifier,
+    isActiveTab: Boolean = true,
+    isActiveFlow: StateFlow<Boolean>? = null,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val accounts by container.accountsFlow.collectAsState()
@@ -131,13 +139,17 @@ fun AccountsScreen(container: AppContainer, modifier: Modifier) {
 
     val bulkMode = remember { mutableStateOf(false) }
     val selectedIds = remember { mutableStateListOf<Long>() }
-    LaunchedEffect(accounts.size) {
-        if (accounts.any { PlatformApi.isAvatarUrlExpiredOrBlank(it.avatarUrl) }) {
-            container.syncAvatarsAsync()
+    val pendingAvatarIds = remember(accounts) {
+        accounts.filter { PlatformApi.isAvatarUrlExpiredOrBlank(it.avatarUrl) }.map { it.id }
+    }
+    LaunchedEffect(pendingAvatarIds) {
+        if (pendingAvatarIds.isNotEmpty()) {
+            container.syncAvatarsAsync(pendingAvatarIds.toSet())
         }
     }
     if (bulkMode.value) {
-        BackHandler {
+        val activeForBack by if (isActiveFlow != null) isActiveFlow.collectAsState() else rememberUpdatedState(isActiveTab)
+        BackHandler(enabled = activeForBack) {
             bulkMode.value = false
             selectedIds.clear()
         }
@@ -147,6 +159,7 @@ fun AccountsScreen(container: AppContainer, modifier: Modifier) {
 
     val favCount = remember(accounts) { accounts.count { it.isFavorite } }
     val tiktokCount = remember(accounts) { accounts.count { it.platform == Platform.TIKTOK.name } }
+    val twitterCount = remember(accounts) { accounts.count { it.platform == Platform.TWITTER.name } }
     val srCount = remember(accounts) { accounts.count { it.platform == Platform.SHOWROOM.name } }
     val idnCount = remember(accounts) { accounts.count { it.platform == Platform.IDN.name } }
 
@@ -155,6 +168,7 @@ fun AccountsScreen(container: AppContainer, modifier: Modifier) {
             val matchPlatform = when (platformFilter) {
                 "Favorit" -> account.isFavorite
                 "TikTok" -> account.platform == Platform.TIKTOK.name
+                "Twitter" -> account.platform == Platform.TWITTER.name
                 "SHOWROOM" -> account.platform == Platform.SHOWROOM.name
                 "IDN" -> account.platform == Platform.IDN.name
                 else -> true
@@ -356,6 +370,7 @@ fun AccountsScreen(container: AppContainer, modifier: Modifier) {
                             RaChip("Favorit ($favCount)", platformFilter == "Favorit") { platformFilter = "Favorit" }
                         }
                         RaChip("TikTok ($tiktokCount)", platformFilter == "TikTok") { platformFilter = "TikTok" }
+                        RaChip("Twitter ($twitterCount)", platformFilter == "Twitter") { platformFilter = "Twitter" }
                         RaChip("SHOWROOM ($srCount)", platformFilter == "SHOWROOM") { platformFilter = "SHOWROOM" }
                         RaChip("IDN ($idnCount)", platformFilter == "IDN") { platformFilter = "IDN" }
                     }
@@ -522,9 +537,10 @@ private fun formatOshiGroupTitle(accounts: List<Account>): String {
 
 private fun platformGroupOrder(platform: String): Int = when (platform) {
     Platform.TIKTOK.name -> 0
-    Platform.IDN.name -> 1
-    Platform.SHOWROOM.name -> 2
-    else -> 3
+    Platform.TWITTER.name -> 1
+    Platform.IDN.name -> 2
+    Platform.SHOWROOM.name -> 3
+    else -> 4
 }
 
 private fun buildOshiGroups(accounts: List<Account>): List<OshiGroup> =
@@ -707,9 +723,10 @@ private fun OshiCompactRow(
                 )
 
                 // Penanda mode aktif berbentuk tag teks lembut di bawah username
-                val hasAutoLive = account.recordLive && !account.notifyOnly
-                val hasAutoPost = account.watchPosts && account.platform == Platform.TIKTOK.name
-                val hasNotifOnly = account.notifyOnly
+                val hasAutoLive = account.recordLive && !account.notifyOnly && account.platform != Platform.TWITTER.name
+                val hasAutoPost = account.watchPosts &&
+                    (account.platform == Platform.TIKTOK.name || account.platform == Platform.TWITTER.name)
+                val hasNotifOnly = account.notifyOnly && account.platform != Platform.TWITTER.name
                 if (hasAutoLive || hasAutoPost || hasNotifOnly) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -867,7 +884,8 @@ private fun AccountDetailSheet(
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        if (account.platform == Platform.TIKTOK.name) {
+                        val supportsPosts = account.platform == Platform.TIKTOK.name || account.platform == Platform.TWITTER.name
+                        if (supportsPosts) {
                             Button(
                                 enabled = !isChecking,
                                 onClick = {
@@ -876,10 +894,11 @@ private fun AccountDetailSheet(
                                         try {
                                             val found = PostWatchWorker.checkSingleAccount(context, container, account)
                                             withContext(Dispatchers.Main) {
+                                                val itemNoun = if (account.platform == Platform.TWITTER.name) "postingan media" else "postingan/story"
                                                 Toast.makeText(
                                                     context,
                                                     if (found > 0) "Ditemukan $found item baru dari @${account.handle}!"
-                                                    else "@${account.handle}: Tidak ada postingan/story baru.",
+                                                    else "@${account.handle}: Tidak ada $itemNoun baru.",
                                                     Toast.LENGTH_SHORT,
                                                 ).show()
                                             }
@@ -903,7 +922,10 @@ private fun AccountDetailSheet(
                                 } else {
                                     Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(18.dp))
                                     Spacer(Modifier.width(6.dp))
-                                    Text("Cek Story & Post Sekarang", style = MaterialTheme.typography.labelLarge)
+                                    Text(
+                                        if (account.platform == Platform.TWITTER.name) "Cek Postingan Sekarang" else "Cek Story & Post Sekarang",
+                                        style = MaterialTheme.typography.labelLarge,
+                                    )
                                 }
                             }
                         }
@@ -911,6 +933,7 @@ private fun AccountDetailSheet(
                             onClick = {
                                 val url = when (account.platform) {
                                     Platform.TIKTOK.name -> "https://www.tiktok.com/@${account.handle}"
+                                    Platform.TWITTER.name -> "https://x.com/${account.handle}"
                                     Platform.SHOWROOM.name -> "https://www.showroom-live.com/r/${account.handle}"
                                     Platform.IDN.name -> "https://www.idn.app/${account.handle}"
                                     else -> ""
@@ -933,24 +956,27 @@ private fun AccountDetailSheet(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Column {
-                            SettingRow(
-                                title = "Rekam live otomatis",
-                                subtitle = "Otomatis mulai rekam ke MP4 saat siaran dimulai",
-                                toggle = true,
-                                toggleValue = account.recordLive,
-                                onToggle = { v ->
-                                    scope.launch {
-                                        container.db.accounts().update(
-                                            account.copy(recordLive = v, notifyOnly = if (v) false else account.notifyOnly),
-                                        )
-                                    }
-                                },
-                            )
-                            if (account.platform == Platform.TIKTOK.name) {
-                                HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
+                            val isTwitter = account.platform == Platform.TWITTER.name
+                            if (!isTwitter) {
                                 SettingRow(
-                                    title = "Unduh postingan & story baru",
-                                    subtitle = "Pantau unggahan baru tiap 15 menit tanpa watermark",
+                                    title = "Rekam live otomatis",
+                                    subtitle = "Otomatis mulai rekam ke MP4 saat siaran dimulai",
+                                    toggle = true,
+                                    toggleValue = account.recordLive,
+                                    onToggle = { v ->
+                                        scope.launch {
+                                            container.db.accounts().update(
+                                                account.copy(recordLive = v, notifyOnly = if (v) false else account.notifyOnly),
+                                            )
+                                        }
+                                    },
+                                )
+                            }
+                            if (account.platform == Platform.TIKTOK.name || isTwitter) {
+                                if (!isTwitter) HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
+                                SettingRow(
+                                    title = if (isTwitter) "Unduh postingan foto & video baru" else "Unduh postingan & story baru",
+                                    subtitle = if (isTwitter) "Pantau unggahan foto & video X/Twitter secara otomatis" else "Pantau unggahan baru tiap 15 menit tanpa watermark",
                                     toggle = true,
                                     toggleValue = account.watchPosts,
                                     onToggle = { v ->
@@ -960,20 +986,22 @@ private fun AccountDetailSheet(
                                     },
                                 )
                             }
-                            HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
-                            SettingRow(
-                                title = "Hanya notifikasi",
-                                subtitle = "Kirim notifikasi saja saat live dimulai, tanpa merekam video otomatis",
-                                toggle = true,
-                                toggleValue = account.notifyOnly,
-                                onToggle = { v ->
-                                    scope.launch {
-                                        container.db.accounts().update(
-                                            account.copy(notifyOnly = v, recordLive = if (v) false else account.recordLive),
-                                        )
-                                    }
-                                },
-                            )
+                            if (!isTwitter) {
+                                HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
+                                SettingRow(
+                                    title = "Hanya notifikasi",
+                                    subtitle = "Kirim notifikasi saja saat live dimulai, tanpa merekam video otomatis",
+                                    toggle = true,
+                                    toggleValue = account.notifyOnly,
+                                    onToggle = { v ->
+                                        scope.launch {
+                                            container.db.accounts().update(
+                                                account.copy(notifyOnly = v, recordLive = if (v) false else account.recordLive),
+                                            )
+                                        }
+                                    },
+                                )
+                            }
                         }
                     }
 
@@ -1028,12 +1056,7 @@ private fun AccountDetailSheet(
     }
 }
 
-private fun platformLabel(platform: String) = when (platform) {
-    "TIKTOK" -> "TikTok"
-    "SHOWROOM" -> "SHOWROOM"
-    "IDN" -> "IDN"
-    else -> platform
-}
+private fun platformLabel(platform: String) = platformNiceName(platform)
 
 @Composable
 private fun ToggleLine(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
@@ -1256,6 +1279,7 @@ private fun AddAccountDialog(
                                         val isSelected = pickedMember == m
                                         val platformsBadge = buildList {
                                             if (m.tiktokUser.isNotBlank()) add("TT")
+                                            if (m.twitterUser.isNotBlank()) add("TW")
                                             if (m.showroomKey.isNotBlank()) add("SR")
                                             if (m.idnUser.isNotBlank()) add("IDN")
                                         }.joinToString("·")
@@ -1271,6 +1295,10 @@ private fun AddAccountDialog(
                                                         m.tiktokUser.isNotBlank() -> {
                                                             manualPlatform = Platform.TIKTOK
                                                             input = "@" + m.tiktokUser
+                                                        }
+                                                        m.twitterUser.isNotBlank() -> {
+                                                            manualPlatform = Platform.TWITTER
+                                                            input = "@" + m.twitterUser
                                                         }
                                                         m.idnUser.isNotBlank() -> {
                                                             manualPlatform = Platform.IDN
@@ -1348,6 +1376,14 @@ private fun AddAccountDialog(
                                         error = null
                                     }
                                 }
+                                if (m.twitterUser.isNotBlank()) {
+                                    val active = manualPlatform == Platform.TWITTER && input.removePrefix("@").equals(m.twitterUser, ignoreCase = true)
+                                    RaChip("Twitter / X", active = active) {
+                                        manualPlatform = Platform.TWITTER
+                                        input = "@" + m.twitterUser
+                                        error = null
+                                    }
+                                }
                                 if (m.showroomKey.isNotBlank()) {
                                     val active = manualPlatform == Platform.SHOWROOM && input.equals(m.showroomKey, ignoreCase = true)
                                     RaChip("SHOWROOM", active = active) {
@@ -1386,7 +1422,10 @@ private fun AddAccountDialog(
                             style = MaterialTheme.typography.labelMedium,
                             color = Ra.colors.textMuted,
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        ) {
                             Platform.values().forEach { p ->
                                 RaChip(p.label, active = effectivePlatform == p) {
                                     manualPlatform = p
@@ -1399,9 +1438,14 @@ private fun AddAccountDialog(
                 Spacer(Modifier.height(2.dp))
 
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    ToggleLine("Rekam live otomatis", recordLive) { recordLive = it }
-                    if (effectivePlatform == Platform.TIKTOK) {
-                        ToggleLine("Unduh postingan & story otomatis", watchPosts) { watchPosts = it }
+                    if (effectivePlatform != Platform.TWITTER) {
+                        ToggleLine("Rekam live otomatis", recordLive) { recordLive = it }
+                    }
+                    if (effectivePlatform == Platform.TIKTOK || effectivePlatform == Platform.TWITTER) {
+                        ToggleLine(
+                            if (effectivePlatform == Platform.TWITTER) "Unduh postingan foto & video otomatis" else "Unduh postingan & story otomatis",
+                            watchPosts,
+                        ) { watchPosts = it }
                     }
                 }
 
@@ -1431,19 +1475,28 @@ private fun AddAccountDialog(
                     scope.launch {
                         try {
                             val resolved = withContext(Dispatchers.IO) {
-                                PlatformApi.resolveAccountInput(input, effectivePlatform)
+                                val twCookie = runCatching { container.settings.twitterSession.first() }.getOrNull()
+                                PlatformApi.resolveAccountInput(input, effectivePlatform, twitterCookie = twCookie)
                             }
                             val existing = container.db.accounts().byPlatformAndHandle(resolved.platform.name, resolved.handle)
+                            val supportsLive = resolved.platform != Platform.TWITTER
+                            val supportsPosts = resolved.platform == Platform.TIKTOK || resolved.platform == Platform.TWITTER
+                            val effectiveRecordLive = supportsLive && recordLive
+                            val effectiveWatchPosts = supportsPosts && watchPosts
                             if (existing != null) {
+                                val finalAvatar = resolved.avatarUrl ?: existing.avatarUrl
                                 val updated = existing.copy(
                                     displayName = resolved.displayName,
-                                    avatarUrl = resolved.avatarUrl ?: existing.avatarUrl,
+                                    avatarUrl = finalAvatar,
                                     createdAt = System.currentTimeMillis(),
-                                    recordLive = recordLive,
-                                    watchPosts = watchPosts && resolved.platform == Platform.TIKTOK,
+                                    recordLive = effectiveRecordLive,
+                                    watchPosts = effectiveWatchPosts,
                                 )
                                 container.db.accounts().update(updated)
-                                if (watchPosts && resolved.platform == Platform.TIKTOK) {
+                                if (PlatformApi.isAvatarUrlExpiredOrBlank(finalAvatar)) {
+                                    container.syncAvatarsAsync(setOf(existing.id))
+                                }
+                                if (effectiveWatchPosts) {
                                     scope.launch(Dispatchers.IO) {
                                         PostWatchWorker.checkAccounts(container.appContext, container)
                                     }
@@ -1456,15 +1509,18 @@ private fun AddAccountDialog(
                                         handle = resolved.handle,
                                         displayName = resolved.displayName,
                                         avatarUrl = resolved.avatarUrl,
-                                        recordLive = recordLive,
-                                        watchPosts = watchPosts && resolved.platform == Platform.TIKTOK,
+                                        recordLive = effectiveRecordLive,
+                                        watchPosts = effectiveWatchPosts,
                                         createdAt = System.currentTimeMillis(),
                                     ),
                                 )
                                 if (inserted == -1L) {
                                     error = "Akun @${resolved.handle} (${resolved.platform.label}) sudah ada di daftar."
                                 } else {
-                                    if (watchPosts && resolved.platform == Platform.TIKTOK) {
+                                    if (PlatformApi.isAvatarUrlExpiredOrBlank(resolved.avatarUrl)) {
+                                        container.syncAvatarsAsync(setOf(inserted))
+                                    }
+                                    if (effectiveWatchPosts) {
                                         scope.launch(Dispatchers.IO) {
                                             PostWatchWorker.checkAccounts(container.appContext, container)
                                         }

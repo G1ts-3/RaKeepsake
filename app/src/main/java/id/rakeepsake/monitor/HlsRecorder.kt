@@ -222,13 +222,15 @@ class HlsRecorder(
                             val body = resp.body
                             if (body != null) {
                                 body.byteStream().use { input ->
+                                    val isFlvStream = currentUrl.contains(".flv") || isFlvFile(outputFile)
+                                    val tracker = if (isFlvStream) FlvTagBoundaryTracker(outputFile.length()) else null
                                     FileOutputStream(outputFile, true).use { output ->
                                         val buffer = ByteArray(64 * 1024)
                                         var bytesRead: Int
                                         var lastProgress = outputFile.length()
 
                                         // Jika sambung ulang dan berkas sudah memiliki data, lewati 13-byte FLV header agar berkas valid
-                                        if (!isFirstConnection && (currentUrl.contains(".flv") || outputFile.name.endsWith(".bin"))) {
+                                        if (!isFirstConnection && isFlvStream) {
                                             val skippedHeader = ByteArray(13)
                                             var totalSkipped = 0
                                             while (totalSkipped < 13) {
@@ -236,6 +238,7 @@ class HlsRecorder(
                                                 if (r == -1) break
                                                 totalSkipped += r
                                             }
+                                            tracker?.onFlvHeaderSkipped()
                                             android.util.Log.i("HlsRecorder", "Sambung ulang FLV: $totalSkipped byte header dilewati.")
                                         }
 
@@ -243,6 +246,12 @@ class HlsRecorder(
                                             val free = Storage_checkFree()
                                             if (free in 1 until minFreeBytes) {
                                                 outcome = "STOPPED_LOW_SPACE"
+                                                tracker?.let { tr ->
+                                                    output.flush()
+                                                    if (tr.lastCleanOffset in 13L until outputFile.length()) {
+                                                        output.channel.truncate(tr.lastCleanOffset)
+                                                    }
+                                                }
                                                 return@recordDirectStream
                                             }
                                             bytesRead = input.read(buffer)
@@ -251,6 +260,7 @@ class HlsRecorder(
                                                 break
                                             }
                                             output.write(buffer, 0, bytesRead)
+                                            tracker?.consume(buffer, bytesRead)
                                             lastDataReceivedAt = System.currentTimeMillis()
                                             consecutiveErrors = 0
                                             isFirstConnection = false
@@ -258,6 +268,14 @@ class HlsRecorder(
                                             if (cur - lastProgress >= 128 * 1024) {
                                                 lastProgress = cur
                                                 onProgress(cur)
+                                            }
+                                        }
+                                        // Jika koneksi putus di tengah tag FLV, potong balik ke batas tag utuh terakhir agar sambung ulang tidak korup
+                                        tracker?.let { tr ->
+                                            output.flush()
+                                            if (tr.lastCleanOffset in 13L until outputFile.length()) {
+                                                android.util.Log.i("HlsRecorder", "Memangkas sisa tag FLV tidak utuh (${outputFile.length() - tr.lastCleanOffset} B)")
+                                                output.channel.truncate(tr.lastCleanOffset)
                                             }
                                         }
                                     }
@@ -304,6 +322,67 @@ class HlsRecorder(
 
         if (outcome == "FAILED") outcome = "DONE_ENDLIST"
         onProgress(outputFile.length())
+    }
+
+    private fun isFlvFile(file: File): Boolean = try {
+        if (!file.exists() || file.length() < 3L) false
+        else file.inputStream().use { inp ->
+            val hdr = ByteArray(3)
+            inp.read(hdr) == 3 && hdr[0] == 'F'.code.toByte() && hdr[1] == 'L'.code.toByte() && hdr[2] == 'V'.code.toByte()
+        }
+    } catch (_: Throwable) {
+        false
+    }
+
+    /** Melacak batas tag FLV yang selesai ditulis ke disk agar sambung ulang bebas potongan tag korup. */
+    private class FlvTagBoundaryTracker(initialFileLen: Long) {
+        var lastCleanOffset: Long = initialFileLen
+            private set
+        private var currentOffset: Long = initialFileLen
+        private var needHeaderBytes: Int = if (initialFileLen == 0L) 13 else 0
+        private var tagHeaderIdx: Int = 0
+        private val tagHeader = ByteArray(11)
+        private var bodyAndPrevRemaining: Int = 0
+
+        fun onFlvHeaderSkipped() {
+            needHeaderBytes = 0
+            tagHeaderIdx = 0
+            bodyAndPrevRemaining = 0
+            lastCleanOffset = currentOffset
+        }
+
+        fun consume(buf: ByteArray, len: Int) {
+            var i = 0
+            while (i < len) {
+                if (needHeaderBytes > 0) {
+                    val take = minOf(needHeaderBytes, len - i)
+                    needHeaderBytes -= take
+                    currentOffset += take
+                    i += take
+                    if (needHeaderBytes == 0) lastCleanOffset = currentOffset
+                } else if (bodyAndPrevRemaining > 0) {
+                    val take = minOf(bodyAndPrevRemaining, len - i)
+                    bodyAndPrevRemaining -= take
+                    currentOffset += take
+                    i += take
+                    if (bodyAndPrevRemaining == 0) {
+                        lastCleanOffset = currentOffset
+                        tagHeaderIdx = 0
+                    }
+                } else {
+                    while (i < len && tagHeaderIdx < 11) {
+                        tagHeader[tagHeaderIdx++] = buf[i++]
+                        currentOffset++
+                    }
+                    if (tagHeaderIdx == 11) {
+                        val dataSize = ((tagHeader[1].toInt() and 0xFF) shl 16) or
+                            ((tagHeader[2].toInt() and 0xFF) shl 8) or
+                            (tagHeader[3].toInt() and 0xFF)
+                        bodyAndPrevRemaining = dataSize + 4
+                    }
+                }
+            }
+        }
     }
 
     private fun offlineTooLong(lastGoodAt: Long): Boolean =

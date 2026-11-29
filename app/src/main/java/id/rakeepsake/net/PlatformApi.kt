@@ -48,26 +48,128 @@ object PlatformApi {
         return nowEpochSec >= exp - 3600L
     }
 
+    /** Mengembalikan true bila URL foto kemungkinan besar mudah didekode di semua versi Android. */
+    private fun isPreferredAvatarFormat(url: String): Boolean {
+        val path = url.substringBefore('?').lowercase()
+        return !path.endsWith(".heic") && !path.endsWith(".heif") && !path.endsWith(".avif")
+    }
+
     /** Ambil URL gambar avatar terbaik dari objek JSON TikTok (mendukung string maupun url_list). */
     internal fun extractAvatarUrl(obj: JsonObject?): String? {
         if (obj == null) return null
-        val keys = listOf("avatarLarger", "avatarMedium", "avatarThumb", "avatar")
+        val keys = listOf(
+            "avatarLarger",
+            "avatarMedium",
+            "avatarThumb",
+            "avatar_large",
+            "avatar_medium",
+            "avatar_thumb",
+            "avatar",
+        )
+        val candidates = mutableListOf<String>()
         for (k in keys) {
             val el = obj[k] ?: continue
-            val candidate = when (el) {
-                is JsonPrimitive -> el.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) }
+            when (el) {
+                is JsonPrimitive -> el.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) }?.let { candidates.add(it) }
                 is JsonObject -> (el["url_list"] as? JsonArray ?: el["urlList"] as? JsonArray)
-                    ?.firstNotNullOfOrNull { item ->
-                        (item as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) }
+                    ?.forEach { item ->
+                        (item as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) }?.let { candidates.add(it) }
                     }
-                is JsonArray -> el.firstNotNullOfOrNull { item ->
-                    (item as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) }
+                is JsonArray -> el.forEach { item ->
+                    (item as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) }?.let { candidates.add(it) }
                 }
-                else -> null
+                else -> Unit
             }
-            if (!candidate.isNullOrBlank()) return candidate
         }
-        return null
+        return candidates.firstOrNull { isPreferredAvatarFormat(it) } ?: candidates.firstOrNull()
+    }
+
+    private fun unescapeHtmlEntities(raw: String): String =
+        Regex("&(amp|quot|#39|#x27|lt|gt);").replace(raw) { m ->
+            when (m.groupValues[1]) {
+                "amp" -> "&"
+                "quot" -> "\""
+                "#39", "#x27" -> "'"
+                "lt" -> "<"
+                "gt" -> ">"
+                else -> m.value
+            }
+        }
+
+    private fun extractMetaContent(html: String, metaKey: String): String? {
+        val escapedKey = Regex.escape(metaKey)
+        val forward = Regex(
+            """<meta[^>]+(?:property|name)\s*=\s*["']$escapedKey["'][^>]+content\s*=\s*["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        val reverse = Regex(
+            """<meta[^>]+content\s*=\s*["']([^"']+)["'][^>]+(?:property|name)\s*=\s*["']$escapedKey["']""",
+            RegexOption.IGNORE_CASE,
+        )
+        val raw = forward.find(html)?.groupValues?.getOrNull(1)
+            ?: reverse.find(html)?.groupValues?.getOrNull(1)
+            ?: return null
+        return unescapeHtmlEntities(raw).trim().takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Parse metadata OpenGraph dari halaman profil crawler TikTok (`og:image`, `og:title`, `al:android:url`).
+     * Dipakai sebagai cadangan saat SSR web mengembalikan statusCode 209002 atau dibatasi rate-limit.
+     */
+    internal fun parseTikTokOpenGraphFromHtml(html: String, expectedHandle: String): TikTokWebProfile? {
+        val rawImage = extractMetaContent(html, "og:image")
+            ?: extractMetaContent(html, "twitter:image")
+            ?: return null
+        if (!rawImage.startsWith("http", ignoreCase = true)) return null
+        val lowerImg = rawImage.lowercase()
+        if (
+            lowerImg.contains("tiktok-web-common") ||
+            lowerImg.contains("poster-square") ||
+            lowerImg.contains("tiktok-logo") ||
+            lowerImg.contains("/obj/tiktok-web")
+        ) {
+            return null
+        }
+
+        val appLink = extractMetaContent(html, "al:android:url") ?: extractMetaContent(html, "al:ios:url")
+        if (appLink != null && appLink.contains("://feed", ignoreCase = true) && !appLink.contains("user/profile/", ignoreCase = true)) {
+            return null
+        }
+        val userId = appLink?.let {
+            Regex("""user/profile/(\d+)""").find(it)?.groupValues?.getOrNull(1)
+        }
+
+        val ogUrl = extractMetaContent(html, "og:url")
+        val urlHandle = ogUrl?.let { Regex("""/@([a-zA-Z0-9._]+)""").find(it)?.groupValues?.getOrNull(1) }
+        if (urlHandle != null && !urlHandle.equals(expectedHandle, ignoreCase = true)) {
+            return null
+        }
+
+        val rawTitle = extractMetaContent(html, "og:title")
+            ?: Regex("""<title>([^<]+)</title>""", RegexOption.IGNORE_CASE).find(html)?.groupValues?.getOrNull(1)
+                ?.let { unescapeHtmlEntities(it).trim() }
+        if (rawTitle != null && (
+                rawTitle.startsWith("Visit TikTok", ignoreCase = true) ||
+                    rawTitle.startsWith("Kunjungi TikTok", ignoreCase = true) ||
+                    rawTitle.equals("TikTok", ignoreCase = true)
+                )
+        ) {
+            return null
+        }
+
+        val cleanNick = rawTitle
+            ?.replace(Regex("""\s+(?:on|di)\s+TikTok\s*$""", RegexOption.IGNORE_CASE), "")
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+            ?: (urlHandle ?: expectedHandle)
+
+        return TikTokWebProfile(
+            uniqueId = urlHandle ?: expectedHandle,
+            nickname = cleanNick,
+            userId = userId,
+            secUid = null,
+            avatarUrl = rawImage,
+        )
     }
 
     /** Parse payload `__UNIVERSAL_DATA_FOR_REHYDRATION__` dari HTML halaman profil TikTok. */
@@ -250,10 +352,11 @@ object PlatformApi {
 
     private val tiktokUserCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
 
-    fun fetchAccountAvatar(platform: String, handle: String): String? = when (platform.uppercase()) {
+    fun fetchAccountAvatar(platform: String, handle: String, twitterCookie: String? = null): String? = when (platform.uppercase()) {
         "TIKTOK" -> tiktokCheck(handle).avatarUrl
         "SHOWROOM" -> showroomCheck(handle).avatarUrl
         "IDN" -> idnCheck(handle).avatarUrl
+        "TWITTER" -> twitterCheck(handle, twitterCookie).avatarUrl
         else -> null
     }
 
@@ -313,6 +416,36 @@ object PlatformApi {
         return result to cookies
     }
 
+    private fun buildTikTokApiHeaders(referer: String, cookies: String = ""): Map<String, String> =
+        buildMap {
+            put("User-Agent", Http.UA_WEB)
+            put("Referer", referer)
+            put("Accept", "*/*")
+            if (cookies.isNotBlank()) put("Cookie", cookies)
+        }
+
+    private fun fetchTikTokOpenGraphProfile(handle: String): TikTokWebProfile? {
+        val h = handle.removePrefix("@").trim()
+        val crawlerUas = listOf("WhatsApp/2.23.20.0", "facebookexternalhit/1.1")
+        for (ua in crawlerUas) {
+            val profile = runCatching {
+                val html = Http.getText(
+                    "https://www.tiktok.com/@${h.lowercase()}",
+                    headers = mapOf(
+                        "User-Agent" to ua,
+                        "Accept-Language" to "en-US,en;q=0.9",
+                        "Accept" to "text/html,application/xhtml+xml,*/*;q=0.8",
+                    ),
+                )
+                parseTikTokOpenGraphFromHtml(html, h)
+            }.onFailure {
+                android.util.Log.w("RaPlatformApi", "Gagal scrape OpenGraph ($ua) @$h: ${it.message}")
+            }.getOrNull()
+            if (profile != null) return profile
+        }
+        return null
+    }
+
     fun tiktokCheck(handle: String): AccountCheck {
         val h = handle.removePrefix("@").trim()
         if (h.isBlank()) throw PlatformException("Username TikTok tidak boleh kosong.")
@@ -321,8 +454,8 @@ object PlatformApi {
         var bestNick: String? = null
         var webSecUid: String? = null
 
-        // 1. Utama: scraping halaman profil publik TikTok (@handle) untuk nickname + foto profil + secUid
-        val (webRes, _) = fetchTikTokWebProfile(h)
+        // 1. Utama: scraping halaman profil publik TikTok (@handle) untuk nickname + foto profil + secUid + cookies sesi web
+        val (webRes, webCookies) = fetchTikTokWebProfile(h)
         webRes.profile?.let { prof ->
             bestHandle = prof.uniqueId.ifBlank { h }
             bestNick = prof.nickname
@@ -332,10 +465,11 @@ object PlatformApi {
             }
         }
 
-        // 2. Cadangan: api-live/user/room (mendapatkan nickname dan avatar bila tersedia)
+        // 2. Cadangan: api-live/user/room dengan cookies sesi web (mencegah 403 saat profil terkena 209002)
         try {
             val url = "https://www.tiktok.com/api-live/user/room/?aid=1988&app_name=tiktok_web&device_platform=web_pc&uniqueId=$h&sourceType=54"
-            val body = Http.getText(url, referer = "https://www.tiktok.com/@$h/live")
+            val referer = "https://www.tiktok.com/@$h/live"
+            val body = Http.getText(url, referer = referer, headers = buildTikTokApiHeaders(referer, webCookies))
             val root = json.parseToJsonElement(body).jsonObject
             val data = root["data"] as? JsonObject
             val user = data?.get("user") as? JsonObject
@@ -355,7 +489,8 @@ object PlatformApi {
         if (!cachedSecUid.isNullOrBlank()) {
             try {
                 val creatorUrl = "https://www.tiktok.com/api/creator/item_list/?aid=1988&app_language=en&app_name=tiktok_web&count=1&cursor=0&device_platform=web_pc&secUid=$cachedSecUid&type=1"
-                val body = Http.getText(creatorUrl, referer = "https://www.tiktok.com/@$h")
+                val referer = "https://www.tiktok.com/@$h"
+                val body = Http.getText(creatorUrl, referer = referer, headers = buildTikTokApiHeaders(referer, webCookies))
                 val root = json.parseToJsonElement(body).jsonObject
                 val items = root["itemList"] as? JsonArray
                 val first = items?.firstOrNull() as? JsonObject
@@ -372,7 +507,16 @@ object PlatformApi {
             }
         }
 
-        // 4. Cadangan: TikWM user/info & user/posts (memuat foto profil kreator bila web TikTok diblokir)
+        // 4. Cadangan resmi cepat: OpenGraph crawler metadata TikTok (berhasil walau SSR kena 209002 / rate-limit)
+        fetchTikTokOpenGraphProfile(h)?.let { og ->
+            val nickname = og.nickname.ifBlank { bestNick ?: h }
+            if (bestNick == null) bestNick = nickname
+            if (!og.avatarUrl.isNullOrBlank()) {
+                return AccountCheck(bestHandle, nickname, og.avatarUrl)
+            }
+        }
+
+        // 5. Cadangan: TikWM user/info & user/posts (memuat foto profil kreator bila semua jalur resmi gagal)
         runCatching {
             val infoBody = Http.getText("https://www.tikwm.com/api/user/info?unique_id=$h", referer = "https://www.tikwm.com/")
             val infoRoot = json.parseToJsonElement(infoBody).jsonObject
@@ -686,7 +830,10 @@ object PlatformApi {
     fun detectPlatformHint(input: String): id.rakeepsake.data.Platform? {
         val s = input.trim().lowercase()
         return when {
-            s.contains("tiktok.com") || s.contains("vt.tiktok") || s.contains("vm.tiktok") || s.startsWith("@") -> id.rakeepsake.data.Platform.TIKTOK
+            s.contains("tiktok.com") || s.contains("vt.tiktok") || s.contains("vm.tiktok") -> id.rakeepsake.data.Platform.TIKTOK
+            s.contains("x.com/") || s.contains("twitter.com/") || s.contains("fxtwitter.com/") ||
+                s.contains("vxtwitter.com/") || s.contains("fixupx.com/") || s.contains("t.co/") ||
+                s == "x.com" || s == "twitter.com" -> id.rakeepsake.data.Platform.TWITTER
             s.contains("showroom-live.com") -> id.rakeepsake.data.Platform.SHOWROOM
             s.contains("idn.app") || s.contains("idntimes.com") -> id.rakeepsake.data.Platform.IDN
             else -> null
@@ -696,12 +843,22 @@ object PlatformApi {
     suspend fun resolveAccountInput(
         rawInput: String,
         fallbackPlatform: id.rakeepsake.data.Platform = id.rakeepsake.data.Platform.TIKTOK,
+        twitterCookie: String? = null,
     ): ResolvedAccountInfo {
         val input = rawInput.trim().trim('"', '\'', '<', '>')
         if (input.isBlank()) throw PlatformException("Tautan atau username tidak boleh kosong")
 
         val isHttp = input.startsWith("http://", ignoreCase = true) || input.startsWith("https://", ignoreCase = true)
-        val hasDomain = input.contains("tiktok.com") || input.contains("showroom-live.com") || input.contains("idn.app") || input.contains("idntimes.com")
+        val hasDomain = input.contains("tiktok.com", ignoreCase = true) ||
+            input.contains("showroom-live.com", ignoreCase = true) ||
+            input.contains("idn.app", ignoreCase = true) ||
+            input.contains("idntimes.com", ignoreCase = true) ||
+            input.contains("x.com", ignoreCase = true) ||
+            input.contains("twitter.com", ignoreCase = true) ||
+            input.contains("fxtwitter.com", ignoreCase = true) ||
+            input.contains("vxtwitter.com", ignoreCase = true) ||
+            input.contains("fixupx.com", ignoreCase = true) ||
+            input.contains("t.co/", ignoreCase = true)
 
         if (isHttp || hasDomain) {
             var url = if (!input.startsWith("http://", ignoreCase = true) && !input.startsWith("https://", ignoreCase = true)) {
@@ -724,6 +881,15 @@ object PlatformApi {
                     ?: throw PlatformException("Tidak dapat menemukan username TikTok dari tautan tersebut.")
                 val check = tiktokCheck(handle)
                 return ResolvedAccountInfo(id.rakeepsake.data.Platform.TIKTOK, check.handle, check.displayName, check.avatarUrl)
+            }
+
+            // Twitter / X
+            if (TwitterResolver.isTwitterUrl(url)) {
+                val normalized = TwitterResolver.normalize(url)
+                val handle = TwitterResolver.extractAuthorHandle(normalized)
+                    ?: throw PlatformException("Tidak dapat menemukan username X/Twitter dari tautan tersebut.")
+                val check = twitterCheck(handle, twitterCookie)
+                return ResolvedAccountInfo(id.rakeepsake.data.Platform.TWITTER, check.handle, check.displayName, check.avatarUrl)
             }
 
             // SHOWROOM
@@ -752,6 +918,10 @@ object PlatformApi {
         // Teks biasa (username atau room key)
         val clean = input.removePrefix("@").trim()
         return when (fallbackPlatform) {
+            id.rakeepsake.data.Platform.TWITTER -> {
+                val check = twitterCheck(clean, twitterCookie)
+                ResolvedAccountInfo(id.rakeepsake.data.Platform.TWITTER, check.handle, check.displayName, check.avatarUrl)
+            }
             id.rakeepsake.data.Platform.SHOWROOM -> {
                 val check = showroomCheck(clean)
                 ResolvedAccountInfo(id.rakeepsake.data.Platform.SHOWROOM, check.handle, check.displayName, check.avatarUrl)
@@ -766,6 +936,13 @@ object PlatformApi {
             }
         }
     }
+
+    // ---------- Twitter / X ----------
+    fun twitterCheck(handle: String, sessionCookie: String? = null): AccountCheck =
+        TwitterAccount.check(handle, sessionCookie)
+
+    fun twitterRecentPosts(handle: String, limit: Int = 12, sessionCookie: String? = null): List<PostRef> =
+        TwitterResolver.fetchRecentMediaPosts(handle, limit, sessionCookie)
 
     // ---------- SHOWROOM ----------
     fun showroomLive(roomKey: String): LiveStatus {

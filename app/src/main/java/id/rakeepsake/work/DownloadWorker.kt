@@ -7,10 +7,12 @@ import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import id.rakeepsake.RaApp
 import id.rakeepsake.cloud.work.CloudUploadScheduler
+import id.rakeepsake.data.Platform
 import id.rakeepsake.data.Post
 import id.rakeepsake.net.Http
 import id.rakeepsake.net.ResolveException
 import id.rakeepsake.net.TiktokResolver
+import id.rakeepsake.net.TwitterResolver
 import id.rakeepsake.util.Storage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -114,15 +116,25 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         } else {
             runCatching { settings.audioOnly.first() }.getOrDefault(false)
         }
-        val cookie = runCatching { settings.tiktokSession.first() }.getOrNull()
+        val platform = inputData.getString(KEY_PLATFORM)?.takeIf { it.isNotBlank() } ?: when {
+            TwitterResolver.isTwitterUrl(url) || postId.startsWith("tw_") || postId.startsWith("manual_tw_") -> Platform.TWITTER.name
+            else -> Platform.TIKTOK.name
+        }
+        val isTwitter = platform == Platform.TWITTER.name || TwitterResolver.isTwitterUrl(url)
+        val cookie = if (!isTwitter) runCatching { settings.tiktokSession.first() }.getOrNull() else null
+        val twitterCookie = if (isTwitter) runCatching { settings.twitterSession.first() }.getOrNull() else null
 
-        // Tautan halaman TikTok (video/photo/story/pendek): resolve via rantai resolver dulu.
-        // URL media CDN hasil scrape tidak mengandung /video/<id15+> sehingga tidak di-resolve ulang.
-        val isPageLink = Regex("/video/\\d{10,}").containsMatchIn(url) ||
-            Regex("/photo/\\d{10,}").containsMatchIn(url) ||
-            Regex("/story/\\d{10,}").containsMatchIn(url) ||
-            url.contains("vm.tiktok.com") || url.contains("vt.tiktok.com") ||
-            url.contains("/t/") || postId.startsWith("manual_")
+        // Tautan halaman postingan TikTok atau Twitter/X: resolve via resolver dulu sebelum unduh CDN.
+        val isTwitterPageLink = isTwitter && !url.contains("twimg.com", ignoreCase = true) &&
+            (TwitterResolver.tweetIdFrom(url) != null || TwitterResolver.isTwitterUrl(url))
+        val isTiktokPageLink = !isTwitter && (
+            Regex("/video/\\d{10,}").containsMatchIn(url) ||
+                Regex("/photo/\\d{10,}").containsMatchIn(url) ||
+                Regex("/story/\\d{10,}").containsMatchIn(url) ||
+                url.contains("vm.tiktok.com") || url.contains("vt.tiktok.com") ||
+                url.contains("/t/") || postId.startsWith("manual_")
+            )
+        val isPageLink = isTwitterPageLink || isTiktokPageLink || postId.startsWith("manual_")
 
         val sourceUrl = inputData.getString(KEY_SOURCE_URL)?.trim().orEmpty().ifBlank {
             if (isPageLink) url else ""
@@ -173,7 +185,8 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             )
             val relay = settings.relayUrl.first()
             val resolved = try {
-                TiktokResolver.resolve(url, relay, cookie)
+                if (isTwitter) TwitterResolver.resolve(url, twitterCookie)
+                else TiktokResolver.resolve(url, relay, cookie)
             } catch (e: ResolveException) {
                 android.util.Log.w(LOG_TAG, "resolve gagal utk $postId: ${e.message}")
                 val errMsg = if (e.watermarkOnly) "Hanya versi ber-watermark tersedia. Belum disimpan (kebijakan tanpa watermark)."
@@ -192,6 +205,8 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 type = "PHOTO"; ext = "jpg"
             } else if (resolved.via.startsWith("story")) {
                 type = "STORY"; ext = resolved.extension
+            } else {
+                type = "VIDEO"; ext = resolved.extension
             }
             db.posts().updateResolvedMeta(
                 postId = postId,
@@ -208,6 +223,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
 
         try {
             val res = executeMediaDownload(
+                platform = platform,
                 postId = postId,
                 mediaUrlsRaw = url,
                 audioSrc = audioUrl,
@@ -216,7 +232,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 isPhotoMedia = (type == "PHOTO" || ext == "jpg"),
                 ext = ext,
                 timestamp = timestamp,
-                downloadAudioAlso = downloadAudioAlso,
+                downloadAudioAlso = downloadAudioAlso && !isTwitter,
                 cookie = cookie,
                 mediaCookies = mediaCookies,
             )
@@ -226,23 +242,33 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             Notifier.downloadDone(applicationContext, author, caption)
             Result.success()
         } catch (e: Exception) {
-            // Fallback: resolusi ulang via TiktokResolver menggunakan sourceUrl asli jika URL CDN 403/kadaluarsa
+            // Fallback: resolusi ulang via resolver asli jika URL CDN 403/kadaluarsa
             val fallbackUrl = sourceUrl.ifBlank {
-                val rawPostId = if (postId.startsWith("tt_${author}_")) postId.removePrefix("tt_${author}_") else ""
-                if (rawPostId.length >= 10 && rawPostId.all { it.isDigit() }) {
-                    if (isStory) "https://www.tiktok.com/@$author/story/$rawPostId"
-                    else "https://www.tiktok.com/@$author/video/$rawPostId"
-                } else ""
+                val rawTwId = if (postId.startsWith("tw_${author}_")) postId.removePrefix("tw_${author}_") else ""
+                val rawTtId = if (postId.startsWith("tt_${author}_")) postId.removePrefix("tt_${author}_") else ""
+                when {
+                    isTwitter && rawTwId.isNotBlank() && rawTwId.all { it.isDigit() } ->
+                        "https://x.com/$author/status/$rawTwId"
+                    rawTtId.length >= 10 && rawTtId.all { it.isDigit() } ->
+                        if (isStory) "https://www.tiktok.com/@$author/story/$rawTtId"
+                        else "https://www.tiktok.com/@$author/video/$rawTtId"
+                    else -> ""
+                }
             }
             if (fallbackUrl.isNotBlank()) {
                 try {
                     DownloadProgressHolder.update(
                         DownloadProgress(postId, currentFile = 0, totalFiles = 1, bytesRead = 0L, totalBytes = -1L, stage = "Mencoba sumber cadangan…"),
                     )
-                    val resolved = TiktokResolver.resolve(fallbackUrl, settings.relayUrl.first(), cookie)
+                    val resolved = if (isTwitter || TwitterResolver.isTwitterUrl(fallbackUrl)) {
+                        val twAuth = twitterCookie ?: runCatching { settings.twitterSession.first() }.getOrNull()
+                        TwitterResolver.resolve(fallbackUrl, twAuth)
+                    } else {
+                        TiktokResolver.resolve(fallbackUrl, settings.relayUrl.first(), cookie)
+                    }
                     if (resolved.mediaUrls.isNotEmpty()) {
                         val nextAuthor = resolved.author.ifBlank { author }
-                        val nextType = if (resolved.extension == "jpg") "PHOTO" else type
+                        val nextType = if (resolved.extension == "jpg") "PHOTO" else if (isStory) "STORY" else "VIDEO"
                         db.posts().updateResolvedMeta(
                             postId = postId,
                             accountId = accountId,
@@ -252,6 +278,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                             sourceUrl = fallbackUrl,
                         )
                         val res = executeMediaDownload(
+                            platform = platform,
                             postId = postId,
                             mediaUrlsRaw = resolved.mediaUrls.joinToString("\n"),
                             audioSrc = resolved.audioUrl ?: audioUrl,
@@ -260,7 +287,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                             isPhotoMedia = (nextType == "PHOTO" || resolved.extension == "jpg"),
                             ext = resolved.extension,
                             timestamp = timestamp,
-                            downloadAudioAlso = downloadAudioAlso,
+                            downloadAudioAlso = downloadAudioAlso && !isTwitter,
                             cookie = cookie,
                             mediaCookies = resolved.mediaCookies ?: mediaCookies,
                         )
@@ -271,7 +298,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                         return@withContext Result.success()
                     }
                 } catch (re: Exception) {
-                    android.util.Log.w(LOG_TAG, "Fallback TiktokResolver juga gagal untuk $postId: ${re.message}")
+                    android.util.Log.w(LOG_TAG, "Fallback resolver juga gagal untuk $postId: ${re.message}")
                 }
             }
             val msg = e.message ?: e.javaClass.simpleName
@@ -313,7 +340,32 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         }
     }
 
+    private fun isImageMediaUrl(url: String, defaultIsPhoto: Boolean): Boolean {
+        val lower = url.substringBefore('?').lowercase()
+        val query = url.substringAfter('?', "").lowercase()
+        return when {
+            lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".webm") ||
+                url.contains("video.twimg.com", ignoreCase = true) -> false
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
+                lower.endsWith(".webp") || query.contains("format=jpg") ||
+                query.contains("format=png") || query.contains("format=webp") ||
+                url.contains("pbs.twimg.com/media/", ignoreCase = true) -> true
+            else -> defaultIsPhoto
+        }
+    }
+
+    private fun inferImageExtension(url: String): String {
+        val path = url.substringBefore('?').lowercase()
+        val query = url.substringAfter('?', "").lowercase()
+        return when {
+            path.endsWith(".png") || query.contains("format=png") -> "png"
+            path.endsWith(".webp") || query.contains("format=webp") -> "webp"
+            else -> "jpg"
+        }
+    }
+
     private fun executeMediaDownload(
+        platform: String,
         postId: String,
         mediaUrlsRaw: String,
         audioSrc: String?,
@@ -334,61 +386,63 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
 
         val mediaUrls = mediaUrlsRaw.split("\n").filter { it.isNotBlank() }
         if (mediaUrls.isEmpty()) throw Exception("Daftar URL media kosong")
-        val totalFiles = (if (isPhotoMedia) mediaUrls.size else 1) +
-            (if (downloadAudioAlso && !audioSrc.isNullOrBlank()) 1 else 0)
+        val hasAudio = downloadAudioAlso && !audioSrc.isNullOrBlank()
+        val totalFiles = mediaUrls.size + if (hasAudio) 1 else 0
         var currentFileIndex = 0
 
-        if (isPhotoMedia) {
-            mediaUrls.forEachIndexed { idx, u ->
-                currentFileIndex++
-                val fileNum = currentFileIndex
-                val displayName = Storage.resolveUniqueFileName(
-                    applicationContext, "TIKTOK", if (isStory) "story" else "post", author,
-                    timestamp, "jpg", index = if (mediaUrls.size > 1) idx + 1 else 0,
-                )
-                val f = downloadTo(tmpDir, "tmp_img_${System.currentTimeMillis()}-$idx", u, cookie, mediaCookies) { read, total ->
-                    DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
-                }
+        mediaUrls.forEachIndexed { idx, u ->
+            currentFileIndex++
+            val fileNum = currentFileIndex
+            val itemIsPhoto = isImageMediaUrl(u, isPhotoMedia)
+            val itemExt = if (itemIsPhoto) {
+                inferImageExtension(u)
+            } else {
+                ext.takeIf { it.isNotBlank() && it !in listOf("jpg", "jpeg", "png", "webp") } ?: "mp4"
+            }
+            val displayName = Storage.resolveUniqueFileName(
+                applicationContext,
+                platform,
+                if (isStory) "story" else "post",
+                author,
+                timestamp,
+                itemExt,
+                index = if (mediaUrls.size > 1) idx + 1 else null,
+            )
+            val tmpPrefix = if (itemIsPhoto) "tmp_img" else "tmp_vid"
+            val f = downloadTo(tmpDir, "${tmpPrefix}_${System.currentTimeMillis()}-$idx", u, cookie, mediaCookies) { read, total ->
+                DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
+            }
+            if (itemIsPhoto) {
                 val published = Storage.publishImage(applicationContext, f, targetDir, displayName)
                 f.delete()
                 if (published != null) {
-                    publishedItems.add(PublishedMediaItem(published, displayName, "image/jpeg"))
+                    val mime = Storage.mimeFor(itemExt).let { if (it.startsWith("image/")) it else "image/jpeg" }
+                    publishedItems.add(PublishedMediaItem(published, displayName, mime))
+                }
+                paths.add(published?.toString() ?: "")
+                paths.add(displayName)
+            } else {
+                val mime = Storage.mimeFor(itemExt)
+                val published = Storage.publish(applicationContext, f, targetDir, displayName, mime)
+                f.delete()
+                if (published != null) {
+                    publishedItems.add(PublishedMediaItem(published, displayName, mime))
                 }
                 paths.add(published?.toString() ?: "")
                 paths.add(displayName)
             }
-        } else {
-            currentFileIndex++
-            val fileNum = currentFileIndex
-            val displayName = Storage.resolveUniqueFileName(
-                applicationContext, "TIKTOK", if (isStory) "story" else "post", author,
-                timestamp, ext,
-            )
-            val f = downloadTo(tmpDir, "tmp_vid_${System.currentTimeMillis()}", mediaUrls.first(), cookie, mediaCookies) { read, total ->
-                DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
-            }
-            val mime = Storage.mimeFor(ext)
-            val published = Storage.publish(
-                applicationContext, f, targetDir, displayName, mime,
-            )
-            f.delete()
-            if (published != null) {
-                publishedItems.add(PublishedMediaItem(published, displayName, mime))
-            }
-            paths.add(published?.toString() ?: "")
-            paths.add(displayName)
         }
 
         // Unduh audio (.m4a) HANYA jika opsi "Download Audio juga" dinyalakan
-        if (downloadAudioAlso && !audioSrc.isNullOrBlank()) {
+        if (hasAudio) {
             currentFileIndex++
             val fileNum = currentFileIndex
             runCatching {
                 val audioDisplayName = Storage.resolveUniqueFileName(
-                    applicationContext, "TIKTOK", if (isStory) "story" else "post", author,
+                    applicationContext, platform, if (isStory) "story" else "post", author,
                     timestamp, "m4a", suffix = "audio",
                 )
-                val af = downloadTo(tmpDir, "tmp_audio_opt_${System.currentTimeMillis()}", audioSrc, cookie, mediaCookies) { read, total ->
+                val af = downloadTo(tmpDir, "tmp_audio_opt_${System.currentTimeMillis()}", audioSrc!!, cookie, mediaCookies) { read, total ->
                     DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
                 }
                 val pubAudio = Storage.publishAudio(applicationContext, af, targetDir, audioDisplayName)
@@ -427,11 +481,18 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         // Host CDN publik non-webapp tidak boleh menerima sessionid, namun *.webapp-prime.tiktok.com butuh mediaCookies (tt_chain_token)
         val isExternalCdn = parsedHost.contains("tiktokcdn.com") ||
             parsedHost.contains("byteoversea.com") || parsedHost.contains("ibytedtos.com") || parsedHost.contains("musical.ly")
+        val isTwitterCdn = parsedHost.endsWith("twimg.com") || parsedHost == "x.com" ||
+            parsedHost.endsWith(".x.com") || parsedHost.endsWith("twitter.com")
         val isWebappPrime = parsedHost.contains("webapp") && isTikTokDomain
         val effectiveCookies = when {
-            isExternalCdn || !isTikTokDomain -> null
+            isTwitterCdn || isExternalCdn || !isTikTokDomain -> null
             isWebappPrime -> mediaCookies?.takeIf { it.isNotBlank() }
             else -> Http.mergeCookies(cookieHeader, mediaCookies).takeIf { it.isNotBlank() }
+        }
+        val refererHeader = when {
+            isTikTokDomain || isExternalCdn -> "https://www.tiktok.com/"
+            parsedHost == "x.com" || parsedHost.endsWith(".x.com") || parsedHost.endsWith("twitter.com") -> "https://x.com/"
+            else -> null
         }
         val chromeAndroidUa = "Mozilla/5.0 (Linux; Android 13; Redmi 9T) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
@@ -445,12 +506,14 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             val reqBuilder = Request.Builder()
                 .url(url)
                 .header("User-Agent", ua)
-                .header("Referer", "https://www.tiktok.com/")
                 .apply {
+                    refererHeader?.let { header("Referer", it) }
                     if (!effectiveCookies.isNullOrBlank()) {
                         header("Cookie", effectiveCookies)
                     }
-                    header("Range", "bytes=$startFrom-")
+                    if (startFrom > 0L) {
+                        header("Range", "bytes=$startFrom-")
+                    }
                 }
             val req = reqBuilder.build()
             try {
@@ -517,6 +580,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         const val KEY_AUDIO_ONLY = "audio_only"
         const val KEY_MEDIA_COOKIES = "media_cookies"
         const val KEY_SOURCE_URL = "source_url"
+        const val KEY_PLATFORM = "platform"
         const val TAG = "download"
         private const val LOG_TAG = "RaDownload"
     }

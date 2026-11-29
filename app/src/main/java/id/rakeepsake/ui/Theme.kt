@@ -113,6 +113,11 @@ val LocalRaColors = staticCompositionLocalOf { DarkRa }
 private val RaFontFamily: FontFamily = FontFamily(
     Font(
         resId = R.font.plus_jakarta_sans,
+        weight = FontWeight.Normal,
+        variationSettings = FontVariation.Settings(FontVariation.weight(FontWeight.Normal.weight)),
+    ),
+    Font(
+        resId = R.font.plus_jakarta_sans,
         weight = FontWeight.Medium,
         variationSettings = FontVariation.Settings(FontVariation.weight(FontWeight.Medium.weight)),
     ),

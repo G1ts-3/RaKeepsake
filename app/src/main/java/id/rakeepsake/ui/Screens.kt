@@ -67,14 +67,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import id.rakeepsake.data.Account
 import id.rakeepsake.data.AppContainer
+import id.rakeepsake.data.Platform
 import id.rakeepsake.data.Post
 import id.rakeepsake.net.TiktokResolver
+import id.rakeepsake.net.TwitterResolver
 import id.rakeepsake.util.MediaType
 import id.rakeepsake.util.Storage
 import id.rakeepsake.work.DownloadProgress
 import id.rakeepsake.work.DownloadProgressHolder
 import id.rakeepsake.work.PostWatchWorker
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
@@ -108,12 +111,13 @@ fun PostScreen(
         onLinkConsumed()
     }
 
-    // Periksa papan klip sekali untuk banner saran tempel otomatis (Audit §4.5 #2)
+    // Periksa papan klip setelah frame pertama selesai agar Binder IPC tidak menghambat render tab pertama
     LaunchedEffect(Unit) {
         if (link.isBlank()) {
+            delay(150L)
             runCatching {
                 val clip = clipboardManager.getText()?.text?.trim()
-                if (!clip.isNullOrBlank() && clip.contains("tiktok.com")) {
+                if (!clip.isNullOrBlank() && (clip.contains("tiktok.com", ignoreCase = true) || TwitterResolver.isTwitterUrl(clip))) {
                     clipboardSuggestion = clip
                 }
             }
@@ -132,7 +136,7 @@ fun PostScreen(
         Box(Modifier.fillMaxWidth()) {
             ScreenHeader(
                 title = "Postingan",
-                subtitle = "Unduh tanpa watermark",
+                subtitle = "TikTok & X/Twitter · foto & video",
                 actionIcon = Icons.Filled.Refresh,
                 actionDesc = "Segarkan & cek akun",
                 onAction = {
@@ -182,7 +186,8 @@ fun PostScreen(
                         Icon(Icons.Filled.ContentPaste, null, tint = Ra.colors.sun, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
                         Text(
-                            "Tautan TikTok terdeteksi di papan klip",
+                            if (TwitterResolver.isTwitterUrl(clipUrl)) "Tautan X/Twitter terdeteksi di papan klip"
+                            else "Tautan TikTok terdeteksi di papan klip",
                             style = MaterialTheme.typography.bodySmall,
                             color = Ra.colors.text,
                             modifier = Modifier.weight(1f),
@@ -213,7 +218,15 @@ fun PostScreen(
                     value = link,
                     onValueChange = { link = it },
                     modifier = Modifier.weight(1f),
-                    placeholder = { Text("Tempel tautan TikTok…", color = Ra.colors.textMuted) },
+                    placeholder = {
+                        Text(
+                            "Tempel link TikTok atau X…",
+                            color = Ra.colors.textMuted,
+                            maxLines = 1,
+                            softWrap = false,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    },
                     singleLine = true,
                     shape = RoundedCornerShape(14.dp),
                     trailingIcon = {
@@ -250,14 +263,26 @@ fun PostScreen(
                 if (hasLink) {
                     Button(
                         onClick = {
-                            val u = TiktokResolver.extractUrl(link)
-                            if (!u.contains("tiktok.com", ignoreCase = true)) {
-                                message = "Tautan ini belum didukung."
+                            val isTwitter = TwitterResolver.isTwitterUrl(link)
+                            val u = if (isTwitter) TwitterResolver.extractUrl(link) else TiktokResolver.extractUrl(link)
+                            val isTiktok = u.contains("tiktok.com", ignoreCase = true)
+                            if (!isTwitter && !isTiktok) {
+                                message = "Tautan ini belum didukung. Tempel tautan TikTok atau X/Twitter."
                                 return@Button
                             }
-                            val initAuthor = TiktokResolver.extractAuthorHandle(u) ?: "tiktok"
-                            val initType = if (u.contains("/story/", ignoreCase = true)) "STORY" else "VIDEO"
-                            val newPostId = "manual_${System.currentTimeMillis()}"
+                            if (isTwitter && TwitterResolver.tweetIdFrom(u) == null && !u.contains("t.co/", ignoreCase = true)) {
+                                message = "Tempel tautan postingan X/Twitter (/status/...) atau daftarkan akun di tab Akun."
+                                return@Button
+                            }
+                            val initAuthor = if (isTwitter) {
+                                TwitterResolver.extractAuthorHandle(u) ?: "twitter"
+                            } else {
+                                TiktokResolver.extractAuthorHandle(u) ?: "tiktok"
+                            }
+                            val initType = if (!isTwitter && u.contains("/story/", ignoreCase = true)) "STORY" else "VIDEO"
+                            val platformName = if (isTwitter) Platform.TWITTER.name else Platform.TIKTOK.name
+                            val newPostId = if (isTwitter) "manual_tw_${System.currentTimeMillis()}" else "manual_${System.currentTimeMillis()}"
+                            val effectiveAudioOnly = audioOnly && !isTwitter
                             scope.launch(Dispatchers.IO) {
                                 container.db.posts().insert(
                                     Post(
@@ -276,11 +301,16 @@ fun PostScreen(
                                     author = initAuthor,
                                     caption = "",
                                     type = initType,
-                                    audioOnly = audioOnly,
+                                    audioOnly = effectiveAudioOnly,
                                     sourceUrl = u,
+                                    platform = platformName,
                                 )
                             }
-                            message = if (audioOnly) "Unduhan media & audio dimulai." else "Unduhan dimulai."
+                            message = when {
+                                isTwitter -> "Unduhan media X/Twitter dimulai."
+                                effectiveAudioOnly -> "Unduhan media & audio dimulai."
+                                else -> "Unduhan dimulai."
+                            }
                             link = ""
                             clipboardSuggestion = null
                         },
@@ -310,8 +340,9 @@ fun PostScreen(
         }
 
         // Filter chips & Riwayat
-        val storyCount = posts.count { it.type == "STORY" }
-        val feedCount = posts.count { it.type != "STORY" }
+        val (storyCount, feedCount) = remember(posts) {
+            posts.count { it.type == "STORY" } to posts.count { it.type != "STORY" }
+        }
         val filteredPosts = remember(posts, postFilter) {
             when (postFilter) {
                 "Story" -> posts.filter { it.type == "STORY" }
@@ -379,7 +410,7 @@ fun PostScreen(
                 Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) {
                     EmptyState(
                         if (postFilter != "Semua") "Tidak ada item untuk filter ini."
-                        else "Belum ada unduhan.\nTempel tautan TikTok di atas untuk mulai menyimpan.",
+                        else "Belum ada unduhan.\nTempel tautan TikTok atau X/Twitter di atas untuk mulai menyimpan.",
                     )
                 }
             } else {
@@ -400,23 +431,35 @@ fun PostScreen(
                         }
                     }
                 items(filteredPosts, key = { it.id }, contentType = { "post" }) { post ->
+                    val isTwitterPost = post.postId.startsWith("tw_") ||
+                        post.postId.startsWith("manual_tw_") ||
+                        TwitterResolver.isTwitterUrl(post.sourceUrl)
+                    val postPlatform = if (isTwitterPost) Platform.TWITTER.name else Platform.TIKTOK.name
+                    val matchedAccount = accounts.firstOrNull { it.id == post.accountId && post.accountId > 0L }
+                        ?: accounts.firstOrNull { it.platform == postPlatform && it.handle.equals(post.author, ignoreCase = true) }
+                        ?: accountByHandle[post.author.lowercase()]
                     PostCard(
                         post = post,
-                        authorAccount = accountByHandle[post.author.lowercase()],
+                        authorAccount = matchedAccount,
                         progress = progressMap[post.postId],
                         onRetry = if (post.status == "FAILED") {
                             {
-                                val rawPostId = post.postId.removePrefix("tt_${post.author}_")
-                                val isStory = post.type == "STORY" || post.caption.contains("story", ignoreCase = true)
+                                val rawTwId = post.postId.removePrefix("tw_${post.author}_")
+                                val rawTtId = post.postId.removePrefix("tt_${post.author}_")
+                                val isStory = !isTwitterPost && (post.type == "STORY" || post.caption.contains("story", ignoreCase = true))
                                 val url = post.sourceUrl.ifBlank {
                                     when {
+                                        TwitterResolver.isTwitterUrl(post.caption) -> TwitterResolver.extractUrl(post.caption)
                                         post.caption.contains("tiktok.com", ignoreCase = true) -> TiktokResolver.extractUrl(post.caption)
-                                        !post.postId.startsWith("manual_") && rawPostId.all { it.isDigit() } && rawPostId.isNotBlank() ->
-                                            if (isStory) "https://www.tiktok.com/@${post.author}/story/$rawPostId"
-                                            else "https://www.tiktok.com/@${post.author}/video/$rawPostId"
+                                        isTwitterPost && rawTwId.all { it.isDigit() } && rawTwId.isNotBlank() ->
+                                            "https://x.com/${post.author}/status/$rawTwId"
+                                        !post.postId.startsWith("manual_") && rawTtId.all { it.isDigit() } && rawTtId.isNotBlank() ->
+                                            if (isStory) "https://www.tiktok.com/@${post.author}/story/$rawTtId"
+                                            else "https://www.tiktok.com/@${post.author}/video/$rawTtId"
                                         else -> ""
                                     }
                                 }
+                                val retryPlatform = if (isTwitterPost || TwitterResolver.isTwitterUrl(url)) Platform.TWITTER.name else Platform.TIKTOK.name
                                 if (url.isBlank()) {
                                     Toast.makeText(context, "Tautan asli tidak tersimpan, silakan tempel ulang di atas", Toast.LENGTH_SHORT).show()
                                 } else {
@@ -431,8 +474,9 @@ fun PostScreen(
                                             accountId = post.accountId,
                                             type = post.type,
                                             ext = if (post.type == "PHOTO") "jpg" else "mp4",
-                                            audioOnly = audioOnly,
+                                            audioOnly = audioOnly && retryPlatform != Platform.TWITTER.name,
                                             sourceUrl = url,
+                                            platform = retryPlatform,
                                         )
                                     }
                                 }

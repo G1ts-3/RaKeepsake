@@ -51,6 +51,14 @@
                 <data android:scheme="https" android:host="m.tiktok.com" />
                 <data android:scheme="https" android:host="vm.tiktok.com" />
                 <data android:scheme="https" android:host="vt.tiktok.com" />
+                <data android:scheme="https" android:host="x.com" />
+                <data android:scheme="https" android:host="www.x.com" />
+                <data android:scheme="https" android:host="twitter.com" />
+                <data android:scheme="https" android:host="www.twitter.com" />
+                <data android:scheme="https" android:host="mobile.twitter.com" />
+                <data android:scheme="https" android:host="fxtwitter.com" />
+                <data android:scheme="https" android:host="vxtwitter.com" />
+                <data android:scheme="https" android:host="fixupx.com" />
                 <data android:scheme="https" android:host="www.showroom-live.com" />
                 <data android:scheme="https" android:host="www.idn.app" />
             </intent-filter>

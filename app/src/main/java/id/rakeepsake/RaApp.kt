@@ -21,7 +21,29 @@ class RaApp : Application(), ImageLoaderFactory {
 
     override fun newImageLoader(): ImageLoader =
         ImageLoader.Builder(this)
-            .okHttpClient { id.rakeepsake.net.Http.client }
+            .okHttpClient {
+                id.rakeepsake.net.Http.client.newBuilder()
+                    .addInterceptor { chain ->
+                        val req = chain.request()
+                        val host = req.url.host.lowercase()
+                        val isTikTokCdn = host.contains("tiktokcdn") ||
+                            host.contains("ibytedtos") ||
+                            host.contains("tiktok") ||
+                            host.contains("muscdn")
+                        val builder = req.newBuilder()
+                        if (req.header("User-Agent").isNullOrBlank()) {
+                            builder.header("User-Agent", id.rakeepsake.net.Http.UA_WEB)
+                        }
+                        if (req.header("Accept").isNullOrBlank()) {
+                            builder.header("Accept", "image/webp,image/png,image/jpeg,*/*;q=0.8")
+                        }
+                        if (isTikTokCdn && req.header("Referer").isNullOrBlank()) {
+                            builder.header("Referer", "https://www.tiktok.com/")
+                        }
+                        chain.proceed(builder.build())
+                    }
+                    .build()
+            }
             .allowRgb565(true)
             .crossfade(false)
             .memoryCache {

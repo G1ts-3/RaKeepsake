@@ -15,17 +15,22 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.SubcomposeLayout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.BorderStroke
@@ -85,6 +90,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
 import androidx.compose.ui.Alignment
@@ -108,6 +114,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import coil.request.CachePolicy
 import coil.request.ImageRequest
 import id.rakeepsake.R
 import id.rakeepsake.data.Account
@@ -133,6 +140,7 @@ fun openLivePlatformUrl(context: Context, platform: String, handle: String) {
 
 fun platformNiceName(platform: String): String = when (platform) {
     Platform.TIKTOK.name -> "TikTok"
+    Platform.TWITTER.name -> "Twitter / X"
     Platform.SHOWROOM.name -> "SHOWROOM"
     Platform.IDN.name -> "IDN"
     else -> platform
@@ -341,6 +349,10 @@ fun RaBadge(
     }
 }
 
+private val RaAnimatorsEnabled by lazy(LazyThreadSafetyMode.NONE) {
+    runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
+}
+
 /** Avatar akun dengan cincin emas berdenyut lembut saat sedang live (Audit §5.4). */
 @Composable
 fun LiveRingAvatar(
@@ -350,23 +362,25 @@ fun LiveRingAvatar(
     modifier: Modifier = Modifier,
     onAvatarError: (() -> Unit)? = null,
 ) {
-    val animatorsEnabled = remember { runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true) }
-    val ringAlpha = if (isLive && animatorsEnabled) {
+    val ringAlphaState: State<Float>? = if (isLive && RaAnimatorsEnabled) {
         val t = rememberInfiniteTransition(label = "live_ring")
-        val a by t.animateFloat(
+        t.animateFloat(
             initialValue = 0.35f,
             targetValue = 1f,
             animationSpec = infiniteRepeatable(tween(1100), RepeatMode.Reverse),
             label = "ring_alpha",
         )
-        a
-    } else if (isLive) 0.9f else 0f
+    } else null
 
+    val sunColor = Ra.colors.sun
     val platformColor = when (account.platform) {
-        "TIKTOK" -> Ra.colors.sun
-        "SHOWROOM" -> Color(0xFF64B5F6)
+        Platform.TIKTOK.name -> Ra.colors.sun
+        Platform.TWITTER.name -> Color(0xFF38BDF8)
+        Platform.SHOWROOM.name -> Color(0xFF64B5F6)
         else -> Color(0xFFFF5A4F)
     }
+    val innerBorder = if (isLive) sunColor.copy(alpha = 0.5f) else Ra.colors.outline
+    val avatarBg = platformColor.copy(alpha = 0.16f)
 
     Box(
         modifier = modifier.size(if (isLive) size + 10.dp else size),
@@ -376,48 +390,73 @@ fun LiveRingAvatar(
             Box(
                 Modifier
                     .size(size + 10.dp)
-                    .border(2.5.dp, Ra.colors.sun.copy(alpha = ringAlpha), CircleShape),
+                    .drawBehind {
+                        val strokePx = 2.5.dp.toPx()
+                        val a = ringAlphaState?.value ?: 0.9f
+                        drawCircle(
+                            color = sunColor.copy(alpha = a),
+                            radius = (this.size.minDimension - strokePx) * 0.5f,
+                            style = Stroke(width = strokePx),
+                        )
+                    },
             )
         }
-        Surface(
-            shape = CircleShape,
-            color = platformColor.copy(alpha = 0.16f),
-            border = BorderStroke(1.dp, if (isLive) Ra.colors.sun.copy(alpha = 0.5f) else Ra.colors.outline),
-            modifier = Modifier.size(size),
+        Box(
+            modifier = Modifier
+                .size(size)
+                .clip(CircleShape)
+                .background(avatarBg)
+                .border(1.dp, innerBorder, CircleShape),
+            contentAlignment = Alignment.Center,
         ) {
             val avatarUrl = account.avatarUrl
             var imageLoaded by remember(avatarUrl) { mutableStateOf(false) }
+            var retryTick by remember(avatarUrl) { mutableIntStateOf(0) }
+            var hasError by remember(avatarUrl) { mutableStateOf(false) }
 
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                if (!imageLoaded || avatarUrl.isNullOrBlank()) {
-                    Text(
-                        account.displayName.ifBlank { account.handle }.take(1).uppercase().ifBlank { "?" },
-                        color = platformColor,
-                        style = MaterialTheme.typography.titleMedium.copy(fontSize = if (size >= 52.dp) 20.sp else 16.sp),
-                    )
+            LaunchedEffect(hasError, avatarUrl) {
+                if (hasError && retryTick < 2 && !avatarUrl.isNullOrBlank()) {
+                    delay(if (retryTick == 0) 1500L else 4000L)
+                    hasError = false
+                    retryTick++
                 }
-                if (!avatarUrl.isNullOrBlank()) {
-                    val ctx = LocalContext.current
-                    val avatarReq = remember(avatarUrl) {
-                        ImageRequest.Builder(ctx)
-                            .data(avatarUrl)
-                            .size(160)
-                            .allowRgb565(true)
-                            .crossfade(false)
-                            .build()
-                    }
-                    AsyncImage(
-                        model = avatarReq,
-                        contentDescription = account.displayName.ifBlank { account.handle },
-                        contentScale = ContentScale.Crop,
-                        onSuccess = { imageLoaded = true },
-                        onError = {
-                            imageLoaded = false
-                            onAvatarError?.invoke()
-                        },
-                        modifier = Modifier.fillMaxSize().clip(CircleShape),
-                    )
+            }
+
+            if (!imageLoaded || avatarUrl.isNullOrBlank()) {
+                Text(
+                    account.displayName.ifBlank { account.handle }.take(1).uppercase().ifBlank { "?" },
+                    color = platformColor,
+                    style = MaterialTheme.typography.titleMedium.copy(fontSize = if (size >= 52.dp) 20.sp else 16.sp),
+                )
+            }
+            if (!avatarUrl.isNullOrBlank()) {
+                val ctx = LocalContext.current
+                val avatarReq = remember(avatarUrl, retryTick) {
+                    ImageRequest.Builder(ctx)
+                        .data(avatarUrl)
+                        .size(160)
+                        .allowRgb565(true)
+                        .crossfade(false)
+                        .apply {
+                            if (retryTick > 0) memoryCachePolicy(CachePolicy.WRITE_ONLY)
+                        }
+                        .build()
                 }
+                AsyncImage(
+                    model = avatarReq,
+                    contentDescription = account.displayName.ifBlank { account.handle },
+                    contentScale = ContentScale.Crop,
+                    onSuccess = {
+                        imageLoaded = true
+                        hasError = false
+                    },
+                    onError = {
+                        imageLoaded = false
+                        hasError = true
+                        if (retryTick == 0) onAvatarError?.invoke()
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
             }
         }
     }
@@ -871,13 +910,13 @@ fun ScrollCollapsibleBody(
 ) {
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
+    val hostView = LocalView.current
     val coroutineScope = rememberCoroutineScope()
-    var headerHeightPx by remember { mutableIntStateOf(0) }
+    val headerHeightRef = remember { intArrayOf(0) }
     val offsetPx = remember { mutableFloatStateOf(0f) }
     val snapHolder = remember { object { var job: Job? = null } }
     val latestCanCollapse by rememberUpdatedState(canCollapse)
     val latestOnAutoResetScroll by rememberUpdatedState(onAutoResetScroll)
-    val canCollapseNow by remember { derivedStateOf { latestCanCollapse(headerHeightPx) } }
 
     fun animateOffsetTo(target: Float, durationMs: Int = 140) {
         snapHolder.job?.cancel()
@@ -895,32 +934,34 @@ fun ScrollCollapsibleBody(
         if (offsetPx.floatValue != 0f) offsetPx.floatValue = 0f
     }
 
-    LaunchedEffect(canCollapseNow) {
-        if (!canCollapseNow) {
-            if (offsetPx.floatValue < 0f) {
-                animateOffsetTo(0f, 160)
+    LaunchedEffect(Unit) {
+        snapshotFlow {
+            val h = headerHeightRef[0]
+            h > 0 && !latestCanCollapse(h)
+        }.collect { cannotCollapse ->
+            if (cannotCollapse) {
+                if (offsetPx.floatValue < 0f) {
+                    animateOffsetTo(0f, 160)
+                }
+                latestOnAutoResetScroll?.invoke()
             }
-            latestOnAutoResetScroll?.invoke()
         }
     }
 
-    val headerHeightDp = remember(headerHeightPx, density) {
-        with(density) { headerHeightPx.toDp() }
-    }
-
-    val nestedScroll = remember(focusManager) {
+    val nestedScroll = remember(focusManager, hostView) {
         var lastDy = 0f
         object : NestedScrollConnection {
             override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (headerHeightPx <= 0) return Offset.Zero
+                val curHeaderH = headerHeightRef[0]
+                if (curHeaderH <= 0) return Offset.Zero
                 val dy = available.y
                 if (dy != 0f) snapHolder.job?.cancel()
-                val maxHide = headerHeightPx.toFloat()
+                val maxHide = curHeaderH.toFloat()
                 val cur = offsetPx.floatValue
                 if (abs(dy) >= 2f) lastDy = dy
-                if (dy < 0f && cur > -maxHide && latestCanCollapse(headerHeightPx)) {
+                if (dy < 0f && cur > -maxHide && latestCanCollapse(curHeaderH)) {
                     val next = (cur + dy).coerceAtLeast(-maxHide)
-                    if (next < -maxHide * 0.35f && cur >= -maxHide * 0.35f) {
+                    if (next < -maxHide * 0.35f && cur >= -maxHide * 0.35f && hostView.hasFocus()) {
                         focusManager.clearFocus()
                     }
                     val delta = next - cur
@@ -938,7 +979,8 @@ fun ScrollCollapsibleBody(
             }
 
             override fun onPostScroll(consumed: Offset, available: Offset, source: NestedScrollSource): Offset {
-                if (headerHeightPx <= 0) return Offset.Zero
+                val curHeaderH = headerHeightRef[0]
+                if (curHeaderH <= 0) return Offset.Zero
                 val cur = offsetPx.floatValue
                 val dy = available.y
                 if (dy > 0f && cur < 0f) {
@@ -952,13 +994,14 @@ fun ScrollCollapsibleBody(
             }
 
             override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                val maxHide = headerHeightPx.toFloat()
+                val curHeaderH = headerHeightRef[0]
+                val maxHide = curHeaderH.toFloat()
                 val cur = offsetPx.floatValue
                 val vy = consumed.y + available.y
                 val dirSnapshot = lastDy
                 lastDy = 0f
-                if (headerHeightPx <= 0 || cur >= 0f) return Velocity.Zero
-                if (!latestCanCollapse(headerHeightPx)) {
+                if (curHeaderH <= 0 || cur >= 0f) return Velocity.Zero
+                if (!latestCanCollapse(curHeaderH)) {
                     animateOffsetTo(0f, 150)
                     return Velocity.Zero
                 }
@@ -978,7 +1021,8 @@ fun ScrollCollapsibleBody(
         }
     }
 
-    Box(
+    val bgColor = Ra.colors.bg
+    SubcomposeLayout(
         modifier = modifier
             .fillMaxWidth()
             .clipToBounds()
@@ -997,8 +1041,9 @@ fun ScrollCollapsibleBody(
                         val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                         if (!ch.pressed) {
                             val cur = offsetPx.floatValue
-                            val h = headerHeightPx.toFloat()
-                            val collapsible = latestCanCollapse(headerHeightPx)
+                            val curHeaderH = headerHeightRef[0]
+                            val h = curHeaderH.toFloat()
+                            val collapsible = latestCanCollapse(curHeaderH)
                             if (cur < 0f && (!collapsible || (!ch.isConsumed && cur > -h))) {
                                 val totalDy = ch.position.y - startY
                                 val target = when {
@@ -1024,35 +1069,43 @@ fun ScrollCollapsibleBody(
                     }
                 }
             },
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .graphicsLayer {
-                    val maxHide = headerHeightPx.toFloat()
-                    translationY = if (maxHide > 0f) {
-                        (maxHide + offsetPx.floatValue).coerceIn(0f, maxHide)
-                    } else 0f
-                },
-        ) {
-            content(headerHeightDp)
-        }
+    ) { constraints ->
+        val headerConstraints = constraints.copy(minWidth = 0, minHeight = 0)
+        val headerPlaceables = subcompose("header") {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .zIndex(1f)
+                    .graphicsLayer {
+                        val maxHide = headerHeightRef[0].toFloat()
+                        translationY = if (maxHide > 0f) offsetPx.floatValue.coerceIn(-maxHide, 0f) else 0f
+                    }
+                    .background(bgColor),
+            ) {
+                header()
+            }
+        }.map { it.measure(headerConstraints) }
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .align(Alignment.TopStart)
-                .zIndex(1f)
-                .graphicsLayer {
-                    val maxHide = headerHeightPx.toFloat()
-                    translationY = if (maxHide > 0f) {
-                        offsetPx.floatValue.coerceIn(-maxHide, 0f)
-                    } else 0f
-                }
-                .background(Ra.colors.bg)
-                .onSizeChanged { headerHeightPx = it.height },
-        ) {
-            header()
+        val hPx = headerPlaceables.maxOfOrNull { it.height } ?: 0
+        headerHeightRef[0] = hPx
+        val hDp = with(density) { hPx.toDp() }
+
+        val contentPlaceables = subcompose("content") {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val maxHide = headerHeightRef[0].toFloat()
+                        translationY = if (maxHide > 0f) (maxHide + offsetPx.floatValue).coerceIn(0f, maxHide) else 0f
+                    },
+            ) {
+                content(hDp)
+            }
+        }.map { it.measure(constraints) }
+
+        layout(constraints.maxWidth, constraints.maxHeight) {
+            contentPlaceables.forEach { it.placeRelative(0, 0) }
+            headerPlaceables.forEach { it.placeRelative(0, 0) }
         }
     }
 }
