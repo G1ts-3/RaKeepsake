@@ -21,7 +21,6 @@ import kotlinx.serialization.json.Json
 import platform.AVFAudio.AVAudioSession
 import platform.AVFAudio.AVAudioSessionCategoryPlayback
 import platform.AVFAudio.setActive
-import platform.AVFAudio.setCategory
 import platform.AVFoundation.AVAsset
 import platform.AVFoundation.AVAssetExportPresetPassthrough
 import platform.AVFoundation.AVAssetExportSession
