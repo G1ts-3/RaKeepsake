@@ -680,7 +680,8 @@ class SharedAppController(
                 updateAccount(acc.copy(avatarUrl = status.avatarUrl))
             }
 
-            if (status.live && !status.streamUrl.isNullOrBlank()) {
+            if (status.live) {
+                val hasUrl = !status.streamUrl.isNullOrBlank()
                 val isRec = activeRecordJobs[acc.id]?.isActive == true
                 newLiveMap[acc.id] = ActiveLiveInfo(
                     accountId = acc.id,
@@ -694,11 +695,18 @@ class SharedAppController(
                 updateAccount(acc.copy(lastLiveAt = TimeUtil.currentTimeMillis()))
 
                 val shouldAutoRecord = acc.recordLive && !acc.notifyOnly && inSchedule
-                if (shouldAutoRecord && !isRec) {
+                if (shouldAutoRecord && hasUrl && !isRec) {
                     startRecordingFor(acc, status.streamUrl!!, status.title.orEmpty())
                     anyRecorded = true
-                } else if (!shouldAutoRecord) {
-                    bridge.notify("${acc.displayName} sedang LIVE", status.title ?: "Siaran langsung dimulai")
+                } else if (!shouldAutoRecord || !hasUrl) {
+                    bridge.notify(
+                        "${acc.displayName} sedang LIVE",
+                        if (shouldAutoRecord && !hasUrl) {
+                            "Live audio/terproteksi terdeteksi; menunggu URL stream (cek Session ID bila privat)"
+                        } else {
+                            status.title ?: "Siaran langsung dimulai"
+                        },
+                    )
                 }
             }
         }
@@ -718,8 +726,12 @@ class SharedAppController(
                     else -> null
                 }
             }.getOrNull()
-            if (status == null || !status.live || status.streamUrl.isNullOrBlank()) {
+            if (status == null || !status.live) {
                 showBanner("@${account.handle} sedang tidak live.")
+                return@launch
+            }
+            if (status.streamUrl.isNullOrBlank()) {
+                showBanner("@${account.handle} sedang live, namun stream audio/privat belum tersedia untuk direkam.")
                 return@launch
             }
             startRecordingFor(account, status.streamUrl!!, status.title.orEmpty())

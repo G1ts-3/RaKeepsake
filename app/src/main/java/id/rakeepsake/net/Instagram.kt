@@ -94,6 +94,12 @@ object InstagramResolver {
     internal fun parsePostHtmlFallback(html: String, shortcode: String): ResolvedMedia? =
         SharedInstagramResolver.parsePostHtmlFallback(html, shortcode)
 
+    internal fun parseProfileEmbedHtml(html: String, expectedHandle: String) =
+        SharedInstagramResolver.parseProfileEmbedHtml(html, expectedHandle)
+
+    internal fun parsePostEmbedHtml(html: String, shortcode: String): ResolvedMedia? =
+        SharedInstagramResolver.parsePostEmbedHtml(html, shortcode)
+
     internal fun parseLiveFromReelsMedia(body: String, expectedHandle: String, userId: String): LiveStatus? =
         SharedInstagramResolver.parseLiveFromReelsMedia(body, expectedHandle, userId)
 

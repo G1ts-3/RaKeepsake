@@ -94,10 +94,10 @@ class IosPlatformBridge : PlatformBridge {
     private val fm = NSFileManager.defaultManager
 
     override val appVersionName: String
-        get() = (NSBundle.mainBundle.infoDictionary?.get("CFBundleShortVersionString") as? String) ?: "0.3.0"
+        get() = (NSBundle.mainBundle.infoDictionary?.get("CFBundleShortVersionString") as? String) ?: "0.3.1"
 
     override val appVersionCode: Int
-        get() = (NSBundle.mainBundle.infoDictionary?.get("CFBundleVersion") as? String)?.toIntOrNull() ?: 10
+        get() = (NSBundle.mainBundle.infoDictionary?.get("CFBundleVersion") as? String)?.toIntOrNull() ?: 11
 
     override val assetExtension: String = ".ipa"
 

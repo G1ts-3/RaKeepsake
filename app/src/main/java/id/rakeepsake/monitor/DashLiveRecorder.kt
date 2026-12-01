@@ -72,7 +72,11 @@ class DashLiveRecorder(
                 }
 
                 val currentUrl = manifestUrl ?: continue
-                val mpdXml = fetchText(currentUrl)
+                val mpdXml = if (currentUrl.trimStart().startsWith("<MPD", ignoreCase = true)) {
+                    currentUrl
+                } else {
+                    fetchText(currentUrl)
+                }
                 if (mpdXml.isNullOrBlank()) {
                     consecutiveFail++
                     if (consecutiveFail >= 3) manifestUrl = null

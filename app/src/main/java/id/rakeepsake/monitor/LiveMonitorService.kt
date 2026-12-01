@@ -32,6 +32,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -218,21 +219,32 @@ class LiveMonitorService : LifecycleService() {
                 now >= cooldownEnd
             }
 
-            val sem = Semaphore(2)
+            android.util.Log.d("LiveMonitorService", "tick mulai: ${toCheck.size} akun (inSched=$inSchedule)")
+            val sem = Semaphore(4)
             val checkResults = coroutineScope {
                 toCheck.map { account ->
                     async(Dispatchers.IO) {
                         sem.withPermit {
+                            val t0 = System.currentTimeMillis()
                             try {
-                                val st = checkLive(account)
-                                account to st
+                                val st = withTimeoutOrNull(20_000L) { checkLive(account) }
+                                val dt = System.currentTimeMillis() - t0
+                                if (st == null) {
+                                    android.util.Log.w("LiveMonitorService", "checkLive timeout @${account.handle} (${account.platform}) (${dt}ms)")
+                                    null
+                                } else {
+                                    android.util.Log.d("LiveMonitorService", "check @${account.handle} (${account.platform}) -> live=${st.live} hasUrl=${!st.streamUrl.isNullOrBlank()} rl=${st.rateLimited} (${dt}ms)")
+                                    account to st
+                                }
                             } catch (t: Throwable) {
+                                android.util.Log.w("LiveMonitorService", "checkLive @${account.handle} (${account.platform}) gagal: ${t.message}")
                                 null
                             }
                         }
                     }
                 }.awaitAll().filterNotNull()
             }
+            android.util.Log.d("LiveMonitorService", "tick selesai ${System.currentTimeMillis() - now}ms (${checkResults.size}/${toCheck.size})")
 
             for ((account, status) in checkResults) {
                 val resolvedAvatar = status.avatarUrl
@@ -245,15 +257,23 @@ class LiveMonitorService : LifecycleService() {
                     )
                     container.db.accounts().setLastLiveAt(account.id, now)
                     val shouldRecord = account.recordLive && (s?.autoRecord ?: true) && inSchedule && !account.notifyOnly
-                    android.util.Log.i("LiveMonitorService", "Live terdeteksi @${account.handle}: shouldRecord=$shouldRecord (recLive=${account.recordLive}, autoRec=${s?.autoRecord}, inSched=$inSchedule, notifOnly=${account.notifyOnly})")
-                    if (!shouldRecord) {
+                    val hasStreamUrl = !status.streamUrl.isNullOrBlank()
+                    android.util.Log.i("LiveMonitorService", "Live terdeteksi @${account.handle}: shouldRecord=$shouldRecord hasUrl=$hasStreamUrl (recLive=${account.recordLive}, autoRec=${s?.autoRecord}, inSched=$inSchedule, notifOnly=${account.notifyOnly})")
+                    if (!shouldRecord || !hasStreamUrl) {
+                        if (shouldRecord && !hasStreamUrl) {
+                            LiveStateHolder.lastTickError = "@${account.handle} sedang live (audio/terproteksi), menunggu URL stream…"
+                        }
                         // Notifikasi sekali per deteksi (bukan tiap tick).
                         if (notifiedLive.add(account.id)) {
                             Notifier.notify(
                                 this@LiveMonitorService, Notifier.CH_RECORD,
                                 Notifier.ID_RECORD_BASE + (account.id % 50).toInt(),
                                 "${account.displayName} sedang live!",
-                                status.title ?: "Buka ${account.platform} untuk menonton",
+                                if (shouldRecord && !hasStreamUrl) {
+                                    "Live audio/terproteksi terdeteksi; menunggu URL stream (cek Session ID bila privat)"
+                                } else {
+                                    status.title ?: "Buka ${account.platform} untuk menonton"
+                                },
                             )
                         }
                     } else {
@@ -265,7 +285,7 @@ class LiveMonitorService : LifecycleService() {
                             startRecording(account, status)
                         }
                     }
-                } else {
+                } else if (!status.rateLimited) {
                     LiveStateHolder.liveNow.remove(account.id)
                     notifiedLive.remove(account.id)
                 }
@@ -282,14 +302,14 @@ class LiveMonitorService : LifecycleService() {
             Platform.TIKTOK.name -> {
                 val cookie = settingsSnap?.tiktokSession?.takeIf { it.isNotBlank() }
                     ?: runCatching { container.settings.tiktokSession.first() }.getOrNull()
-                PlatformApi.tiktokLive(account.handle, cookie)
+                id.rakeepsake.shared.net.SharedPlatformApi.tiktokLive(account.handle, cookie)
             }
             Platform.INSTAGRAM.name -> {
                 val igCookie = runCatching { container.settings.instagramSession.first() }.getOrNull()
-                PlatformApi.instagramLive(account.handle, igCookie)
+                id.rakeepsake.shared.net.SharedPlatformApi.instagramLive(account.handle, igCookie)
             }
-            Platform.SHOWROOM.name -> PlatformApi.showroomLive(account.handle)
-            Platform.IDN.name -> PlatformApi.idnLive(account.handle)
+            Platform.SHOWROOM.name -> id.rakeepsake.shared.net.SharedPlatformApi.showroomLive(account.handle)
+            Platform.IDN.name -> id.rakeepsake.shared.net.SharedPlatformApi.idnLive(account.handle)
             else -> LiveStatus(false)
         }
     }
@@ -320,6 +340,15 @@ class LiveMonitorService : LifecycleService() {
         LiveStateHolder.liveNow[account.id] = LiveStateHolder.LiveNow(
             account.id, account.handle, account.platform, status.title, status.viewers,
         )
+        if (status.streamUrl.isNullOrBlank()) {
+            LiveStateHolder.recording.remove(account.id)
+            Notifier.notify(
+                this@LiveMonitorService, Notifier.CH_RECORD, 999,
+                "${account.displayName} sedang live!",
+                "Stream audio/privat belum tersedia untuk rekam; coba isi Session ID di Setelan.",
+            )
+            return@withContext
+        }
         startRecording(account, status)
     }
 
@@ -360,17 +389,25 @@ class LiveMonitorService : LifecycleService() {
                 ),
             )
             var lastDbProgressAt = 0L
+            var initialUrlConsumed = false
             val provider: suspend () -> String? = {
-                try {
-                    val st = checkLive(account)
-                    if (!st.live) {
-                        android.util.Log.i("LiveMonitorService", "urlProvider: @${account.handle} terdeteksi offline.")
-                        null
-                    } else {
-                        st.streamUrl ?: lastStreamUrls[account.id] ?: status.streamUrl
+                if (!initialUrlConsumed && !status.streamUrl.isNullOrBlank()) {
+                    initialUrlConsumed = true
+                    status.streamUrl
+                } else {
+                    try {
+                        val st = withTimeoutOrNull(15_000L) { checkLive(account) }
+                        if (st == null || (!st.live && st.rateLimited)) {
+                            lastStreamUrls[account.id] ?: status.streamUrl
+                        } else if (!st.live) {
+                            android.util.Log.i("LiveMonitorService", "urlProvider: @${account.handle} terdeteksi offline.")
+                            null
+                        } else {
+                            st.streamUrl ?: lastStreamUrls[account.id] ?: status.streamUrl
+                        }
+                    } catch (_: Throwable) {
+                        lastStreamUrls[account.id] ?: status.streamUrl
                     }
-                } catch (_: Throwable) {
-                    lastStreamUrls[account.id] ?: status.streamUrl
                 }
             }
             val progressCallback: (Long) -> Unit = { bytes ->

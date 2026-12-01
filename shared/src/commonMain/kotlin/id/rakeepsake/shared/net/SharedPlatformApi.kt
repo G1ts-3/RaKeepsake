@@ -8,6 +8,8 @@ import id.rakeepsake.net.PostRef
 import id.rakeepsake.net.ResolvedAccountInfo
 import id.rakeepsake.shared.util.TextCodec
 import id.rakeepsake.shared.util.TimeUtil
+import id.rakeepsake.shared.util.XmlParser
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
@@ -37,7 +39,52 @@ object SharedPlatformApi {
     private val expiresRegex = Regex("""(?:^|[?&])x-expires=(\d+)""", RegexOption.IGNORE_CASE)
     private val terminalMissingCodes = setOf(10203, 10204, 10221, 10223)
     private val cacheMutex = Mutex()
+    private val tiktokRateMutex = Mutex()
     private val tiktokUserCache = mutableMapOf<String, Pair<String, String>>()
+    private var nextTikTokSlotAt: Long = 0L
+    private var cachedTikTokGuestCookies: String = ""
+    private var cachedTikTokGuestAt: Long = 0L
+    private var lastTikTokAnonBlockedAt: Long = 0L
+
+    private suspend fun paceTikTokRequest(spacingMs: Long = 300L) {
+        val waitMs = tiktokRateMutex.withLock {
+            val now = TimeUtil.currentTimeMillis()
+            val slot = maxOf(now, nextTikTokSlotAt)
+            nextTikTokSlotAt = slot + spacingMs
+            (slot - now).coerceAtLeast(0L)
+        }
+        if (waitMs > 0L) delay(waitMs)
+    }
+
+    private suspend fun getTikTokGuestCookies(forceRefresh: Boolean = false): String {
+        val now = TimeUtil.currentTimeMillis()
+        val cached = cacheMutex.withLock {
+            if (!forceRefresh && cachedTikTokGuestCookies.isNotBlank() && now - cachedTikTokGuestAt < 20 * 60_000L) {
+                cachedTikTokGuestCookies
+            } else {
+                ""
+            }
+        }
+        if (cached.isNotBlank()) return cached
+        val fetched = runCatchingNonCancel {
+            KtorHttp.getTextWithCookies(
+                "https://www.tiktok.com/live",
+                referer = "https://www.tiktok.com/",
+                headers = mapOf(
+                    "User-Agent" to KtorHttp.UA_MOBILE,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language" to "en-US,en;q=0.9",
+                ),
+            ).cookies
+        }.getOrNull().orEmpty()
+        if (fetched.isNotBlank()) {
+            cacheMutex.withLock {
+                cachedTikTokGuestCookies = fetched
+                cachedTikTokGuestAt = TimeUtil.currentTimeMillis()
+            }
+        }
+        return fetched
+    }
 
     fun isAvatarUrlExpiredOrBlank(url: String?, nowEpochSec: Long = TimeUtil.currentTimeMillis() / 1000L): Boolean {
         if (url.isNullOrBlank()) return true
@@ -140,74 +187,283 @@ object SharedPlatformApi {
 
     suspend fun tiktokLive(handle: String, cookie: String? = null): LiveStatus {
         val h = handle.removePrefix("@").trim()
-        val cookieHeader = cookie?.let { c -> if (c.contains("=")) c else "sessionid=$c; sessionid_ss=$c; sid_tt=$c" }
-        val url = "https://www.tiktok.com/api-live/user/room/?aid=1988&app_name=tiktok_web" +
-            "&device_platform=web_pc&uniqueId=$h&sourceType=54"
-        val headers = mutableMapOf("User-Agent" to KtorHttp.UA_WEB, "Referer" to "https://www.tiktok.com/@$h/live", "Accept" to "*/*")
-        if (!cookieHeader.isNullOrBlank()) headers["Cookie"] = cookieHeader
-
-        val body = try {
-            KtorHttp.getText(url, referer = "https://www.tiktok.com/@$h/live", headers = headers)
-        } catch (_: Exception) {
-            return LiveStatus(false)
+        val userCookie = cookie?.takeIf { it.isNotBlank() }
+            ?.let { c -> if (c.contains("=")) c else "sessionid=$c; sessionid_ss=$c; sid_tt=$c" }
+        var mergedCookie = userCookie.orEmpty()
+        fun buildMobHeaders(cookies: String = mergedCookie, includeReferer: Boolean = false): Map<String, String> = buildMap {
+            put("User-Agent", KtorHttp.UA_MOBILE)
+            put("Accept", "*/*")
+            put("Accept-Language", "en-US,en;q=0.9")
+            if (includeReferer) put("Referer", "https://www.tiktok.com/@$h/live")
+            if (cookies.isNotBlank()) put("Cookie", cookies)
+        }
+        fun buildPcHeaders(cookies: String = mergedCookie): Map<String, String> = buildMap {
+            put("User-Agent", KtorHttp.UA_WEB)
+            put("Referer", "https://www.tiktok.com/@$h/live")
+            put("Accept", "*/*")
+            put("Accept-Language", "en-US,en;q=0.9")
+            if (cookies.isNotBlank()) put("Cookie", cookies)
         }
 
+        var confirmedLive = false
+        var bestTitle: String? = null
+        var bestViewers: Long? = null
+        var bestAvatar: String? = null
+        var bestRoomId: String? = null
+
+        fun mergeMeta(st: LiveStatus, rid: String? = null) {
+            if (st.live) confirmedLive = true
+            if (bestTitle.isNullOrBlank() && !st.title.isNullOrBlank()) bestTitle = st.title
+            if (bestViewers == null && st.viewers != null) bestViewers = st.viewers
+            if (bestAvatar.isNullOrBlank() && !st.avatarUrl.isNullOrBlank()) bestAvatar = st.avatarUrl
+            if (bestRoomId.isNullOrBlank() && !rid.isNullOrBlank() && rid != "0") bestRoomId = rid
+        }
+
+        // 1. Utamakan device_platform=web_mobile + UA_MOBILE (terbukti lolos TLB CDN tanpa 403 Chrome WAF)
+        var gotExplicitOffline = false
+        var blockedCount = 0
+        val mobUrl = "https://www.tiktok.com/api-live/user/room/?aid=1988&app_name=tiktok_web" +
+            "&device_platform=web_mobile&uniqueId=$h&sourceType=54"
+        paceTikTokRequest(350L)
+        runCatchingNonCancel {
+            // Gunakan header minimalis seperti browser/HUC agar tidak terpicu 403 TLB
+            val raw = KtorHttp.getRaw(
+                mobUrl,
+                headers = buildMobHeaders(cookies = userCookie.orEmpty(), includeReferer = false),
+            )
+            if (raw.statusCode == 403 || raw.statusCode == 429) {
+                blockedCount++
+            } else if (raw.isSuccessful) {
+                val outcome = parseTiktokLiveRoomOutcome(raw.body, h)
+                mergeMeta(outcome.status, outcome.roomId)
+                if (outcome.status.live && !outcome.status.streamUrl.isNullOrBlank()) return outcome.status
+                if (outcome.explicitOffline) gotExplicitOffline = true
+            }
+        }
+
+        if (gotExplicitOffline && !confirmedLive) {
+            return LiveStatus(false, avatarUrl = bestAvatar)
+        }
+
+        // Jika masih belum berhasil (mis. userCookie ditolak 403 atau butuh web_pc), coba 1x tanpa membanjiri API
+        val nowMs = TimeUtil.currentTimeMillis()
+        val anonInCooldown = cacheMutex.withLock { nowMs - lastTikTokAnonBlockedAt < 25_000L }
+        val shouldRetryMobAnon = blockedCount > 0 && !userCookie.isNullOrBlank() && !anonInCooldown
+        val shouldTryWebPc = !confirmedLive && blockedCount == 0 && bestRoomId.isNullOrBlank()
+        if (!confirmedLive && (shouldRetryMobAnon || shouldTryWebPc)) {
+            val freshGuest = if (shouldTryWebPc) getTikTokGuestCookies(forceRefresh = false) else ""
+            mergedCookie = if (shouldTryWebPc) KtorHttp.mergeCookies(freshGuest, userCookie) else ""
+            paceTikTokRequest(350L)
+            val retryUrl = if (shouldRetryMobAnon) {
+                "https://www.tiktok.com/api-live/user/room/?aid=1988&uniqueId=$h&sourceType=54"
+            } else {
+                "https://www.tiktok.com/api-live/user/room/?aid=1988&app_name=tiktok_web&device_platform=web_pc&uniqueId=$h&sourceType=54"
+            }
+            val retryHeaders = if (shouldRetryMobAnon) buildMobHeaders(cookies = "", includeReferer = false) else buildPcHeaders()
+            runCatchingNonCancel {
+                val raw = KtorHttp.getRaw(retryUrl, headers = retryHeaders)
+                if (raw.statusCode == 403 || raw.statusCode == 429) {
+                    blockedCount++
+                    if (shouldRetryMobAnon) cacheMutex.withLock { lastTikTokAnonBlockedAt = TimeUtil.currentTimeMillis() }
+                } else if (raw.isSuccessful) {
+                    blockedCount = 0
+                    val outcome = parseTiktokLiveRoomOutcome(raw.body, h)
+                    mergeMeta(outcome.status, outcome.roomId)
+                    if (outcome.status.live && !outcome.status.streamUrl.isNullOrBlank()) return outcome.status
+                    if (outcome.explicitOffline) gotExplicitOffline = true
+                }
+            }
+        }
+        if (gotExplicitOffline && !confirmedLive) {
+            return LiveStatus(false, avatarUrl = bestAvatar)
+        }
+        if (blockedCount > 0 && !confirmedLive) {
+            return LiveStatus(false, avatarUrl = bestAvatar, rateLimited = true)
+        }
+
+        val baseHeaders = buildPcHeaders()
+
+        // 2. Fallback halaman profil @handle untuk memperoleh roomId bila belum tersedia
+        if (bestRoomId.isNullOrBlank()) {
+            paceTikTokRequest(250L)
+            runCatchingNonCancel {
+                val html = KtorHttp.getText(
+                    "https://www.tiktok.com/@$h",
+                    referer = "https://www.tiktok.com/",
+                    headers = baseHeaders + ("Accept" to "text/html,application/xhtml+xml,*/*"),
+                )
+                Regex(""""roomId"\s*:\s*"(\d{8,})"""").find(html)?.groupValues?.getOrNull(1)?.let { rid ->
+                    bestRoomId = rid
+                }
+            }
+        }
+
+        // 3. Fallback webcast room/info (web + mobile API) menggunakan roomId + cookie jika tersedia
+        val roomId = bestRoomId
+        if (!roomId.isNullOrBlank()) {
+            val webcastUrls = listOf(
+                "https://webcast.tiktok.com/webcast/room/info/?aid=1988&app_name=tiktok_web&device_platform=web_pc&room_id=$roomId",
+                "https://webcast16-normal-c-useast1a.tiktokv.com/webcast/room/info/?aid=1180&room_id=$roomId",
+            )
+            for (wu in webcastUrls) {
+                paceTikTokRequest(200L)
+                runCatchingNonCancel {
+                    val body = KtorHttp.getText(wu, referer = "https://www.tiktok.com/@$h/live", headers = baseHeaders)
+                    val parsed = parseWebcastRoomInfoJson(body, h)
+                    mergeMeta(parsed, roomId)
+                    if (parsed.live && !parsed.streamUrl.isNullOrBlank()) return parsed
+                }
+            }
+        }
+
+        // 4. Fallback HTML langsung halaman live (@handle/live -> SIGI_STATE / UNIVERSAL / URL pull .flv/.m3u8)
+        for (ua in listOf(KtorHttp.UA_WEB, KtorHttp.UA_MOBILE)) {
+            paceTikTokRequest(200L)
+            runCatchingNonCancel {
+                val html = KtorHttp.getText(
+                    "https://www.tiktok.com/@$h/live",
+                    referer = "https://www.tiktok.com/@$h",
+                    headers = baseHeaders + ("User-Agent" to ua) + ("Accept" to "text/html,application/xhtml+xml,*/*"),
+                )
+                parseTikTokLiveHtmlFallback(html, h)?.let { st ->
+                    mergeMeta(st, roomId)
+                    if (st.live && !st.streamUrl.isNullOrBlank()) return st
+                }
+            }
+        }
+
+        // Penting: bila status==2 (mis. audio-only/voice room tanpa URL pull publik), tetap laporkan LIVE = true!
+        if (confirmedLive) {
+            return LiveStatus(
+                live = true,
+                streamUrl = null,
+                title = bestTitle,
+                viewers = bestViewers,
+                avatarUrl = bestAvatar,
+            )
+        }
+        return LiveStatus(false, avatarUrl = bestAvatar)
+    }
+
+    private data class TiktokRoomParseOutcome(
+        val status: LiveStatus,
+        val roomId: String?,
+        val explicitOffline: Boolean,
+        val statusCode: Int,
+    )
+
+    private fun parseTiktokLiveRoomOutcome(body: String, handle: String): TiktokRoomParseOutcome {
         return try {
             val root = json.parseToJsonElement(body).jsonObject
-            val data = root["data"] as? JsonObject ?: return LiveStatus(false)
+            val statusCode = root["statusCode"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: -1
+            val data = root["data"] as? JsonObject ?: return TiktokRoomParseOutcome(LiveStatus(false), null, statusCode == 19881007, statusCode)
             val liveRoom = data["liveRoom"] as? JsonObject
             val user = data["user"] as? JsonObject
-            val status = liveRoom?.get("status")?.jsonPrimitive?.content?.toIntOrNull()
-                ?: user?.get("status")?.jsonPrimitive?.content?.toIntOrNull()
-                ?: data["status"]?.jsonPrimitive?.content?.toIntOrNull()
+            val roomId = liveRoom?.get("roomId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "0" }
+                ?: user?.get("roomId")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() && it != "0" }
+            val status = liveRoom?.get("status")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                ?: user?.get("status")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                ?: data["status"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
                 ?: 0
             val userAvatar = extractAvatarUrl(user)
-            if (status != 2) return LiveStatus(false, avatarUrl = userAvatar)
+            if (status != 2 && status != 3) {
+                val explicitOffline = statusCode == 0 && user != null && status == 4
+                return TiktokRoomParseOutcome(LiveStatus(false, avatarUrl = userAvatar), roomId, explicitOffline, statusCode)
+            }
 
-            val title = liveRoom?.get("title")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
-                ?: "${user?.get("nickname")?.jsonPrimitive?.content ?: h} Live"
-            val viewers = (liveRoom?.get("liveRoomStats") as? JsonObject)?.get("userCount")?.jsonPrimitive?.content?.toLongOrNull()
-                ?: (data["stats"] as? JsonObject)?.get("followerCount")?.jsonPrimitive?.content?.toLongOrNull()
+            val rawTitle = liveRoom?.get("title")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val nickname = user?.get("nickname")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: handle
+            val title = rawTitle ?: "$nickname Live"
+            val viewers = (liveRoom?.get("liveRoomStats") as? JsonObject)?.get("userCount")?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+                ?: (data["stats"] as? JsonObject)?.get("followerCount")?.jsonPrimitive?.contentOrNull?.toLongOrNull()
             val streamUrl = extractTiktokLiveStream(liveRoom, data)
-                ?: throw PlatformException("Live terdeteksi pada @$h tapi URL stream tidak tersedia.")
-            LiveStatus(true, streamUrl, title, viewers, userAvatar)
+            TiktokRoomParseOutcome(LiveStatus(true, streamUrl, title, viewers, userAvatar), roomId, false, statusCode)
+        } catch (_: Exception) {
+            TiktokRoomParseOutcome(LiveStatus(false), null, false, -1)
+        }
+    }
+
+    fun parseTiktokLiveRoomJson(body: String, handle: String): Pair<LiveStatus, String?> {
+        val o = parseTiktokLiveRoomOutcome(body, handle)
+        return o.status to o.roomId
+    }
+
+    fun parseWebcastRoomInfoJson(body: String, handle: String): LiveStatus {
+        return try {
+            val root = json.parseToJsonElement(body).jsonObject
+            val statusCode = root["status_code"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: -1
+            if (statusCode != 0) return LiveStatus(false)
+            val data = root["data"] as? JsonObject ?: return LiveStatus(false)
+            val roomStatus = data["status"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+            val owner = data["owner"] as? JsonObject
+            val avatar = extractAvatarUrl(owner)
+            if (roomStatus != 2 && roomStatus != 3) return LiveStatus(false, avatarUrl = avatar)
+            val title = data["title"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+                ?: "${owner?.get("nickname")?.jsonPrimitive?.contentOrNull ?: handle} Live"
+            val viewers = data["user_count"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+            val streamUrl = streamUrlFrom(data["stream_url"] as? JsonObject)
+            LiveStatus(true, streamUrl, title, viewers, avatar)
         } catch (_: Exception) {
             LiveStatus(false)
         }
     }
 
-    private fun extractTiktokLiveStream(liveRoom: JsonObject?, data: JsonObject?): String? {
-        if (liveRoom != null) {
-            val streamDataObj = (liveRoom["streamData"] as? JsonObject) ?: (liveRoom["hevcStreamData"] as? JsonObject)
-            val streamDataRaw = (streamDataObj?.get("pull_data") as? JsonObject)?.get("stream_data")?.jsonPrimitive?.content
-            if (!streamDataRaw.isNullOrBlank()) {
-                runCatching {
-                    val sdData = json.parseToJsonElement(streamDataRaw).jsonObject["data"] as? JsonObject
-                    if (sdData != null) {
-                        val preferredQualities = listOf("hd", "origin", "uhd_60", "hd_60", "sd", "ld", "auto")
-                        val streamSources = listOf("main", "backup")
-                        for (q in preferredQualities) {
-                            val qObj = sdData[q] as? JsonObject ?: continue
-                            for (src in streamSources) {
-                                (qObj[src] as? JsonObject)?.get("hls")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let { return it }
-                            }
-                        }
-                        for ((_, qElem) in sdData) {
-                            val qObj = qElem as? JsonObject ?: continue
-                            for (src in streamSources) {
-                                (qObj[src] as? JsonObject)?.get("hls")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let { return it }
-                            }
-                        }
-                        val sUrl = (liveRoom["streamUrl"] as? JsonObject) ?: (liveRoom["stream_url"] as? JsonObject)
-                        sUrl?.get("hls_pull_url")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let { return it }
-                        for (q in preferredQualities) {
-                            val qObj = sdData[q] as? JsonObject ?: continue
-                            for (src in streamSources) {
-                                (qObj[src] as? JsonObject)?.get("flv")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let { return it }
-                            }
+    fun parseTikTokLiveHtmlFallback(html: String, handle: String): LiveStatus? {
+        if (html.isBlank()) return null
+        val unescaped = XmlParser.decodeXmlEntities(html.replace("\\u002F", "/").replace("\\u0026", "&").replace("\\/", "/"))
+
+        // Cek JSON tersemat SIGI_STATE atau __UNIVERSAL_DATA_FOR_REHYDRATION__
+        for (marker in listOf("__UNIVERSAL_DATA_FOR_REHYDRATION__", "SIGI_STATE")) {
+            val start = html.indexOf(marker)
+            if (start < 0) continue
+            val first = html.indexOf('>', start)
+            val last = if (first >= 0) html.indexOf("</script>", first) else -1
+            if (first >= 0 && last > first + 1) {
+                val payload = html.substring(first + 1, last)
+                val parsedObj = runCatching { json.parseToJsonElement(payload) as? JsonObject }.getOrNull()
+                if (parsedObj != null) {
+                    val liveRoom = (parsedObj["LiveRoom"] as? JsonObject)?.get("liveRoomUserInfo") as? JsonObject
+                        ?: ((parsedObj["__DEFAULT_SCOPE__"] as? JsonObject)?.get("webapp.live-detail") as? JsonObject)?.get("liveRoomUserInfo") as? JsonObject
+                    if (liveRoom != null) {
+                        val lr = liveRoom["liveRoom"] as? JsonObject
+                        val u = liveRoom["user"] as? JsonObject
+                        val st = lr?.get("status")?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                            ?: u?.get("status")?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: 0
+                        if (st == 2 || st == 3) {
+                            val stream = extractTiktokLiveStream(lr, liveRoom)
+                            val title = lr?.get("title")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: "$handle Live"
+                            return LiveStatus(true, stream, title, null, extractAvatarUrl(u))
                         }
                     }
                 }
+            }
+        }
+
+        // Fallback regex langsung terhadap URL stream .flv / .m3u8 (pola tiktok-live-recorder).
+        // Pastikan status==2/3 hanya dianggap live bila berada di blok liveRoom akun target (bukan enum "status":2 acak di halaman).
+        val cleanHandle = Regex.escape(handle.removePrefix("@").trim())
+        val hasTargetHandle = Regex(""""uniqueId"\s*:\s*"$cleanHandle"""", RegexOption.IGNORE_CASE).containsMatchIn(unescaped)
+        val hasScopedLiveRoomMarker = hasTargetHandle &&
+            Regex(""""liveRoom"\s*:\s*\{[^{}]*"status"\s*:\s*(?:2|3)\b""").containsMatchIn(unescaped)
+        val flvs = Regex("""https?://[^\s"'<>\\]+\.flv(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
+            .findAll(unescaped).map { it.value }.filter { !it.contains("avatar", true) }.toList()
+        val bestFlv = flvs.firstOrNull { it.contains("only_audio=1") || it.contains("_or4") || it.contains("_sd") || it.contains("pull-") }
+            ?: flvs.firstOrNull()
+        val bestHls = Regex("""https?://[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?""", RegexOption.IGNORE_CASE)
+            .findAll(unescaped).map { it.value }.firstOrNull()
+        val picked = bestHls ?: bestFlv
+        if (picked != null || hasScopedLiveRoomMarker) {
+            return LiveStatus(true, picked, "$handle Live", null, null)
+        }
+        return null
+    }
+
+    internal fun extractTiktokLiveStream(liveRoom: JsonObject?, data: JsonObject?): String? {
+        if (liveRoom != null) {
+            for (sdKey in listOf("streamData", "hevcStreamData")) {
+                val streamDataObj = liveRoom[sdKey] as? JsonObject ?: continue
+                val streamDataRaw = (streamDataObj["pull_data"] as? JsonObject)?.get("stream_data")?.jsonPrimitive?.contentOrNull
+                parseStreamDataJsonString(streamDataRaw)?.let { return it }
             }
             val sUrl = (liveRoom["streamUrl"] as? JsonObject) ?: (liveRoom["stream_url"] as? JsonObject)
             streamUrlFrom(sUrl)?.let { return it }
@@ -215,12 +471,54 @@ object SharedPlatformApi {
         return streamUrlFrom(data?.get("stream_url") as? JsonObject)
     }
 
+    private fun parseStreamDataJsonString(streamDataRaw: String?): String? {
+        if (streamDataRaw.isNullOrBlank()) return null
+        val sdData = runCatching { json.parseToJsonElement(streamDataRaw).jsonObject["data"] as? JsonObject }.getOrNull()
+            ?: return null
+        val preferredVideo = listOf("hd", "origin", "uhd_60", "hd_60", "sd", "ld", "auto", "FULL_HD1", "HD1", "SD2", "SD1", "ORIGION")
+        val audioKeys = listOf("ao", "audio", "audio_only", "only_audio")
+        val streamSources = listOf("main", "backup")
+
+        fun pickProto(qKey: String, proto: String): String? {
+            val qObj = sdData[qKey] as? JsonObject ?: return null
+            for (src in streamSources) {
+                val url = (qObj[src] as? JsonObject)?.get(proto)?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http", true) }
+                if (url != null) return url
+            }
+            return null
+        }
+
+        // 1. HLS video kualitas prioritas -> kunci lainnya non-audio -> audio HLS
+        for (q in preferredVideo) pickProto(q, "hls")?.let { return it }
+        for (k in sdData.keys) if (k !in audioKeys) pickProto(k, "hls")?.let { return it }
+        for (q in audioKeys) pickProto(q, "hls")?.let { return it }
+
+        // 2. FLV video kualitas prioritas -> kunci lainnya non-audio -> audio-only ("ao" / "audio" / "?only_audio=1")
+        for (q in preferredVideo) pickProto(q, "flv")?.let { return it }
+        for (k in sdData.keys) if (k !in audioKeys) pickProto(k, "flv")?.let { return it }
+        for (q in audioKeys) pickProto(q, "flv")?.let { return it }
+        for (k in sdData.keys) {
+            pickProto(k, "lls")?.let { return it }
+            pickProto(k, "cmaf")?.let { return it }
+        }
+        return null
+    }
+
     private fun streamUrlFrom(o: JsonObject?): String? {
         if (o == null) return null
-        o["hls_pull_url"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let { return it }
-        (o["flv_pull_url"] as? JsonObject)?.values?.firstOrNull()?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let { return it }
-        o["flv_pull_url"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }?.let { return it }
-        return o["rtmp_pull_url"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+        val sdkRaw = ((o["live_core_sdk_data"] as? JsonObject)?.get("pull_data") as? JsonObject)?.get("stream_data")?.jsonPrimitive?.contentOrNull
+        parseStreamDataJsonString(sdkRaw)?.let { return it }
+        o["hls_pull_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http", true) }?.let { return it }
+        (o["hls_pull_url_map"] as? JsonObject)?.values?.firstOrNull()?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http", true) }?.let { return it }
+        val flvMap = o["flv_pull_url"] as? JsonObject
+        if (flvMap != null) {
+            for (k in listOf("FULL_HD1", "HD1", "SD2", "SD1", "ORIGION", "ao", "audio")) {
+                flvMap[k]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http", true) }?.let { return it }
+            }
+            flvMap.values.firstOrNull()?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http", true) }?.let { return it }
+        }
+        o["flv_pull_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http", true) }?.let { return it }
+        return o["rtmp_pull_url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http", true) }
     }
 
     suspend fun fetchAccountAvatar(

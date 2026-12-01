@@ -169,4 +169,65 @@ class PlatformApiTest {
         assertEquals(Platform.TIKTOK, PlatformApi.detectPlatformHint("https://www.tiktok.com/@freyajkt48"))
         assertNull(PlatformApi.detectPlatformHint("@officialJKT48"))
     }
+
+    @Test
+    fun parseTiktokLiveRoomJson_supportsAudioOnlyAoAndMissingStreamUrl() {
+        // 1. Live audio-only yang hanya memiliki kunci "ao" dengan hls kosong dan flv ?only_audio=1
+        val aoRoomJson = """
+            {
+              "statusCode": 0,
+              "data": {
+                "user": { "uniqueId": "jkt48.official", "nickname": "JKT48", "roomId": "7713600", "status": 2 },
+                "liveRoom": {
+                  "status": 2,
+                  "title": "Ngobrol Santai",
+                  "streamData": {
+                    "pull_data": {
+                      "stream_data": "{\"data\":{\"ao\":{\"main\":{\"flv\":\"https://pull-flv-l1-sg01.tiktokcdn.com/stage/stream-123.flv?only_audio=1\",\"hls\":\"\"}}}}"
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+        val aoStatus = PlatformApi.parseTiktokLiveRoomJson(aoRoomJson, "jkt48.official")
+        assertTrue(aoStatus.live)
+        assertEquals("https://pull-flv-l1-sg01.tiktokcdn.com/stage/stream-123.flv?only_audio=1", aoStatus.streamUrl)
+        assertEquals("Ngobrol Santai", aoStatus.title)
+
+        // 2. Live audio room saat status==2 dan roomId ada namun web_pc tidak menyertakan streamData (mis. @mura_aozura)
+        val missingStreamJson = """
+            {
+              "statusCode": 0,
+              "data": {
+                "user": { "uniqueId": "mura_aozura", "nickname": "mura_niori", "roomId": "7714341946415778612", "status": 2 },
+                "liveRoom": { "status": 2, "title": "", "liveRoomMode": 0 }
+              }
+            }
+        """.trimIndent()
+        val noUrlStatus = PlatformApi.parseTiktokLiveRoomJson(missingStreamJson, "mura_aozura")
+        assertTrue(noUrlStatus.live)
+        assertNull(noUrlStatus.streamUrl)
+        assertEquals("mura_niori Live", noUrlStatus.title)
+    }
+
+    @Test
+    fun parseTikTokLiveHtmlFallback_extractsDirectAudioOnlyFlv() {
+        val html = """
+            <html><body><script>{"status":2,"url":"https:\/\/pull-flv-l1.tiktokcdn.com\/stage\/audio_room.flv?only_audio=1\u0026expire=123"}</script></body></html>
+        """.trimIndent()
+        val st = PlatformApi.parseTikTokLiveHtmlFallback(html, "mura_aozura")
+        assertNotNull(st)
+        assertTrue(st!!.live)
+        assertEquals("https://pull-flv-l1.tiktokcdn.com/stage/audio_room.flv?only_audio=1&expire=123", st.streamUrl)
+    }
+
+    @Test
+    fun parseTikTokLiveHtmlFallback_ignoresUnrelatedStatus2WithoutStreamOrLiveRoom() {
+        val html = """
+            <html><body><script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"__DEFAULT_SCOPE__":{"webapp.app-context":{"status":2},"other":{"followStatus":2,"status":2}}}</script></body></html>
+        """.trimIndent()
+        val st = PlatformApi.parseTikTokLiveHtmlFallback(html, "freyajkt48")
+        assertNull(st)
+    }
 }

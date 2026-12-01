@@ -287,4 +287,39 @@ class InstagramResolverTest {
         assertEquals("Ella", info.creatorLabel)
         assertEquals(MediaType.LIVE, info.mediaType)
     }
+
+    @Test
+    fun parseEmbedHtml_extractsProfilePostsAndCaptionedVideoWithoutLogin() {
+        val rawSess = InstagramResolver.parseSession("77123456%3AsecretToken99%3A12")!!
+        val headers = InstagramResolver.buildApiHeaders(rawSess)
+        assertFalse(headers["User-Agent"].orEmpty().contains("dyrecord", ignoreCase = true))
+        assertTrue(headers["X-CSRFToken"].orEmpty().isNotBlank())
+        assertTrue(headers["Cookie"].orEmpty().contains("csrftoken=${headers["X-CSRFToken"]}"))
+
+        val profileEmbed = """
+            <html><script>
+            {"contextJSON":"{\"context\":{\"username\":\"wotsvibes\",\"full_name\":\"Wots Vibes\",\"owner_id\":\"5551234\",\"profile_pic_url\":\"https:\\/\\/scontent.cdninstagram.com\\/av.jpg\",\"graphql_media\":[{\"shortcode_media\":{\"__typename\":\"GraphSidecar\",\"shortcode\":\"DgXzTKakiz5\",\"is_video\":false,\"taken_at_timestamp\":1796055006,\"edge_media_to_caption\":{\"edges\":[{\"node\":{\"text\":\"Galeri\"}}]},\"edge_sidecar_to_children\":{\"edges\":[{\"node\":{\"is_video\":false,\"display_url\":\"https:\\/\\/scontent.cdninstagram.com\\/s1.jpg\"}},{\"node\":{\"is_video\":false,\"display_url\":\"https:\\/\\/scontent.cdninstagram.com\\/s2.jpg\"}}]}}},{\"shortcode_media\":{\"__typename\":\"GraphVideo\",\"shortcode\":\"DgXVXe1yZvE\",\"is_video\":true,\"taken_at_timestamp\":1796039483,\"display_url\":\"https:\\/\\/scontent.cdninstagram.com\\/thumb.jpg\"}}]}}"}
+            </script></html>
+        """.trimIndent()
+        val parsedProf = InstagramResolver.parseProfileEmbedHtml(profileEmbed, "wotsvibes")
+        assertNotNull(parsedProf)
+        assertEquals("5551234", parsedProf!!.userId)
+        assertEquals("Wots Vibes", parsedProf.check?.displayName)
+        assertEquals(2, parsedProf.posts.size)
+        assertFalse(parsedProf.posts[0].needsVideoResolve)
+        assertEquals(listOf("https://scontent.cdninstagram.com/s1.jpg", "https://scontent.cdninstagram.com/s2.jpg"), parsedProf.posts[0].ref.mediaUrls)
+        assertTrue(parsedProf.posts[1].needsVideoResolve)
+        assertFalse(parsedProf.posts[1].ref.isPhoto)
+
+        val postEmbed = """
+            <html><script>
+            {"contextJSON":"{\"gql_data\":{\"shortcode_media\":{\"__typename\":\"GraphVideo\",\"shortcode\":\"DgXVXe1yZvE\",\"is_video\":true,\"owner\":{\"username\":\"wotsvibes\"},\"edge_media_to_caption\":{\"edges\":[{\"node\":{\"text\":\"Reels JKT48\"}}]},\"video_url\":\"https:\\/\\/instagram.fbdo9-1.fna.fbcdn.net\\/reel.mp4?a=1\u0026b=2\"}}}"}
+            </script></html>
+        """.trimIndent()
+        val resolved = InstagramResolver.parsePostEmbedHtml(postEmbed, "DgXVXe1yZvE")
+        assertNotNull(resolved)
+        assertEquals("wotsvibes", resolved!!.author)
+        assertEquals("mp4", resolved.extension)
+        assertEquals(listOf("https://instagram.fbdo9-1.fna.fbcdn.net/reel.mp4?a=1&b=2"), resolved.mediaUrls)
+    }
 }

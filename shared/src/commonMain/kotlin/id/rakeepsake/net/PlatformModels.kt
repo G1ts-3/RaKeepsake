@@ -9,6 +9,7 @@ data class LiveStatus(
     val title: String? = null,
     val viewers: Long? = null,
     val avatarUrl: String? = null,
+    val rateLimited: Boolean = false,
 )
 
 /** Keluaran cek akun. */

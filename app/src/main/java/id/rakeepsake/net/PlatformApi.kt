@@ -50,6 +50,12 @@ object PlatformApi {
     internal fun parseTikTokUserDetailFromHtml(html: String, expectedHandle: String) =
         SharedPlatformApi.parseTikTokUserDetailFromHtml(html, expectedHandle)
 
+    internal fun parseTiktokLiveRoomJson(body: String, handle: String): LiveStatus =
+        SharedPlatformApi.parseTiktokLiveRoomJson(body, handle).first
+
+    internal fun parseTikTokLiveHtmlFallback(html: String, handle: String): LiveStatus? =
+        SharedPlatformApi.parseTikTokLiveHtmlFallback(html, handle)
+
     fun tiktokLive(handle: String, cookie: String? = null): LiveStatus =
         runBlocking { SharedPlatformApi.tiktokLive(handle, cookie) }
 

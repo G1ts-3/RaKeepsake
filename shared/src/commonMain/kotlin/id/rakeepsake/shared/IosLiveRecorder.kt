@@ -304,10 +304,11 @@ internal object IosLiveRecorder {
         }
 
         val vLen = fileSize(videoPart)
-        if (vLen <= 0L) {
+        val aLen = fileSize(audioPart)
+        if (vLen <= 0L && aLen <= 0L) {
             deletePath(videoPart)
             deletePath(audioPart)
-            return StreamDownloadResult(false, finalMp4, 0L, "FAILED", "Tidak ada data video IG Live.")
+            return StreamDownloadResult(false, finalMp4, 0L, "FAILED", "Tidak ada data video/audio IG Live.")
         }
 
         val muxed = finalizeDashMp4(videoPart, audioPart, finalMp4)
@@ -316,9 +317,9 @@ internal object IosLiveRecorder {
             deletePath(videoPart)
             return StreamDownloadResult(true, finalMp4, fileSize(finalMp4), "DONE", null)
         }
-        // Fallback aman: video fMP4 tetap tersimpan meski audio belum termux
-        val vBytesSize = fileSize(videoPart)
-        return StreamDownloadResult(true, videoPart, vBytesSize, "DONE", null)
+        // Fallback aman: fMP4 yang tersedia tetap tersimpan meski belum termux
+        val fallbackPath = if (vLen > 0L) videoPart else finalMp4
+        return StreamDownloadResult(vLen > 0L, fallbackPath, vLen, if (vLen > 0L) "DONE" else "FAILED", null)
     }
 
     private suspend fun recordDirect(

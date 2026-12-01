@@ -8,9 +8,9 @@ actual fun createPlatformHttpClient(followRedirects: Boolean): HttpClient = Http
     this.followRedirects = followRedirects
     engine {
         config {
-            connectTimeout(20, TimeUnit.SECONDS)
-            readTimeout(60, TimeUnit.SECONDS)
-            callTimeout(90, TimeUnit.SECONDS)
+            connectTimeout(10, TimeUnit.SECONDS)
+            readTimeout(15, TimeUnit.SECONDS)
+            callTimeout(20, TimeUnit.SECONDS)
             followRedirects(followRedirects)
             followSslRedirects(followRedirects)
         }

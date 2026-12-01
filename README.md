@@ -8,7 +8,7 @@
 
 ![Android](https://img.shields.io/badge/ANDROID-8.0%2B-FFC85A?style=flat-square&labelColor=18120F)
 ![iOS](https://img.shields.io/badge/iOS-15.0%2B%20IPA%20(KMP)-6FD6C2?style=flat-square&labelColor=18120F)
-![Versi](https://img.shields.io/badge/VERSI-0.3.0-FFC85A?style=flat-square&labelColor=18120F)
+![Versi](https://img.shields.io/badge/VERSI-0.3.1-FFC85A?style=flat-square&labelColor=18120F)
 ![Kotlin](https://img.shields.io/badge/KOTLIN-COMPOSE%20%2F%20KMP-6FD6C2?style=flat-square&labelColor=18120F)
 
 **Pantau live, rekam otomatis, unduh postingan baru, backup ke Google Drive. Semuanya rapi di satu pustaka.**
@@ -67,7 +67,7 @@ Karena Apple tidak mengizinkan pemasangan berkas `.ipa` langsung dari Safari sep
 
 **🔴 Pemantau live**
 - Berjalan sebagai *foreground service* dengan notifikasi status di Android (tetap hidup saat layar mati).
-- Merekam stream **HLS**, **FLV**, dan **MPEG-DASH `.mpd`** (Instagram Live), lalu me-remux secara lossless ke **MP4** (`TsRemuxer`, `FlvToMp4Remuxer`, `DashToMp4Remuxer` dengan `Mp4BFrameRepairer`).
+- Merekam stream **HLS**, **FLV** (termasuk live TikTok audio-only / suara saja), dan **MPEG-DASH `.mpd`** (Instagram Live), lalu me-remux secara lossless ke **MP4** (`TsRemuxer`, `FlvToMp4Remuxer`, `DashToMp4Remuxer` dengan `Mp4BFrameRepairer`).
 - Otomatis aktif lagi setelah HP restart (`BootReceiver` di Android).
 
 **🎞️ Pemantau & Pengunduh Postingan (TikTok, X/Twitter, Instagram)**

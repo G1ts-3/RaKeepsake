@@ -36,7 +36,9 @@ data class HttpRawResponse(
 class HttpStatusException(val statusCode: Int, val url: String) : Exception("HTTP $statusCode ($url)")
 
 object KtorHttp {
-    const val UA_WEB = "Mozilla/5.0 (Linux; Android 13) dyrecord/1.0"
+    const val UA_WEB =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+    const val UA_EMBED = "Mozilla/5.0"
     const val UA_MOBILE =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
 
@@ -196,16 +198,30 @@ object KtorHttp {
         return raw.body
     }
 
+    suspend fun postForm(
+        url: String,
+        params: Map<String, String>,
+        headers: Map<String, String> = emptyMap(),
+    ): String {
+        val body = params.entries.joinToString("&") { (k, v) ->
+            "${TextCodec.encodeUrlParam(k)}=${TextCodec.encodeUrlParam(v)}"
+        }
+        val raw = postRaw(url, body, headers, ContentType.Application.FormUrlEncoded)
+        if (!raw.isSuccessful) throw HttpStatusException(raw.statusCode, url)
+        return raw.body
+    }
+
     suspend fun postRaw(
         url: String,
         body: String,
         headers: Map<String, String> = emptyMap(),
+        reqContentType: ContentType = ContentType.Application.Json,
     ): HttpRawResponse {
         val resp = client.post(url) {
             if (!headers.containsKey("User-Agent")) header("User-Agent", UA_WEB)
             headers.forEach { (k, v) -> header(k, v) }
             if (body.isNotEmpty()) {
-                contentType(ContentType.Application.Json)
+                contentType(reqContentType)
                 setBody(body)
             }
         }
@@ -216,4 +232,13 @@ object KtorHttp {
             setCookies = resp.headers.getAll(HttpHeaders.SetCookie).orEmpty(),
         )
     }
+}
+
+/** Pembungkus [runCatching] yang selalu meneruskan [CancellationException] agar timeout coroutine berhenti segera. */
+internal inline fun <T> runCatchingNonCancel(block: () -> T): Result<T> = try {
+    Result.success(block())
+} catch (e: kotlin.coroutines.cancellation.CancellationException) {
+    throw e
+} catch (t: Throwable) {
+    Result.failure(t)
 }

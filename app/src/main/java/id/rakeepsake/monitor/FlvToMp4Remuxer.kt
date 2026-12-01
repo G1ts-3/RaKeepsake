@@ -26,8 +26,8 @@ object FlvToMp4Remuxer {
     private const val TAG = "FlvToMp4Remuxer"
 
     data class Headers(
-        val sps: ByteArray,
-        val pps: ByteArray,
+        val sps: ByteArray?,
+        val pps: ByteArray?,
         val width: Int,
         val height: Int,
         val asc: ByteArray?,
@@ -37,6 +37,7 @@ object FlvToMp4Remuxer {
 
     /**
      * Remux berkas FLV [srcFlv] menjadi MP4 di [dstMp4].
+     * Mendukung stream video+audio H.264/AAC maupun live audio-only (mis. ?only_audio=1).
      * @return File MP4 yang berhasil dibuat, atau null bila gagal (agar sistem bisa fallback ke .flv).
      */
     fun remuxToMp4(srcFlv: File, dstMp4: File): File? {
@@ -61,15 +62,18 @@ object FlvToMp4Remuxer {
                 .setAttemptStreamableOutputEnabled(false)
                 .build()
 
-            val spsHdr = byteArrayOf(0, 0, 0, 1) + headers.sps
-            val ppsHdr = byteArrayOf(0, 0, 0, 1) + headers.pps
-            val videoFormat = Format.Builder()
-                .setSampleMimeType(MimeTypes.VIDEO_H264)
-                .setWidth(headers.width)
-                .setHeight(headers.height)
-                .setInitializationData(listOf(spsHdr, ppsHdr))
-                .build()
-            val videoTrack: Muxer.TrackToken = muxer.addTrack(videoFormat)
+            var videoTrack: Muxer.TrackToken? = null
+            if (headers.sps != null && headers.pps != null) {
+                val spsHdr = byteArrayOf(0, 0, 0, 1) + headers.sps
+                val ppsHdr = byteArrayOf(0, 0, 0, 1) + headers.pps
+                val videoFormat = Format.Builder()
+                    .setSampleMimeType(MimeTypes.VIDEO_H264)
+                    .setWidth(headers.width)
+                    .setHeight(headers.height)
+                    .setInitializationData(listOf(spsHdr, ppsHdr))
+                    .build()
+                videoTrack = muxer.addTrack(videoFormat)
+            }
 
             var audioTrack: Muxer.TrackToken? = null
             if (headers.asc != null && headers.asc.isNotEmpty()) {
@@ -82,10 +86,18 @@ object FlvToMp4Remuxer {
                 audioTrack = muxer.addTrack(audioFormat)
             }
 
+            if (videoTrack == null && audioTrack == null) {
+                runCatching { muxer.close() }
+                runCatching { fos.close() }
+                dstMp4.delete()
+                return null
+            }
+
             var sampleBuffer = ByteBuffer.allocateDirect(4 * 1024 * 1024)
             val bufferInfo = MediaCodec.BufferInfo()
             val normalizer = RemuxTimelineNormalizer()
-            var hasSeenKeyframe = false
+            // Pada live khusus audio (tanpa videoTrack), langsung tulis frame audio sejak awal tanpa menunggu keyframe video.
+            var hasSeenKeyframe = (videoTrack == null)
             val audioStepUs = if (headers.sampleRate > 0) {
                 val samplesPerFrame = if ((headers.asc?.size ?: 0) >= 5 || headers.sampleRate >= 32000) 2048L else 1024L
                 (samplesPerFrame * 1_000_000L / headers.sampleRate).coerceIn(10_000L, 60_000L)
@@ -113,7 +125,7 @@ object FlvToMp4Remuxer {
                     if (readFully(bis, data) != dataSize) break
                     if (readFully(bis, prevTagSize) != 4) break
 
-                    if (tagType == 9 && data.size >= 5) { // Video
+                    if (tagType == 9 && videoTrack != null && data.size >= 5) { // Video
                         val frameType = (data[0].toInt() shr 4) and 0x0F
                         val codecId = data[0].toInt() and 0x0F
                         val packetType = data[1].toInt() and 0xFF
@@ -207,7 +219,7 @@ object FlvToMp4Remuxer {
         }
     }
 
-    private fun scanHeaders(srcFlv: File): Headers? {
+    internal fun scanHeaders(srcFlv: File): Headers? {
         var sps: ByteArray? = null
         var pps: ByteArray? = null
         var asc: ByteArray? = null
@@ -266,8 +278,13 @@ object FlvToMp4Remuxer {
             }
         }
 
-        if (sps == null || pps == null) return null
-        val dim = runCatching { H264SpsParser.parse(sps) }.getOrDefault(H264SpsParser.Dimensions(720, 1280))
+        val hasVideo = sps != null && pps != null
+        if (!hasVideo && asc == null) return null
+        val dim = if (hasVideo) {
+            runCatching { H264SpsParser.parse(sps!!) }.getOrDefault(H264SpsParser.Dimensions(720, 1280))
+        } else {
+            H264SpsParser.Dimensions(0, 0)
+        }
         return Headers(sps, pps, dim.width, dim.height, asc, sampleRate, channels)
     }
 
