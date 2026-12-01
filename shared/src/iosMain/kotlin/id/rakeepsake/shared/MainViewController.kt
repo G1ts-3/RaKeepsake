@@ -30,7 +30,7 @@ object IosAppRuntime {
         controller.handleIncomingUrl(url)
     }
 
-    fun runBackgroundRefresh(onDone: (Boolean) -> Unit) {
+    fun runBackgroundRefresh(onSuccess: () -> Unit, onFailure: () -> Unit) {
         bgScope.launch {
             val ok = runCatching {
                 val hasLive = controller.pollLiveOnce()
@@ -38,7 +38,7 @@ object IosAppRuntime {
                 hasLive
             }.isSuccess
             dispatch_async(dispatch_get_main_queue()) {
-                onDone(ok)
+                if (ok) onSuccess() else onFailure()
             }
         }
     }

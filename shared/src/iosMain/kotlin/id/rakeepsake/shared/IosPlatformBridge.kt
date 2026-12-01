@@ -18,14 +18,16 @@ import kotlinx.cinterop.usePinned
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import platform.AVFAudio.AVAudioSession
+import platform.AVFAudio.AVAudioSessionCategoryPlayback
+import platform.AVFAudio.setActive
+import platform.AVFAudio.setCategory
 import platform.AVFoundation.AVAsset
 import platform.AVFoundation.AVAssetExportPresetPassthrough
 import platform.AVFoundation.AVAssetExportSession
 import platform.AVFoundation.AVAssetExportSessionStatusCompleted
 import platform.AVFoundation.AVAssetImageGenerator
 import platform.AVFoundation.AVAssetTrack
-import platform.AVFoundation.AVAudioSession
-import platform.AVFoundation.AVAudioSessionCategoryPlayback
 import platform.AVFoundation.AVFileTypeMPEG4
 import platform.AVFoundation.AVMediaTypeAudio
 import platform.AVFoundation.AVMediaTypeVideo
@@ -36,8 +38,6 @@ import platform.AVFoundation.duration
 import platform.AVFoundation.insertTimeRange
 import platform.AVFoundation.play
 import platform.AVFoundation.preferredTransform
-import platform.AVFoundation.setActive
-import platform.AVFoundation.setCategory
 import platform.AVFoundation.tracksWithMediaType
 import platform.AVKit.AVPlayerViewController
 import platform.CoreMedia.CMTimeGetSeconds
@@ -368,9 +368,10 @@ class IosPlatformBridge : PlatformBridge {
         if (ext !in setOf("mp4", "mov", "m4v", "m4a", "mp3", "aac")) return false
         dispatch_async(dispatch_get_main_queue()) {
             val vc = topViewController() ?: return@dispatch_async
-            runCatching {
+            try {
                 AVAudioSession.sharedInstance().setCategory(AVAudioSessionCategoryPlayback, error = null)
                 AVAudioSession.sharedInstance().setActive(true, error = null)
+            } catch (_: Throwable) {
             }
             val player = AVPlayer.playerWithURL(NSURL.fileURLWithPath(file.path))
             val playerVc = AVPlayerViewController().apply {

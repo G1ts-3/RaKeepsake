@@ -16,9 +16,10 @@ struct iOSApp: App {
                 return
             }
             Self.scheduleBackgroundRefresh()
-            IosAppRuntime.shared.runBackgroundRefresh { ok in
-                refreshTask.setTaskCompleted(success: ok)
-            }
+            IosAppRuntime.shared.runBackgroundRefresh(
+                onSuccess: { refreshTask.setTaskCompleted(success: true) },
+                onFailure: { refreshTask.setTaskCompleted(success: false) }
+            )
         }
     }
 
