@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import id.rakeepsake.cloud.data.UploadState
+import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.ui.Ra
 import id.rakeepsake.ui.SectionLabel
@@ -347,7 +348,22 @@ fun CloudSettingsSection(container: AppContainer) {
                 Button(
                     onClick = {
                         showDeleteConfirm = false
-                        scope.launch { container.cloudSettings.setDeleteAfterUpload(true) }
+                        scope.launch {
+                            container.cloudSettings.setDeleteAfterUpload(true)
+                            val scheduled = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                CloudUploadScheduler.enqueueCleanupIfDoneLocalFilesRemain(
+                                    context,
+                                    appendIfRunning = true,
+                                )
+                            }
+                            if (scheduled) {
+                                Toast.makeText(
+                                    context,
+                                    "Membersihkan file lokal yang sudah terunggah & terverifikasi di Drive…",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
                     shape = RoundedCornerShape(10.dp),

@@ -10,6 +10,7 @@ import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.data.Platform
 import id.rakeepsake.data.Post
 import id.rakeepsake.net.Http
+import id.rakeepsake.net.InstagramResolver
 import id.rakeepsake.net.ResolveException
 import id.rakeepsake.net.TiktokResolver
 import id.rakeepsake.net.TwitterResolver
@@ -118,23 +119,28 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         }
         val platform = inputData.getString(KEY_PLATFORM)?.takeIf { it.isNotBlank() } ?: when {
             TwitterResolver.isTwitterUrl(url) || postId.startsWith("tw_") || postId.startsWith("manual_tw_") -> Platform.TWITTER.name
+            InstagramResolver.isInstagramUrl(url) || postId.startsWith("ig_") || postId.startsWith("manual_ig_") -> Platform.INSTAGRAM.name
             else -> Platform.TIKTOK.name
         }
         val isTwitter = platform == Platform.TWITTER.name || TwitterResolver.isTwitterUrl(url)
-        val cookie = if (!isTwitter) runCatching { settings.tiktokSession.first() }.getOrNull() else null
+        val isInstagram = platform == Platform.INSTAGRAM.name || InstagramResolver.isInstagramUrl(url)
+        val cookie = if (!isTwitter && !isInstagram) runCatching { settings.tiktokSession.first() }.getOrNull() else null
         val twitterCookie = if (isTwitter) runCatching { settings.twitterSession.first() }.getOrNull() else null
+        val instagramCookie = if (isInstagram) runCatching { settings.instagramSession.first() }.getOrNull() else null
 
-        // Tautan halaman postingan TikTok atau Twitter/X: resolve via resolver dulu sebelum unduh CDN.
+        // Tautan halaman postingan TikTok, Twitter/X, atau Instagram: resolve via resolver dulu sebelum unduh CDN.
         val isTwitterPageLink = isTwitter && !url.contains("twimg.com", ignoreCase = true) &&
             (TwitterResolver.tweetIdFrom(url) != null || TwitterResolver.isTwitterUrl(url))
-        val isTiktokPageLink = !isTwitter && (
+        val isInstagramPageLink = isInstagram && !InstagramResolver.isInstagramCdnHost(runCatching { Uri.parse(url).host }.getOrNull()) &&
+            InstagramResolver.isInstagramUrl(url)
+        val isTiktokPageLink = !isTwitter && !isInstagram && (
             Regex("/video/\\d{10,}").containsMatchIn(url) ||
                 Regex("/photo/\\d{10,}").containsMatchIn(url) ||
                 Regex("/story/\\d{10,}").containsMatchIn(url) ||
                 url.contains("vm.tiktok.com") || url.contains("vt.tiktok.com") ||
                 url.contains("/t/") || postId.startsWith("manual_")
             )
-        val isPageLink = isTwitterPageLink || isTiktokPageLink || postId.startsWith("manual_")
+        val isPageLink = isTwitterPageLink || isInstagramPageLink || isTiktokPageLink || postId.startsWith("manual_")
 
         val sourceUrl = inputData.getString(KEY_SOURCE_URL)?.trim().orEmpty().ifBlank {
             if (isPageLink) url else ""
@@ -185,8 +191,11 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             )
             val relay = settings.relayUrl.first()
             val resolved = try {
-                if (isTwitter) TwitterResolver.resolve(url, twitterCookie)
-                else TiktokResolver.resolve(url, relay, cookie)
+                when {
+                    isTwitter -> TwitterResolver.resolve(url, twitterCookie)
+                    isInstagram -> InstagramResolver.resolve(url, instagramCookie)
+                    else -> TiktokResolver.resolve(url, relay, cookie)
+                }
             } catch (e: ResolveException) {
                 android.util.Log.w(LOG_TAG, "resolve gagal utk $postId: ${e.message}")
                 val errMsg = if (e.watermarkOnly) "Hanya versi ber-watermark tersedia. Belum disimpan (kebijakan tanpa watermark)."
@@ -219,7 +228,10 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         }
 
         val timestamp = existing?.remoteCreatedAt?.takeIf { it > 0L } ?: System.currentTimeMillis()
-        val isStory = type == "STORY" || postId.contains("story", ignoreCase = true) || sourceUrl.contains("/story/", ignoreCase = true)
+        val isStory = type == "STORY" ||
+            postId.contains("story", ignoreCase = true) ||
+            sourceUrl.contains("/story/", ignoreCase = true) ||
+            sourceUrl.contains("/stories/", ignoreCase = true)
 
         try {
             val res = executeMediaDownload(
@@ -245,10 +257,15 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             // Fallback: resolusi ulang via resolver asli jika URL CDN 403/kadaluarsa
             val fallbackUrl = sourceUrl.ifBlank {
                 val rawTwId = if (postId.startsWith("tw_${author}_")) postId.removePrefix("tw_${author}_") else ""
+                val rawIgId = if (postId.startsWith("ig_${author}_")) postId.removePrefix("ig_${author}_") else ""
                 val rawTtId = if (postId.startsWith("tt_${author}_")) postId.removePrefix("tt_${author}_") else ""
                 when {
                     isTwitter && rawTwId.isNotBlank() && rawTwId.all { it.isDigit() } ->
                         "https://x.com/$author/status/$rawTwId"
+                    isInstagram && rawIgId.startsWith("story_") ->
+                        "https://www.instagram.com/stories/$author/${rawIgId.removePrefix("story_")}/"
+                    isInstagram && rawIgId.isNotBlank() ->
+                        "https://www.instagram.com/p/$rawIgId/"
                     rawTtId.length >= 10 && rawTtId.all { it.isDigit() } ->
                         if (isStory) "https://www.tiktok.com/@$author/story/$rawTtId"
                         else "https://www.tiktok.com/@$author/video/$rawTtId"
@@ -260,11 +277,16 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                     DownloadProgressHolder.update(
                         DownloadProgress(postId, currentFile = 0, totalFiles = 1, bytesRead = 0L, totalBytes = -1L, stage = "Mencoba sumber cadangan…"),
                     )
-                    val resolved = if (isTwitter || TwitterResolver.isTwitterUrl(fallbackUrl)) {
-                        val twAuth = twitterCookie ?: runCatching { settings.twitterSession.first() }.getOrNull()
-                        TwitterResolver.resolve(fallbackUrl, twAuth)
-                    } else {
-                        TiktokResolver.resolve(fallbackUrl, settings.relayUrl.first(), cookie)
+                    val resolved = when {
+                        isTwitter || TwitterResolver.isTwitterUrl(fallbackUrl) -> {
+                            val twAuth = twitterCookie ?: runCatching { settings.twitterSession.first() }.getOrNull()
+                            TwitterResolver.resolve(fallbackUrl, twAuth)
+                        }
+                        isInstagram || InstagramResolver.isInstagramUrl(fallbackUrl) -> {
+                            val igAuth = instagramCookie ?: runCatching { settings.instagramSession.first() }.getOrNull()
+                            InstagramResolver.resolve(fallbackUrl, igAuth)
+                        }
+                        else -> TiktokResolver.resolve(fallbackUrl, settings.relayUrl.first(), cookie)
                     }
                     if (resolved.mediaUrls.isNotEmpty()) {
                         val nextAuthor = resolved.author.ifBlank { author }
@@ -483,14 +505,16 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             parsedHost.contains("byteoversea.com") || parsedHost.contains("ibytedtos.com") || parsedHost.contains("musical.ly")
         val isTwitterCdn = parsedHost.endsWith("twimg.com") || parsedHost == "x.com" ||
             parsedHost.endsWith(".x.com") || parsedHost.endsWith("twitter.com")
+        val isIgCdn = InstagramResolver.isInstagramCdnHost(parsedHost) || InstagramResolver.isInstagramHost(parsedHost)
         val isWebappPrime = parsedHost.contains("webapp") && isTikTokDomain
         val effectiveCookies = when {
-            isTwitterCdn || isExternalCdn || !isTikTokDomain -> null
+            isTwitterCdn || isExternalCdn || isIgCdn || !isTikTokDomain -> null
             isWebappPrime -> mediaCookies?.takeIf { it.isNotBlank() }
             else -> Http.mergeCookies(cookieHeader, mediaCookies).takeIf { it.isNotBlank() }
         }
         val refererHeader = when {
             isTikTokDomain || isExternalCdn -> "https://www.tiktok.com/"
+            isIgCdn -> "https://www.instagram.com/"
             parsedHost == "x.com" || parsedHost.endsWith(".x.com") || parsedHost.endsWith("twitter.com") -> "https://x.com/"
             else -> null
         }

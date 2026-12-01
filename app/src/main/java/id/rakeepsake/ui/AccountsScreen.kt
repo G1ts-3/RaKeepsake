@@ -160,6 +160,7 @@ fun AccountsScreen(
     val favCount = remember(accounts) { accounts.count { it.isFavorite } }
     val tiktokCount = remember(accounts) { accounts.count { it.platform == Platform.TIKTOK.name } }
     val twitterCount = remember(accounts) { accounts.count { it.platform == Platform.TWITTER.name } }
+    val instagramCount = remember(accounts) { accounts.count { it.platform == Platform.INSTAGRAM.name } }
     val srCount = remember(accounts) { accounts.count { it.platform == Platform.SHOWROOM.name } }
     val idnCount = remember(accounts) { accounts.count { it.platform == Platform.IDN.name } }
 
@@ -169,6 +170,7 @@ fun AccountsScreen(
                 "Favorit" -> account.isFavorite
                 "TikTok" -> account.platform == Platform.TIKTOK.name
                 "Twitter" -> account.platform == Platform.TWITTER.name
+                "Instagram" -> account.platform == Platform.INSTAGRAM.name
                 "SHOWROOM" -> account.platform == Platform.SHOWROOM.name
                 "IDN" -> account.platform == Platform.IDN.name
                 else -> true
@@ -371,6 +373,7 @@ fun AccountsScreen(
                         }
                         RaChip("TikTok ($tiktokCount)", platformFilter == "TikTok") { platformFilter = "TikTok" }
                         RaChip("Twitter ($twitterCount)", platformFilter == "Twitter") { platformFilter = "Twitter" }
+                        RaChip("Instagram ($instagramCount)", platformFilter == "Instagram") { platformFilter = "Instagram" }
                         RaChip("SHOWROOM ($srCount)", platformFilter == "SHOWROOM") { platformFilter = "SHOWROOM" }
                         RaChip("IDN ($idnCount)", platformFilter == "IDN") { platformFilter = "IDN" }
                     }
@@ -538,9 +541,10 @@ private fun formatOshiGroupTitle(accounts: List<Account>): String {
 private fun platformGroupOrder(platform: String): Int = when (platform) {
     Platform.TIKTOK.name -> 0
     Platform.TWITTER.name -> 1
-    Platform.IDN.name -> 2
-    Platform.SHOWROOM.name -> 3
-    else -> 4
+    Platform.INSTAGRAM.name -> 2
+    Platform.IDN.name -> 3
+    Platform.SHOWROOM.name -> 4
+    else -> 5
 }
 
 private fun buildOshiGroups(accounts: List<Account>): List<OshiGroup> =
@@ -724,8 +728,11 @@ private fun OshiCompactRow(
 
                 // Penanda mode aktif berbentuk tag teks lembut di bawah username
                 val hasAutoLive = account.recordLive && !account.notifyOnly && account.platform != Platform.TWITTER.name
-                val hasAutoPost = account.watchPosts &&
-                    (account.platform == Platform.TIKTOK.name || account.platform == Platform.TWITTER.name)
+                val hasAutoPost = account.watchPosts && (
+                    account.platform == Platform.TIKTOK.name ||
+                        account.platform == Platform.TWITTER.name ||
+                        account.platform == Platform.INSTAGRAM.name
+                    )
                 val hasNotifOnly = account.notifyOnly && account.platform != Platform.TWITTER.name
                 if (hasAutoLive || hasAutoPost || hasNotifOnly) {
                     Row(
@@ -884,7 +891,9 @@ private fun AccountDetailSheet(
                     }
 
                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                        val supportsPosts = account.platform == Platform.TIKTOK.name || account.platform == Platform.TWITTER.name
+                        val supportsPosts = account.platform == Platform.TIKTOK.name ||
+                            account.platform == Platform.TWITTER.name ||
+                            account.platform == Platform.INSTAGRAM.name
                         if (supportsPosts) {
                             Button(
                                 enabled = !isChecking,
@@ -934,6 +943,7 @@ private fun AccountDetailSheet(
                                 val url = when (account.platform) {
                                     Platform.TIKTOK.name -> "https://www.tiktok.com/@${account.handle}"
                                     Platform.TWITTER.name -> "https://x.com/${account.handle}"
+                                    Platform.INSTAGRAM.name -> "https://www.instagram.com/${account.handle}/"
                                     Platform.SHOWROOM.name -> "https://www.showroom-live.com/r/${account.handle}"
                                     Platform.IDN.name -> "https://www.idn.app/${account.handle}"
                                     else -> ""
@@ -972,11 +982,15 @@ private fun AccountDetailSheet(
                                     },
                                 )
                             }
-                            if (account.platform == Platform.TIKTOK.name || isTwitter) {
+                            if (account.platform == Platform.TIKTOK.name || account.platform == Platform.INSTAGRAM.name || isTwitter) {
                                 if (!isTwitter) HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
                                 SettingRow(
                                     title = if (isTwitter) "Unduh postingan foto & video baru" else "Unduh postingan & story baru",
-                                    subtitle = if (isTwitter) "Pantau unggahan foto & video X/Twitter secara otomatis" else "Pantau unggahan baru tiap 15 menit tanpa watermark",
+                                    subtitle = when {
+                                        isTwitter -> "Pantau unggahan foto & video X/Twitter secara otomatis"
+                                        account.platform == Platform.INSTAGRAM.name -> "Pantau Reels, postingan, & story Instagram otomatis (gunakan Session ID untuk akun privat)"
+                                        else -> "Pantau unggahan baru tiap 15 menit tanpa watermark"
+                                    },
                                     toggle = true,
                                     toggleValue = account.watchPosts,
                                     onToggle = { v ->
@@ -1094,6 +1108,7 @@ private fun AddAccountDialog(
             it.name.contains(q, ignoreCase = true) ||
                 it.fullName.contains(q, ignoreCase = true) ||
                 it.twitterUser.contains(q, ignoreCase = true) ||
+                it.instagramUser.contains(q, ignoreCase = true) ||
                 it.tiktokUser.contains(q, ignoreCase = true) ||
                 it.showroomKey.contains(q, ignoreCase = true) ||
                 it.idnUser.contains(q, ignoreCase = true)
@@ -1289,6 +1304,7 @@ private fun AddAccountDialog(
                                         val platformsBadge = buildList {
                                             if (m.tiktokUser.isNotBlank()) add("TT")
                                             if (m.twitterUser.isNotBlank()) add("X")
+                                            if (m.instagramUser.isNotBlank()) add("IG")
                                             if (m.showroomKey.isNotBlank()) add("SR")
                                             if (m.idnUser.isNotBlank()) add("IDN")
                                         }.joinToString("·")
@@ -1359,6 +1375,7 @@ private fun AddAccountDialog(
                         val chipOptions = listOf(
                             Platform.TIKTOK to "TikTok",
                             Platform.TWITTER to "Twitter / X",
+                            Platform.INSTAGRAM to "Instagram",
                             Platform.SHOWROOM to "SHOWROOM",
                             Platform.IDN to "IDN",
                         )
@@ -1425,7 +1442,7 @@ private fun AddAccountDialog(
                     if (effectivePlatform != Platform.TWITTER) {
                         ToggleLine("Rekam live otomatis", recordLive) { recordLive = it }
                     }
-                    if (effectivePlatform == Platform.TIKTOK || effectivePlatform == Platform.TWITTER) {
+                    if (effectivePlatform == Platform.TIKTOK || effectivePlatform == Platform.TWITTER || effectivePlatform == Platform.INSTAGRAM) {
                         ToggleLine(
                             if (effectivePlatform == Platform.TWITTER) "Unduh postingan foto & video otomatis" else "Unduh postingan & story otomatis",
                             watchPosts,
@@ -1460,11 +1477,19 @@ private fun AddAccountDialog(
                         try {
                             val resolved = withContext(Dispatchers.IO) {
                                 val twCookie = runCatching { container.settings.twitterSession.first() }.getOrNull()
-                                PlatformApi.resolveAccountInput(input, effectivePlatform, twitterCookie = twCookie)
+                                val igCookie = runCatching { container.settings.instagramSession.first() }.getOrNull()
+                                PlatformApi.resolveAccountInput(
+                                    input,
+                                    effectivePlatform,
+                                    twitterCookie = twCookie,
+                                    instagramCookie = igCookie,
+                                )
                             }
                             val existing = container.db.accounts().byPlatformAndHandle(resolved.platform.name, resolved.handle)
                             val supportsLive = resolved.platform != Platform.TWITTER
-                            val supportsPosts = resolved.platform == Platform.TIKTOK || resolved.platform == Platform.TWITTER
+                            val supportsPosts = resolved.platform == Platform.TIKTOK ||
+                                resolved.platform == Platform.TWITTER ||
+                                resolved.platform == Platform.INSTAGRAM
                             val effectiveRecordLive = supportsLive && recordLive
                             val effectiveWatchPosts = supportsPosts && watchPosts
                             if (existing != null) {
@@ -1537,6 +1562,7 @@ private fun AddAccountDialog(
 private fun memberHandleFor(m: RosterTransfer.MemberEntry, platform: Platform): String? = when (platform) {
     Platform.TIKTOK -> m.tiktokUser.takeIf { it.isNotBlank() }?.let { "@$it" }
     Platform.TWITTER -> m.twitterUser.takeIf { it.isNotBlank() }?.let { "@$it" }
+    Platform.INSTAGRAM -> m.instagramUser.takeIf { it.isNotBlank() }?.let { "@$it" }
     Platform.IDN -> m.idnUser.takeIf { it.isNotBlank() }
     Platform.SHOWROOM -> m.showroomKey.takeIf { it.isNotBlank() }
 }
@@ -1554,7 +1580,7 @@ private fun pickMemberDefaultSelection(
     m: RosterTransfer.MemberEntry,
     preferred: Platform,
 ): Pair<Platform, String>? {
-    val order = listOf(preferred, Platform.TIKTOK, Platform.TWITTER, Platform.IDN, Platform.SHOWROOM).distinct()
+    val order = listOf(preferred, Platform.TIKTOK, Platform.TWITTER, Platform.INSTAGRAM, Platform.IDN, Platform.SHOWROOM).distinct()
     for (p in order) {
         val handle = memberHandleFor(m, p)
         if (!handle.isNullOrBlank()) return p to handle

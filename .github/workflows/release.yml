@@ -1,0 +1,171 @@
+name: Build & Release Android + iOS
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version_tag:
+        description: 'Label versi build manual (mis. v0.3.0)'
+        required: false
+        default: 'v0.3.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android APK & Shared Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ github.event.inputs.version_tag }}"
+            [ -z "$TAG" ] && TAG="v0.3.0"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Configure release keystore (if secrets available)
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          if [ -n "$KEYSTORE_B64" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > keystore.jks
+            printf 'storeFile=keystore.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$KS_PASS" "$KEY_ALIAS" "$KEY_PASS" > keystore.properties
+            echo "signed=true" >> "$GITHUB_ENV"
+          else
+            echo "signed=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Run unit tests & lint
+        run: ./gradlew :shared:testDebugUnitTest :app:testReleaseUnitTest :app:lintVitalFast --no-daemon
+
+      - name: Build APK
+        run: |
+          mkdir -p dist-android
+          if [ "${signed}" = "true" ]; then
+            ./gradlew :app:assembleRelease --no-daemon
+            APK_SRC="app/build/outputs/apk/release/app-release.apk"
+            APK_NAME="RaKeepsake-${{ steps.ver.outputs.tag }}-release.apk"
+          else
+            ./gradlew :app:assembleFast --no-daemon
+            APK_SRC="app/build/outputs/apk/fast/app-fast.apk"
+            APK_NAME="RaKeepsake-${{ steps.ver.outputs.tag }}-android.apk"
+          fi
+          cp "$APK_SRC" "dist-android/$APK_NAME"
+
+      - name: Upload Android artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist-android/*.apk
+
+  build-ios:
+    name: Build iOS Unsigned IPA
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+          else
+            TAG="${{ github.event.inputs.version_tag }}"
+            [ -z "$TAG" ] && TAG="v0.3.0"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Pre-compile Kotlin/Native framework & iOS Swift archive
+        run: |
+          chmod +x ./gradlew
+          mkdir -p "$RUNNER_TEMP/xcode-build" dist-ios
+          xcodebuild \
+            -project iosApp/iosApp.xcodeproj \
+            -scheme iosApp \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath "$RUNNER_TEMP/xcode-build/RaKeepsake.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            archive
+
+      - name: Package Unsigned .ipa for Sideloadly / AltStore / SideStore
+        run: |
+          APP_PATH="$RUNNER_TEMP/xcode-build/RaKeepsake.xcarchive/Products/Applications/RaKeepsake.app"
+          if [ ! -d "$APP_PATH" ]; then
+            APP_PATH=$(find "$RUNNER_TEMP/xcode-build/RaKeepsake.xcarchive/Products/Applications" -maxdepth 1 -name "*.app" | head -n 1)
+          fi
+          WORK_DIR="$RUNNER_TEMP/ipa-stage"
+          mkdir -p "$WORK_DIR/Payload"
+          cp -R "$APP_PATH" "$WORK_DIR/Payload/"
+          IPA_NAME="RaKeepsake-${{ steps.ver.outputs.tag }}-ios-unsigned.ipa"
+          (cd "$WORK_DIR" && zip -qry "$GITHUB_WORKSPACE/dist-ios/$IPA_NAME" Payload)
+          ls -lh "$GITHUB_WORKSPACE/dist-ios/$IPA_NAME"
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: dist-ios/*.ipa
+
+  publish-release:
+    name: Publish GitHub Release (APK + IPA)
+    needs: [build-android, build-ios]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Android & iOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: release-assets/*
+          generate_release_notes: true
+          body: |
+            ## RaKeepsake (Android + iPhone / iOS)
+
+            ### Cara Pasang di Android
+            - Unduh berkas `*.apk`, lalu pasang langsung di perangkat Android.
+
+            ### Cara Pasang di iPhone / iPad (Tanpa Akun Developer Berbayar)
+            1. Unduh berkas `*-ios-unsigned.ipa` di bagian Assets.
+            2. Pasang ke iPhone menggunakan **Sideloadly**, **AltStore**, atau **SideStore** lewat Apple ID biasa.
+            3. Di iPhone, buka **Pengaturan -> Umum -> VPN & Manajemen Perangkat** lalu percayai sertifikat Apple ID Anda.

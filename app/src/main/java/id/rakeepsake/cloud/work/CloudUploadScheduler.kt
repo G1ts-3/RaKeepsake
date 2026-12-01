@@ -54,13 +54,20 @@ object CloudUploadProgressHolder {
 /** Penjaga URI yang sedang diputar/dilihat di aplikasi agar tidak dihapus selama upload selesai. */
 object CloudUploadPlaybackGuard {
     private val activeUris = ConcurrentHashMap.newKeySet<String>()
+    private val pendingCleanupUris = ConcurrentHashMap.newKeySet<String>()
 
     fun markPlaying(uriString: String) {
         activeUris.add(uriString)
     }
 
-    fun unmarkPlaying(uriString: String) {
+    fun markPendingCleanup(uriString: String) {
+        pendingCleanupUris.add(uriString)
+    }
+
+    /** Menghapus status aktif pemutaran; mengembalikan true jika berkas sempat tertunda untuk dibersihkan. */
+    fun unmarkPlaying(uriString: String): Boolean {
         activeUris.remove(uriString)
+        return pendingCleanupUris.remove(uriString)
     }
 
     fun isPlaying(uriString: String): Boolean = activeUris.contains(uriString)
@@ -117,15 +124,15 @@ object CloudUploadScheduler {
 
         val uri = Uri.parse(localPath)
         val meta = queryLocalMediaMeta(appCtx.contentResolver, uri)
-        val resolvedName = displayName?.takeIf { it.isNotBlank() }
-            ?: meta?.displayName?.takeIf { it.isNotBlank() }
+        val resolvedName = meta?.displayName?.takeIf { it.isNotBlank() }
+            ?: displayName?.takeIf { it.isNotBlank() }
             ?: uri.lastPathSegment
             ?: "rakeepsake_media"
         val resolvedMime = mimeType?.takeIf { it.isNotBlank() }
             ?: meta?.mimeType?.takeIf { it.isNotBlank() }
             ?: Storage.mimeFor(resolvedName.substringAfterLast('.', "mp4"))
-        val resolvedSize = sizeBytes?.takeIf { it > 0L }
-            ?: meta?.sizeBytes?.takeIf { it > 0L }
+        val resolvedSize = meta?.sizeBytes?.takeIf { it > 0L }
+            ?: sizeBytes?.takeIf { it > 0L }
             ?: 0L
 
         val dao = container.db.cloudUploads()
@@ -190,17 +197,61 @@ object CloudUploadScheduler {
 
         WorkManager.getInstance(appCtx).enqueueUniqueWork(
             uniqueWorkName(localPath),
-            ExistingWorkPolicy.KEEP,
+            if (forceReset) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
             request,
         )
         return true
+    }
+
+    internal const val CLEANUP_WORK_NAME = "cloud_cleanup_uploaded"
+
+    /** Menjadwalkan verifikasi ulang & penghapusan berkas lokal berstatus `DONE`. */
+    fun enqueueCleanupUploaded(context: Context, appendIfRunning: Boolean = false) {
+        val appCtx = context.applicationContext
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .build()
+        val request = OneTimeWorkRequestBuilder<CleanupUploadedLocalWorker>()
+            .setConstraints(constraints)
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30L, TimeUnit.SECONDS)
+            .addTag(GoogleAuthManager.CLOUD_UPLOAD_WORK_TAG)
+            .build()
+        WorkManager.getInstance(appCtx).enqueueUniqueWork(
+            CLEANUP_WORK_NAME,
+            if (appendIfRunning) ExistingWorkPolicy.APPEND_OR_REPLACE else ExistingWorkPolicy.KEEP,
+            request,
+        )
+    }
+
+    /** Menjadwalkan pembersihan otomatis bila `deleteAfterUpload` aktif dan masih ada berkas `DONE` di memori HP. */
+    suspend fun enqueueCleanupIfDoneLocalFilesRemain(
+        context: Context,
+        appendIfRunning: Boolean = false,
+    ): Boolean {
+        val appCtx = context.applicationContext
+        val container = (appCtx as RaApp).container
+        val snap = container.cloudSettings.snapshot()
+        if (!snap.cloudEnabled || !snap.deleteAfterUpload) return false
+
+        val doneRows = container.db.cloudUploads().allOnce().filter { it.state == UploadState.DONE }
+        if (doneRows.isEmpty()) return false
+
+        val libUris = (container.libraryEntries.value ?: Storage.queryLibrary(appCtx))
+            .map { it.uri.toString() }
+            .toSet()
+        val hasRemaining = doneRows.any { it.localPath in libUris }
+        if (hasRemaining) {
+            enqueueCleanupUploaded(appCtx, appendIfRunning = appendIfRunning)
+        }
+        return hasRemaining
     }
 
     /** Menjadwalkan semua file di Pustaka yang belum berstatus `DONE`, `QUEUED`, atau `UPLOADING`. */
     suspend fun enqueueAllPending(context: Context): Int {
         val appCtx = context.applicationContext
         val container = (appCtx as RaApp).container
-        if (!container.cloudSettings.snapshot().cloudEnabled) return 0
+        val snap = container.cloudSettings.snapshot()
+        if (!snap.cloudEnabled) return 0
 
         val entries = Storage.queryLibrary(appCtx)
         val existingByPath = container.db.cloudUploads().allOnce().associateBy { it.localPath }
@@ -216,6 +267,13 @@ object CloudUploadScheduler {
             if (skip) continue
             if (enqueue(appCtx, key, entry.name, entry.mime, entry.size, forceReset = false)) {
                 queuedCount++
+            }
+        }
+        if (snap.deleteAfterUpload) {
+            val libUris = entries.map { it.uri.toString() }.toSet()
+            val hasDoneLocal = existingByPath.values.any { it.state == UploadState.DONE && it.localPath in libUris }
+            if (hasDoneLocal) {
+                enqueueCleanupUploaded(appCtx, appendIfRunning = true)
             }
         }
         return queuedCount

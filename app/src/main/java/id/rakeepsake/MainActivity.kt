@@ -12,6 +12,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.monitor.LiveMonitorService
 import id.rakeepsake.ui.RaKeepsakeTheme
 import id.rakeepsake.ui.RaScaffold
@@ -52,6 +53,10 @@ class MainActivity : ComponentActivity() {
         scope.launch(Dispatchers.IO) {
             delay(3500L)
             runCatching { container.updater.checkIfDue() }
+        }
+        scope.launch(Dispatchers.IO) {
+            delay(2500L)
+            runCatching { CloudUploadScheduler.enqueueCleanupIfDoneLocalFilesRemain(applicationContext) }
         }
         setContent {
             RaKeepsakeTheme {
@@ -118,7 +123,8 @@ class MainActivity : ComponentActivity() {
             url.contains("tiktok.com") ||
             url.contains("showroom-live.com") ||
             url.contains("idn.app") ||
-            id.rakeepsake.net.TwitterResolver.isTwitterUrl(url)
+            id.rakeepsake.net.TwitterResolver.isTwitterUrl(url) ||
+            id.rakeepsake.net.InstagramResolver.isInstagramUrl(url)
         ) {
             url
         } else {
@@ -127,7 +133,11 @@ class MainActivity : ComponentActivity() {
         }
         if (link != null) {
             startTab = 0
-            if (link.contains("tiktok.com", ignoreCase = true) || id.rakeepsake.net.TwitterResolver.isTwitterUrl(link)) {
+            if (
+                link.contains("tiktok.com", ignoreCase = true) ||
+                id.rakeepsake.net.TwitterResolver.isTwitterUrl(link) ||
+                id.rakeepsake.net.InstagramResolver.isInstagramUrl(link)
+            ) {
                 pendingLink = null
                 scope.launch(Dispatchers.IO) { enqueue(link) }
             } else {
@@ -137,6 +147,35 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun enqueue(link: String) {
+        if (id.rakeepsake.net.InstagramResolver.isInstagramUrl(link)) {
+            val cleanUrl = id.rakeepsake.net.InstagramResolver.extractUrl(link)
+            val author = id.rakeepsake.net.InstagramResolver.extractAuthorHandle(cleanUrl) ?: "instagram"
+            val initType = if (cleanUrl.contains("/stories/", ignoreCase = true)) "STORY" else "VIDEO"
+            val audioAlso = runCatching { container.settings.audioOnly.first() }.getOrDefault(false)
+            val newPostId = "manual_ig_${System.currentTimeMillis()}"
+            container.db.posts().insert(
+                id.rakeepsake.data.Post(
+                    postId = newPostId,
+                    type = initType,
+                    caption = cleanUrl.take(200),
+                    author = author,
+                    status = "QUEUED",
+                    sourceUrl = cleanUrl,
+                ),
+            )
+            PostWatchWorker.enqueueDownload(
+                this,
+                postId = newPostId,
+                url = cleanUrl,
+                author = author,
+                caption = "",
+                type = initType,
+                audioOnly = audioAlso,
+                sourceUrl = cleanUrl,
+                platform = id.rakeepsake.data.Platform.INSTAGRAM.name,
+            )
+            return
+        }
         if (id.rakeepsake.net.TwitterResolver.isTwitterUrl(link)) {
             val cleanUrl = id.rakeepsake.net.TwitterResolver.extractUrl(link)
             val author = id.rakeepsake.net.TwitterResolver.extractAuthorHandle(cleanUrl) ?: "twitter"

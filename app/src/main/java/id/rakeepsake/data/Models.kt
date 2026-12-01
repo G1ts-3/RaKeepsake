@@ -51,13 +51,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.ConcurrentHashMap
 
-enum class Platform(val label: String, val hint: String) {
-    TIKTOK("TikTok", "username (mis. johndoe)"),
-    TWITTER("Twitter / X", "username (mis. officialJKT48)"),
-    SHOWROOM("SHOWROOM", "room_url_key dari profil (mis. name.of.room)"),
-    IDN("IDN Live", "slug live (mis. username)");
-}
-
 @Immutable
 @Entity(tableName = "accounts", indices = [Index(value = ["platform", "handle"], unique = true)])
 data class Account(
@@ -123,7 +116,7 @@ interface AccountDao {
     @Query("UPDATE accounts SET recordLive = :recordLive WHERE id IN (:ids)")
     suspend fun setRecordLiveBulk(ids: List<Long>, recordLive: Boolean)
 
-    @Query("UPDATE accounts SET watchPosts = :watchPosts WHERE id IN (:ids) AND platform IN ('TIKTOK', 'TWITTER')")
+    @Query("UPDATE accounts SET watchPosts = :watchPosts WHERE id IN (:ids) AND platform IN ('TIKTOK', 'TWITTER', 'INSTAGRAM')")
     suspend fun setWatchPostsBulk(ids: List<Long>, watchPosts: Boolean)
 
     @Query("SELECT * FROM accounts WHERE id = :id")
@@ -370,6 +363,7 @@ class AppContainer(context: Context) {
                 val nowSec = nowMs / 1000L
                 val accounts = db.accounts().allOnce()
                 val twitterCookie = runCatching { settings.twitterSession.first() }.getOrNull()
+                val instagramCookie = runCatching { settings.instagramSession.first() }.getOrNull()
                 var fetched = 0
                 for (acc in accounts) {
                     val forced = acc.id in forceAccountIds
@@ -385,7 +379,12 @@ class AppContainer(context: Context) {
                     if (fetched > 0) delay(200L)
 
                     val freshAvatar = runCatching {
-                        PlatformApi.fetchAccountAvatar(acc.platform, acc.handle, twitterCookie = twitterCookie)
+                        PlatformApi.fetchAccountAvatar(
+                            acc.platform,
+                            acc.handle,
+                            twitterCookie = twitterCookie,
+                            instagramCookie = instagramCookie,
+                        )
                     }.onFailure { t ->
                         android.util.Log.w("AppContainer", "Gagal ambil avatar @${acc.handle}: ${t.message}")
                     }.getOrNull()

@@ -158,6 +158,7 @@ fun LiveScreen(
         accounts.filter { it.platform != Platform.TWITTER.name }
     }
     val tiktokCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.TIKTOK.name } }
+    val igCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.INSTAGRAM.name } }
     val srCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.SHOWROOM.name } }
     val idnCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.IDN.name } }
 
@@ -165,6 +166,7 @@ fun LiveScreen(
         liveEligibleAccounts.filter { account ->
             val matchPlatform = when (platformFilter) {
                 "TikTok" -> account.platform == Platform.TIKTOK.name
+                "Instagram" -> account.platform == Platform.INSTAGRAM.name
                 "SHOWROOM" -> account.platform == Platform.SHOWROOM.name
                 "IDN" -> account.platform == Platform.IDN.name
                 else -> true
@@ -198,6 +200,7 @@ fun LiveScreen(
             monitorWanted -> buildString {
                 append("${liveEligibleAccounts.size} dipantau")
                 if (tiktokCount > 0) append(" · $tiktokCount TikTok")
+                if (igCount > 0) append(" · $igCount IG")
                 if (srCount > 0) append(" · $srCount SR")
                 if (idnCount > 0) append(" · $idnCount IDN")
             }
@@ -302,6 +305,7 @@ fun LiveScreen(
                     ) {
                         RaChip("Semua (${liveEligibleAccounts.size})", platformFilter == "Semua") { platformFilter = "Semua" }
                         RaChip("TikTok ($tiktokCount)", platformFilter == "TikTok") { platformFilter = "TikTok" }
+                        RaChip("Instagram ($igCount)", platformFilter == "Instagram") { platformFilter = "Instagram" }
                         RaChip("SHOWROOM ($srCount)", platformFilter == "SHOWROOM") { platformFilter = "SHOWROOM" }
                         RaChip("IDN ($idnCount)", platformFilter == "IDN") { platformFilter = "IDN" }
                     }

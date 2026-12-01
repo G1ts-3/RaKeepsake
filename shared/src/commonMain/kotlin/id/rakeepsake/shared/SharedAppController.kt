@@ -1,0 +1,897 @@
+package id.rakeepsake.shared
+
+import id.rakeepsake.data.Platform
+import id.rakeepsake.data.ScheduleWindow
+import id.rakeepsake.data.SharedAccount
+import id.rakeepsake.data.SharedPost
+import id.rakeepsake.data.SharedRecording
+import id.rakeepsake.data.SharedRosterTransfer
+import id.rakeepsake.data.SharedSettings
+import id.rakeepsake.net.PostRef
+import id.rakeepsake.net.ResolvedMedia
+import id.rakeepsake.shared.net.AppReleaseParser
+import id.rakeepsake.shared.net.KtorHttp
+import id.rakeepsake.shared.net.ReleaseFetchOutcome
+import id.rakeepsake.shared.net.ReleaseInfo
+import id.rakeepsake.shared.net.SharedInstagramResolver
+import id.rakeepsake.shared.net.SharedPlatformApi
+import id.rakeepsake.shared.net.SharedTiktokResolver
+import id.rakeepsake.shared.net.SharedTwitterResolver
+import id.rakeepsake.shared.util.TimeUtil
+import id.rakeepsake.util.StorageNaming
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import org.jetbrains.compose.resources.ExperimentalResourceApi
+
+sealed interface SharedUpdateState {
+    data object Idle : SharedUpdateState
+    data object Checking : SharedUpdateState
+    data class UpToDate(val note: String? = null) : SharedUpdateState
+    data class Available(val info: ReleaseInfo) : SharedUpdateState
+    data class Error(val message: String) : SharedUpdateState
+}
+
+/**
+ * Pengontrol aplikasi inti lintas platform (dipakai penuh pada iPhone/iOS melalui UI Compose Multiplatform).
+ */
+class SharedAppController(
+    val bridge: PlatformBridge,
+    private val loadMembersJson: suspend () -> String,
+) {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val stateMutex = Mutex()
+    private val activeRecorderStopFlags = mutableMapOf<Long, Boolean>()
+    private val activeRecordJobs = mutableMapOf<Long, Job>()
+
+    private val _accounts = MutableStateFlow(bridge.loadAccounts())
+    val accounts: StateFlow<List<SharedAccount>> = _accounts.asStateFlow()
+
+    private val _posts = MutableStateFlow(bridge.loadPosts())
+    val posts: StateFlow<List<SharedPost>> = _posts.asStateFlow()
+
+    private val _recordings = MutableStateFlow(bridge.loadRecordings())
+    val recordings: StateFlow<List<SharedRecording>> = _recordings.asStateFlow()
+
+    private val _settings = MutableStateFlow(bridge.loadSettings())
+    val settings: StateFlow<SharedSettings> = _settings.asStateFlow()
+
+    private val _favorites = MutableStateFlow(bridge.loadFavorites())
+    val favorites: StateFlow<Set<String>> = _favorites.asStateFlow()
+
+    private val _libraryFiles = MutableStateFlow<List<SharedMediaFile>>(emptyList())
+    val libraryFiles: StateFlow<List<SharedMediaFile>> = _libraryFiles.asStateFlow()
+
+    private val _monitorRunning = MutableStateFlow(true)
+    val monitorRunning: StateFlow<Boolean> = _monitorRunning.asStateFlow()
+
+    private val _liveNow = MutableStateFlow<Map<Long, ActiveLiveInfo>>(emptyMap())
+    val liveNow: StateFlow<Map<Long, ActiveLiveInfo>> = _liveNow.asStateFlow()
+
+    private val _activeRecordBytes = MutableStateFlow<Map<Long, Long>>(emptyMap())
+    val activeRecordBytes: StateFlow<Map<Long, Long>> = _activeRecordBytes.asStateFlow()
+
+    private val _downloadProgress = MutableStateFlow<Map<String, Float>>(emptyMap())
+    val downloadProgress: StateFlow<Map<String, Float>> = _downloadProgress.asStateFlow()
+
+    private val _jktMembers = MutableStateFlow<List<SharedRosterTransfer.MemberEntry>>(emptyList())
+    val jktMembers: StateFlow<List<SharedRosterTransfer.MemberEntry>> = _jktMembers.asStateFlow()
+
+    private val _bannerMessage = MutableStateFlow<String?>(null)
+    val bannerMessage: StateFlow<String?> = _bannerMessage.asStateFlow()
+
+    private val _updateState = MutableStateFlow<SharedUpdateState>(SharedUpdateState.Idle)
+    val updateState: StateFlow<SharedUpdateState> = _updateState.asStateFlow()
+
+    private val _pendingIncomingUrl = MutableStateFlow<String?>(null)
+    val pendingIncomingUrl: StateFlow<String?> = _pendingIncomingUrl.asStateFlow()
+
+    private var monitorLoopJob: Job? = null
+    private var postWatchLoopJob: Job? = null
+
+    init {
+        refreshLibrary()
+        scope.launch {
+            runCatching { loadMembersJson() }.getOrNull()?.let { raw ->
+                if (raw.isNotBlank()) _jktMembers.value = SharedRosterTransfer.parseJson(raw)
+            }
+        }
+        startLoopsIfNeeded()
+        if (_settings.value.autoUpdateCheck) {
+            scope.launch {
+                val now = TimeUtil.currentTimeMillis()
+                if (now - _settings.value.lastUpdateCheckAt >= 6 * 3600_000L) {
+                    checkForUpdates(manual = false)
+                }
+            }
+        }
+    }
+
+    fun consumeBanner() {
+        _bannerMessage.value = null
+    }
+
+    fun showBanner(msg: String) {
+        _bannerMessage.value = msg
+    }
+
+    fun handleIncomingUrl(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isBlank()) return
+        val extracted = when {
+            trimmed.startsWith("rakeepsake://download", ignoreCase = true) -> {
+                trimmed.substringAfter("url=", "").ifBlank { trimmed }
+            }
+            else -> trimmed
+        }
+        _pendingIncomingUrl.value = extracted
+    }
+
+    fun consumePendingIncomingUrl() {
+        _pendingIncomingUrl.value = null
+    }
+
+    fun refreshLibrary() {
+        scope.launch {
+            val favs = _favorites.value
+            val files = withContext(Dispatchers.Default) { bridge.listLibraryFiles(favs) }
+            _libraryFiles.value = files
+        }
+    }
+
+    fun toggleFavoriteFile(file: SharedMediaFile) {
+        val cur = _favorites.value.toMutableSet()
+        if (!cur.add(file.path)) cur.remove(file.path)
+        _favorites.value = cur
+        bridge.saveFavorites(cur)
+        refreshLibrary()
+    }
+
+    fun deleteFile(file: SharedMediaFile) {
+        if (bridge.deleteLibraryFile(file.path)) {
+            val curFav = _favorites.value - file.path
+            if (curFav.size != _favorites.value.size) {
+                _favorites.value = curFav
+                bridge.saveFavorites(curFav)
+            }
+            refreshLibrary()
+            showBanner("Berkas ${file.name} dihapus.")
+        } else {
+            showBanner("Gagal menghapus berkas.")
+        }
+    }
+
+    fun clearAllFiles() {
+        val n = bridge.clearLibraryFiles()
+        _favorites.value = emptySet()
+        bridge.saveFavorites(emptySet())
+        refreshLibrary()
+        showBanner("$n berkas dihapus dari Pustaka.")
+    }
+
+    fun saveFileToPhotos(file: SharedMediaFile) {
+        scope.launch {
+            bridge.saveToSystemGallery(file)
+                .onSuccess { msg -> showBanner(msg) }
+                .onFailure { err -> showBanner(err.message ?: "Gagal menyimpan ke Galeri iPhone.") }
+        }
+    }
+
+    // ---------- Settings ----------
+    fun updateSettings(transform: (SharedSettings) -> SharedSettings) {
+        val next = transform(_settings.value)
+        _settings.value = next
+        bridge.saveSettings(next)
+    }
+
+    // ---------- Monitor Toggle ----------
+    fun setMonitorRunning(enabled: Boolean) {
+        _monitorRunning.value = enabled
+        if (enabled) {
+            startLoopsIfNeeded()
+        } else {
+            monitorLoopJob?.cancel()
+            postWatchLoopJob?.cancel()
+            monitorLoopJob = null
+            postWatchLoopJob = null
+            stopAllActiveRecordings()
+        }
+    }
+
+    private fun startLoopsIfNeeded() {
+        if (monitorLoopJob?.isActive != true) {
+            monitorLoopJob = scope.launch {
+                while (_monitorRunning.value) {
+                    runCatching { pollLiveOnce() }
+                    val sec = _settings.value.pollSeconds.coerceIn(15, 300)
+                    delay(sec * 1000L)
+                }
+            }
+        }
+        if (postWatchLoopJob?.isActive != true) {
+            postWatchLoopJob = scope.launch {
+                while (_monitorRunning.value) {
+                    runCatching { watchPostsOnce() }
+                    val min = ((_settings.value.pollSeconds * 3).coerceIn(120, 900))
+                    delay(min * 1000L)
+                }
+            }
+        }
+    }
+
+    // ---------- Accounts CRUD ----------
+    suspend fun addAccountSmart(
+        rawInput: String,
+        preferredPlatform: Platform = Platform.TIKTOK,
+        customDisplayName: String = "",
+        recordLive: Boolean = true,
+        watchPosts: Boolean = true,
+        notifyOnly: Boolean = false,
+    ): Result<SharedAccount> = runCatching {
+        val s = _settings.value
+        val resolved = SharedPlatformApi.resolveAccountInput(
+            rawInput = rawInput,
+            fallbackPlatform = preferredPlatform,
+            twitterCookie = s.twitterSession,
+            instagramCookie = s.instagramSession,
+        )
+        addResolvedAccount(
+            platform = resolved.platform,
+            handle = resolved.handle,
+            displayName = customDisplayName.ifBlank { resolved.displayName },
+            avatarUrl = resolved.avatarUrl,
+            recordLive = recordLive,
+            watchPosts = watchPosts,
+            notifyOnly = notifyOnly,
+        )
+    }
+
+    suspend fun addResolvedAccount(
+        platform: Platform,
+        handle: String,
+        displayName: String,
+        avatarUrl: String?,
+        recordLive: Boolean,
+        watchPosts: Boolean,
+        notifyOnly: Boolean,
+    ): SharedAccount = stateMutex.withLock {
+        val cleanHandle = handle.removePrefix("@").trim()
+        val list = _accounts.value.toMutableList()
+        val existingIdx = list.indexOfFirst {
+            it.platform.equals(platform.name, true) && it.handle.equals(cleanHandle, true)
+        }
+        if (existingIdx >= 0) {
+            val prev = list[existingIdx]
+            val updated = prev.copy(
+                displayName = displayName.ifBlank { prev.displayName },
+                avatarUrl = avatarUrl ?: prev.avatarUrl,
+                recordLive = recordLive,
+                watchPosts = watchPosts,
+                notifyOnly = notifyOnly,
+            )
+            list[existingIdx] = updated
+            _accounts.value = list
+            bridge.saveAccounts(list)
+            return updated
+        }
+        val nextId = (list.maxOfOrNull { it.id } ?: 0L) + 1L
+        val acc = SharedAccount(
+            id = nextId,
+            platform = platform.name,
+            handle = cleanHandle,
+            displayName = displayName.ifBlank { cleanHandle },
+            avatarUrl = avatarUrl,
+            recordLive = recordLive,
+            watchPosts = watchPosts,
+            notifyOnly = notifyOnly,
+        )
+        list.add(acc)
+        _accounts.value = list
+        bridge.saveAccounts(list)
+        return acc
+    }
+
+    fun updateAccount(account: SharedAccount) {
+        scope.launch {
+            stateMutex.withLock {
+                val list = _accounts.value.map { if (it.id == account.id) account else it }
+                _accounts.value = list
+                bridge.saveAccounts(list)
+            }
+        }
+    }
+
+    fun deleteAccount(id: Long) {
+        scope.launch {
+            stopRecording(id)
+            stateMutex.withLock {
+                val list = _accounts.value.filterNot { it.id == id }
+                _accounts.value = list
+                bridge.saveAccounts(list)
+            }
+        }
+    }
+
+    fun toggleWatchPostsAll(enable: Boolean) {
+        scope.launch {
+            stateMutex.withLock {
+                val list = _accounts.value.map {
+                    if (it.platform in listOf("TIKTOK", "TWITTER", "INSTAGRAM")) it.copy(watchPosts = enable) else it
+                }
+                _accounts.value = list
+                bridge.saveAccounts(list)
+            }
+        }
+    }
+
+    fun syncMissingAvatars() {
+        scope.launch {
+            val s = _settings.value
+            val current = _accounts.value
+            var updatedCount = 0
+            for (acc in current) {
+                if (!SharedPlatformApi.isAvatarUrlExpiredOrBlank(acc.avatarUrl)) continue
+                val newAvatar = runCatching {
+                    SharedPlatformApi.fetchAccountAvatar(
+                        platform = acc.platform,
+                        handle = acc.handle,
+                        twitterCookie = s.twitterSession,
+                        instagramCookie = s.instagramSession,
+                    )
+                }.getOrNull()
+                if (!newAvatar.isNullOrBlank()) {
+                    updateAccount(acc.copy(avatarUrl = newAvatar))
+                    updatedCount++
+                }
+            }
+            showBanner(if (updatedCount > 0) "Foto profil diperbarui untuk $updatedCount akun." else "Semua foto profil sudah terbaru.")
+        }
+    }
+
+    fun importRosterJson(rawJson: String): Int {
+        val entries = SharedRosterTransfer.parseJson(rawJson)
+        if (entries.isEmpty()) return 0
+        val converted = SharedRosterTransfer.toSharedAccounts(entries)
+        var added = 0
+        val current = _accounts.value.toMutableList()
+        val keys = current.map { "${it.platform.uppercase()}:${it.handle.lowercase()}" }.toMutableSet()
+        var nextId = (current.maxOfOrNull { it.id } ?: 0L) + 1L
+        for (item in converted) {
+            val k = "${item.platform.uppercase()}:${item.handle.lowercase()}"
+            if (keys.add(k)) {
+                current.add(item.copy(id = nextId++))
+                added++
+            }
+        }
+        if (added > 0) {
+            _accounts.value = current
+            bridge.saveAccounts(current)
+        }
+        return added
+    }
+
+    fun exportRosterJson(): String = SharedRosterTransfer.exportToJson(_accounts.value)
+
+    // ---------- Manual & Auto Post/Story Downloading ----------
+    fun enqueueManualUrl(rawInput: String) {
+        val trimmed = rawInput.trim()
+        if (trimmed.isBlank()) return
+        scope.launch {
+            downloadSingleUrl(trimmed, isManual = true)
+        }
+    }
+
+    fun retryPost(post: SharedPost) {
+        if (post.sourceUrl.isBlank()) return
+        scope.launch {
+            updatePost(post.copy(status = "QUEUED", error = null))
+            downloadSingleUrl(post.sourceUrl, existingPostId = post.id, isManual = true)
+        }
+    }
+
+    fun deletePostHistory(post: SharedPost) {
+        scope.launch {
+            stateMutex.withLock {
+                val list = _posts.value.filterNot { it.id == post.id }
+                _posts.value = list
+                bridge.savePosts(list)
+            }
+        }
+    }
+
+    private suspend fun downloadSingleUrl(
+        rawUrl: String,
+        existingPostId: Long? = null,
+        isManual: Boolean,
+    ) {
+        val s = _settings.value
+        val isTw = SharedTwitterResolver.isTwitterUrl(rawUrl)
+        val isIg = SharedInstagramResolver.isInstagramUrl(rawUrl)
+        val platform = when {
+            isIg -> Platform.INSTAGRAM.name
+            isTw -> Platform.TWITTER.name
+            else -> Platform.TIKTOK.name
+        }
+
+        val initialPost = if (existingPostId != null) {
+            _posts.value.firstOrNull { it.id == existingPostId }?.copy(status = "DOWNLOADING", error = null)
+        } else null
+
+        val workingId = initialPost?.id ?: upsertPost(
+            SharedPost(
+                postId = "pending_${TimeUtil.currentTimeMillis()}_${rawUrl.hashCode()}",
+                platform = platform,
+                sourceUrl = rawUrl,
+                status = "DOWNLOADING",
+                caption = "Mengambil info media...",
+                isManual = isManual,
+            ),
+        )
+
+        try {
+            val resolved: ResolvedMedia = when {
+                isIg -> SharedInstagramResolver.resolve(rawUrl, s.instagramSession)
+                isTw -> SharedTwitterResolver.resolve(rawUrl, s.twitterSession)
+                else -> SharedTiktokResolver.resolve(rawUrl, s.relayUrl, s.tiktokCookie)
+            }
+
+            val isStory = rawUrl.contains("/story/", ignoreCase = true) ||
+                rawUrl.contains("/stories/", ignoreCase = true) ||
+                resolved.via.startsWith("story", ignoreCase = true)
+            val prefixKey = when (platform) {
+                Platform.INSTAGRAM.name -> if (isStory) "ig_story_${resolved.postId}" else "ig_${resolved.postId}"
+                Platform.TWITTER.name -> "tw_${resolved.postId}"
+                else -> resolved.postId
+            }
+
+            updatePostById(workingId) {
+                it.copy(
+                    postId = prefixKey,
+                    author = resolved.author,
+                    caption = resolved.caption,
+                    isStory = isStory,
+                    type = if (isStory) "STORY" else if (resolved.extension == "jpg") "PHOTO" else "VIDEO",
+                )
+            }
+
+            val savedPaths = saveResolvedMediaFiles(
+                postKey = prefixKey,
+                platform = platform,
+                author = resolved.author,
+                isStory = isStory,
+                resolved = resolved,
+            )
+
+            updatePostById(workingId) {
+                it.copy(
+                    status = "DONE",
+                    downloadedAt = TimeUtil.currentTimeMillis(),
+                    filePaths = savedPaths.joinToString("\n"),
+                    error = null,
+                )
+            }
+            refreshLibrary()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            updatePostById(workingId) {
+                it.copy(status = "FAILED", error = t.message ?: "Gagal mengunduh media.")
+            }
+        } finally {
+            _downloadProgress.value = _downloadProgress.value - "post_$workingId"
+        }
+    }
+
+    private suspend fun saveResolvedMediaFiles(
+        postKey: String,
+        platform: String,
+        author: String,
+        isStory: Boolean,
+        resolved: ResolvedMedia,
+    ): List<String> {
+        val s = _settings.value
+        val type = if (isStory) "STORY" else "POST"
+        val folder = if (isStory) StorageNaming.STORY_DIR else StorageNaming.POST_DIR
+        val headers = buildMap {
+            put("User-Agent", KtorHttp.UA_WEB)
+            when (platform) {
+                Platform.INSTAGRAM.name -> {
+                    put("Referer", "https://www.instagram.com/")
+                    if (s.instagramSession.isNotBlank()) {
+                        SharedInstagramResolver.parseSession(s.instagramSession)?.let { put("Cookie", it.cookieHeader()) }
+                    }
+                }
+                Platform.TWITTER.name -> put("Referer", "https://x.com/")
+                else -> {
+                    put("Referer", "https://www.tiktok.com/")
+                    if (!resolved.mediaCookies.isNullOrBlank()) put("Cookie", resolved.mediaCookies)
+                }
+            }
+        }
+
+        val paths = mutableListOf<String>()
+        val total = resolved.mediaUrls.size
+        resolved.mediaUrls.forEachIndexed { idx, mediaUrl ->
+            val guessedExt = inferExtensionFromUrl(mediaUrl, resolved.extension)
+            val fname = StorageNaming.buildFileName(
+                platform = platform,
+                type = type,
+                handle = author,
+                ext = guessedExt,
+                index = if (total > 1) idx + 1 else null,
+            )
+            val savedPath = bridge.downloadToFile(mediaUrl, folder, fname, headers).getOrThrow()
+            paths.add(savedPath)
+            if (s.autoSaveToPhotos && (guessedExt == "mp4" || guessedExt == "jpg" || guessedExt == "jpeg" || guessedExt == "png")) {
+                bridge.saveToSystemGallery(
+                    SharedMediaFile(
+                        id = savedPath,
+                        name = fname,
+                        path = savedPath,
+                        relativeDir = folder,
+                        sizeBytes = 0L,
+                        dateModifiedSec = TimeUtil.currentTimeMillis() / 1000L,
+                        mime = StorageNaming.mimeFor(guessedExt),
+                        kind = if (isStory) "STORY" else "POSTINGAN",
+                    ),
+                )
+            }
+        }
+
+        val wantAudio = if (resolved.extension == "jpg") s.includeAudioOnPhoto else s.includeAudioOnVideo
+        val audioUrl = resolved.audioUrl
+        if (wantAudio && !audioUrl.isNullOrBlank()) {
+            val aExt = inferExtensionFromUrl(audioUrl, "mp3")
+            val aName = StorageNaming.buildFileName(platform, type, author, ext = aExt, suffix = "audio")
+            bridge.downloadToFile(audioUrl, folder, aName, headers).onSuccess { paths.add(it) }
+        }
+        return paths
+    }
+
+    private fun inferExtensionFromUrl(url: String, fallback: String): String {
+        val clean = url.substringBefore('?').lowercase()
+        return when {
+            clean.endsWith(".mp4") -> "mp4"
+            clean.endsWith(".jpg") || clean.endsWith(".jpeg") -> "jpg"
+            clean.endsWith(".png") -> "png"
+            clean.endsWith(".webp") -> "webp"
+            clean.endsWith(".mp3") -> "mp3"
+            clean.endsWith(".m4a") -> "m4a"
+            else -> fallback
+        }
+    }
+
+    suspend fun checkAccountPostsNow(account: SharedAccount): Int {
+        val s = _settings.value
+        val refs: List<PostRef> = when (account.platform.uppercase()) {
+            Platform.TIKTOK.name -> SharedPlatformApi.tiktokRecentPosts(account.handle, 12, s.tiktokCookie)
+            Platform.TWITTER.name -> SharedPlatformApi.twitterRecentPosts(account.handle, 12, s.twitterSession)
+            Platform.INSTAGRAM.name -> SharedPlatformApi.instagramRecentPosts(account.handle, 15, s.instagramSession)
+            else -> emptyList()
+        }
+        if (refs.isEmpty()) return 0
+
+        val existingKeys = _posts.value.map { it.postId }.toSet()
+        var newlySaved = 0
+        for (ref in refs) {
+            val key = when (account.platform.uppercase()) {
+                Platform.INSTAGRAM.name -> if (ref.isStory) "ig_story_${ref.id}" else "ig_${ref.id}"
+                Platform.TWITTER.name -> "tw_${ref.id}"
+                else -> ref.id
+            }
+            if (key in existingKeys) continue
+
+            val sourceUrl = when (account.platform.uppercase()) {
+                Platform.INSTAGRAM.name -> if (ref.isStory) {
+                    "https://www.instagram.com/stories/${account.handle}/${ref.id.removePrefix("story_")}/"
+                } else {
+                    "https://www.instagram.com/p/${ref.id}/"
+                }
+                Platform.TWITTER.name -> "https://x.com/${account.handle}/status/${ref.id}"
+                else -> "https://www.tiktok.com/@${account.handle}/video/${ref.id}"
+            }
+
+            if (ref.mediaUrls.isNotEmpty()) {
+                val id = upsertPost(
+                    SharedPost(
+                        postId = key,
+                        accountId = account.id,
+                        author = account.handle,
+                        caption = ref.caption,
+                        remoteCreatedAt = ref.createdAt,
+                        sourceUrl = sourceUrl,
+                        platform = account.platform,
+                        isStory = ref.isStory,
+                        type = if (ref.isStory) "STORY" else if (ref.isPhoto) "PHOTO" else "VIDEO",
+                        status = "DOWNLOADING",
+                    ),
+                )
+                runCatching {
+                    val rm = ResolvedMedia(
+                        postId = ref.id,
+                        author = account.handle,
+                        caption = ref.caption,
+                        mediaUrls = ref.mediaUrls,
+                        audioUrl = ref.audioUrl,
+                        extension = if (ref.isPhoto) "jpg" else "mp4",
+                        mediaCookies = ref.mediaCookies,
+                    )
+                    val paths = saveResolvedMediaFiles(key, account.platform, account.handle, ref.isStory, rm)
+                    updatePostById(id) {
+                        it.copy(status = "DONE", downloadedAt = TimeUtil.currentTimeMillis(), filePaths = paths.joinToString("\n"))
+                    }
+                    newlySaved++
+                }.onFailure { err ->
+                    updatePostById(id) { it.copy(status = "FAILED", error = err.message) }
+                }
+            } else {
+                downloadSingleUrl(sourceUrl, isManual = false)
+                newlySaved++
+            }
+        }
+        if (newlySaved > 0) {
+            bridge.notify(
+                "Konten Baru @${account.handle}",
+                "$newlySaved postingan/story berhasil disimpan.",
+            )
+            refreshLibrary()
+        }
+        return newlySaved
+    }
+
+    suspend fun watchPostsOnce() {
+        val watched = _accounts.value.filter { it.watchPosts }
+        for (acc in watched) {
+            runCatching { checkAccountPostsNow(acc) }
+            delay(500L)
+        }
+    }
+
+    // ---------- Live Polling & Recording ----------
+    suspend fun pollLiveOnce(): Boolean {
+        val s = _settings.value
+        val inSchedule = ScheduleWindow.inWindow(s.scheduleEnabled, s.scheduleStartMinutes, s.scheduleEndMinutes)
+        val targets = _accounts.value.filter { it.recordLive || it.notifyOnly }
+        val newLiveMap = LinkedHashMap<Long, ActiveLiveInfo>()
+        var anyRecorded = false
+
+        for (acc in targets) {
+            val status = runCatching {
+                when (acc.platform.uppercase()) {
+                    Platform.TIKTOK.name -> SharedPlatformApi.tiktokLive(acc.handle, s.tiktokCookie)
+                    Platform.INSTAGRAM.name -> SharedPlatformApi.instagramLive(acc.handle, s.instagramSession)
+                    Platform.SHOWROOM.name -> SharedPlatformApi.showroomLive(acc.handle)
+                    Platform.IDN.name -> SharedPlatformApi.idnLive(acc.handle)
+                    else -> null
+                }
+            }.getOrNull() ?: continue
+
+            if (!status.avatarUrl.isNullOrBlank() && SharedPlatformApi.isAvatarUrlExpiredOrBlank(acc.avatarUrl)) {
+                updateAccount(acc.copy(avatarUrl = status.avatarUrl))
+            }
+
+            if (status.live && !status.streamUrl.isNullOrBlank()) {
+                val isRec = activeRecordJobs[acc.id]?.isActive == true
+                newLiveMap[acc.id] = ActiveLiveInfo(
+                    accountId = acc.id,
+                    handle = acc.handle,
+                    platform = acc.platform,
+                    title = status.title,
+                    viewers = status.viewers,
+                    bytesWritten = _activeRecordBytes.value[acc.id] ?: 0L,
+                    isRecording = isRec,
+                )
+                updateAccount(acc.copy(lastLiveAt = TimeUtil.currentTimeMillis()))
+
+                val shouldAutoRecord = acc.recordLive && !acc.notifyOnly && inSchedule
+                if (shouldAutoRecord && !isRec) {
+                    startRecordingFor(acc, status.streamUrl!!, status.title.orEmpty())
+                    anyRecorded = true
+                } else if (!shouldAutoRecord) {
+                    bridge.notify("${acc.displayName} sedang LIVE", status.title ?: "Siaran langsung dimulai")
+                }
+            }
+        }
+        _liveNow.value = newLiveMap
+        return anyRecorded || newLiveMap.isNotEmpty()
+    }
+
+    fun startManualRecord(account: SharedAccount) {
+        scope.launch {
+            val s = _settings.value
+            val status = runCatching {
+                when (account.platform.uppercase()) {
+                    Platform.TIKTOK.name -> SharedPlatformApi.tiktokLive(account.handle, s.tiktokCookie)
+                    Platform.INSTAGRAM.name -> SharedPlatformApi.instagramLive(account.handle, s.instagramSession)
+                    Platform.SHOWROOM.name -> SharedPlatformApi.showroomLive(account.handle)
+                    Platform.IDN.name -> SharedPlatformApi.idnLive(account.handle)
+                    else -> null
+                }
+            }.getOrNull()
+            if (status == null || !status.live || status.streamUrl.isNullOrBlank()) {
+                showBanner("@${account.handle} sedang tidak live.")
+                return@launch
+            }
+            startRecordingFor(account, status.streamUrl!!, status.title.orEmpty())
+        }
+    }
+
+    fun stopRecording(accountId: Long) {
+        activeRecorderStopFlags[accountId] = true
+    }
+
+    private fun stopAllActiveRecordings() {
+        activeRecorderStopFlags.keys.toList().forEach { activeRecorderStopFlags[it] = true }
+    }
+
+    private suspend fun startRecordingFor(account: SharedAccount, initialUrl: String, title: String) {
+        if (activeRecordJobs[account.id]?.isActive == true) return
+        val s = _settings.value
+        val now = TimeUtil.currentTimeMillis()
+        val baseFileName = StorageNaming.buildFileName(account.platform, "LIVE", account.handle, now, "mp4")
+            .substringBeforeLast('.')
+
+        val recId = upsertRecording(
+            SharedRecording(
+                accountId = account.id,
+                platform = account.platform,
+                title = title,
+                startedAt = now,
+                status = "RECORDING",
+            ),
+        )
+        activeRecorderStopFlags[account.id] = false
+        if (s.keepAwakeOnLive) bridge.setKeepScreenAwake(true)
+        bridge.notify("Merekam Live ${account.displayName}", "Platform: ${account.platform}")
+
+        val job = scope.launch {
+            try {
+                val cookie = when (account.platform.uppercase()) {
+                    Platform.INSTAGRAM.name -> s.instagramSession
+                    Platform.TIKTOK.name -> s.tiktokCookie
+                    else -> null
+                }
+                val res = bridge.recordLiveStream(
+                    platform = account.platform,
+                    handle = account.handle,
+                    initialStreamUrl = initialUrl,
+                    quality = s.quality,
+                    sessionCookie = cookie,
+                    minFreeBytes = s.minFreeMb * 1024L * 1024L,
+                    targetBaseName = baseFileName,
+                    shouldStop = { activeRecorderStopFlags[account.id] == true },
+                    onProgress = { bytes ->
+                        _activeRecordBytes.value = _activeRecordBytes.value + (account.id to bytes)
+                    },
+                    refreshUrl = {
+                        when (account.platform.uppercase()) {
+                            Platform.TIKTOK.name -> SharedPlatformApi.tiktokLive(account.handle, _settings.value.tiktokCookie).streamUrl
+                            Platform.INSTAGRAM.name -> SharedPlatformApi.instagramLive(account.handle, _settings.value.instagramSession).streamUrl
+                            Platform.SHOWROOM.name -> SharedPlatformApi.showroomLive(account.handle).streamUrl
+                            Platform.IDN.name -> SharedPlatformApi.idnLive(account.handle).streamUrl
+                            else -> null
+                        }
+                    },
+                )
+                updateRecordingById(recId) {
+                    it.copy(
+                        endedAt = TimeUtil.currentTimeMillis(),
+                        filePath = res.finalPath,
+                        sizeBytes = res.sizeBytes,
+                        status = if (res.success) "DONE" else "FAILED",
+                        error = res.error,
+                    )
+                }
+                if (res.success && _settings.value.autoSaveToPhotos && res.finalPath.endsWith(".mp4", true)) {
+                    val savedName = res.finalPath.substringAfterLast('/')
+                    bridge.saveToSystemGallery(
+                        SharedMediaFile(
+                            id = res.finalPath,
+                            name = savedName,
+                            path = res.finalPath,
+                            relativeDir = StorageNaming.REC_DIR,
+                            sizeBytes = res.sizeBytes,
+                            dateModifiedSec = TimeUtil.currentTimeMillis() / 1000L,
+                            mime = "video/mp4",
+                            kind = "LIVE",
+                        ),
+                    )
+                }
+                refreshLibrary()
+            } finally {
+                activeRecordJobs.remove(account.id)
+                activeRecorderStopFlags.remove(account.id)
+                _activeRecordBytes.value = _activeRecordBytes.value - account.id
+                if (activeRecordJobs.isEmpty()) bridge.setKeepScreenAwake(false)
+            }
+        }
+        activeRecordJobs[account.id] = job
+    }
+
+    // ---------- Updates ----------
+    fun checkForUpdates(manual: Boolean = true) {
+        scope.launch {
+            if (manual) _updateState.value = SharedUpdateState.Checking
+            val s = _settings.value
+            val repo = s.updateSource.ifBlank { "G1ts-3/RaKeepsake" }
+            val now = TimeUtil.currentTimeMillis()
+            runCatching {
+                val out = AppReleaseParser.fetchLatestRelease(repo, bridge.assetExtension)
+                updateSettings { it.copy(lastUpdateCheckAt = now) }
+                when (out) {
+                    null, is ReleaseFetchOutcome.NoReleaseYet -> {
+                        _updateState.value = if (manual) SharedUpdateState.UpToDate("Belum ada rilis di $repo") else SharedUpdateState.Idle
+                    }
+                    is ReleaseFetchOutcome.MissingAsset -> {
+                        _updateState.value = if (manual) {
+                            SharedUpdateState.UpToDate("Rilis ${out.tagName} belum menyertakan berkas ${bridge.assetExtension}.")
+                        } else SharedUpdateState.Idle
+                    }
+                    is ReleaseFetchOutcome.Found -> {
+                        if (AppReleaseParser.isRemoteNewer(out.info, bridge.appVersionCode, bridge.appVersionName)) {
+                            _updateState.value = SharedUpdateState.Available(out.info)
+                        } else {
+                            _updateState.value = if (manual) SharedUpdateState.UpToDate("Aplikasi sudah versi terbaru (v${bridge.appVersionName}).") else SharedUpdateState.Idle
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                if (manual) _updateState.value = SharedUpdateState.Error(err.message ?: "Gagal memeriksa pembaruan.")
+            }
+        }
+    }
+
+    // ---------- Persistence helpers ----------
+    private suspend fun upsertPost(post: SharedPost): Long = stateMutex.withLock {
+        val list = _posts.value.toMutableList()
+        val nextId = if (post.id > 0L) post.id else ((list.maxOfOrNull { it.id } ?: 0L) + 1L)
+        val existingIdx = list.indexOfFirst { it.postId == post.postId }
+        val entry = if (existingIdx >= 0) {
+            val keptId = list[existingIdx].id
+            post.copy(id = keptId).also { list[existingIdx] = it }
+        } else {
+            post.copy(id = nextId).also { list.add(0, it) }
+        }
+        _posts.value = list
+        bridge.savePosts(list)
+        return entry.id
+    }
+
+    private suspend fun updatePost(post: SharedPost) = stateMutex.withLock {
+        val list = _posts.value.map { if (it.id == post.id) post else it }
+        _posts.value = list
+        bridge.savePosts(list)
+    }
+
+    private suspend fun updatePostById(id: Long, block: (SharedPost) -> SharedPost) = stateMutex.withLock {
+        val list = _posts.value.map { if (it.id == id) block(it) else it }
+        _posts.value = list
+        bridge.savePosts(list)
+    }
+
+    private suspend fun upsertRecording(rec: SharedRecording): Long = stateMutex.withLock {
+        val list = _recordings.value.toMutableList()
+        val id = (list.maxOfOrNull { it.id } ?: 0L) + 1L
+        val item = rec.copy(id = id)
+        list.add(0, item)
+        _recordings.value = list
+        bridge.saveRecordings(list)
+        return id
+    }
+
+    private suspend fun updateRecordingById(id: Long, block: (SharedRecording) -> SharedRecording) = stateMutex.withLock {
+        val list = _recordings.value.map { if (it.id == id) block(it) else it }
+        _recordings.value = list
+        bridge.saveRecordings(list)
+    }
+}

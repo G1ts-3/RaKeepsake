@@ -51,83 +51,35 @@ class AppUpdater(
         private const val UPDATES_SUBDIR = "updates"
         val DEFAULT_SOURCE: String = BuildConfig.UPDATE_REPO
 
-        fun parseSource(raw: String): SourceSpec? {
-            val trimmed = raw.trim().removeSuffix("/")
-            if (trimmed.isBlank()) return null
-
-            val ghRegex = Regex("""^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git|/releases.*)?$""", RegexOption.IGNORE_CASE)
-            ghRegex.matchEntire(trimmed)?.let { m ->
-                return SourceSpec.GitHub(m.groupValues[1])
-            }
-
-            val slugRegex = Regex("""^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$""")
-            if (slugRegex.matches(trimmed)) {
-                return SourceSpec.GitHub(trimmed.removeSuffix(".git"))
-            }
-
-            if (trimmed.startsWith("https://", ignoreCase = true) || trimmed.startsWith("http://", ignoreCase = true)) {
-                return SourceSpec.JsonManifest(trimmed)
-            }
-            return null
+        fun parseSource(raw: String): SourceSpec? = when (
+            val parsed = id.rakeepsake.shared.net.AppReleaseParser.parseSource(raw)
+        ) {
+            is id.rakeepsake.shared.net.ReleaseSourceSpec.GitHub -> SourceSpec.GitHub(parsed.ownerRepo)
+            is id.rakeepsake.shared.net.ReleaseSourceSpec.JsonManifest -> SourceSpec.JsonManifest(parsed.url)
+            null -> null
         }
 
-        internal fun parseTagVersionAndCode(rawTag: String): Pair<String, Int?> {
-            val trimmed = rawTag.trim().removePrefix("v").removePrefix("V")
-            val plusIdx = trimmed.indexOf('+')
-            if (plusIdx > 0) {
-                val verPart = trimmed.substring(0, plusIdx).trim()
-                val codePart = trimmed.substring(plusIdx + 1).trim().toIntOrNull()
-                return verPart to codePart
-            }
-            return trimmed to null
-        }
+        internal fun parseTagVersionAndCode(rawTag: String): Pair<String, Int?> =
+            id.rakeepsake.shared.net.AppReleaseParser.parseTagVersionAndCode(rawTag)
 
         internal fun isRemoteNewer(
             info: ReleaseInfo,
             currentVersionCode: Int,
             currentVersionName: String,
-        ): Boolean {
-            val remoteTuple = parseSemverTuple(info.versionName)
-            val currentTuple = parseSemverTuple(currentVersionName)
-
-            if (remoteTuple.isNotEmpty() && currentTuple.isNotEmpty()) {
-                val maxLen = maxOf(remoteTuple.size, currentTuple.size)
-                for (i in 0 until maxLen) {
-                    val r = remoteTuple.getOrElse(i) { 0 }
-                    val c = currentTuple.getOrElse(i) { 0 }
-                    if (r > c) return true
-                    if (r < c) return false
-                }
-                val remoteHasPre = info.versionName.contains('-')
-                val currentHasPre = currentVersionName.contains('-')
-                if (currentHasPre && !remoteHasPre) return true
-                if (!currentHasPre && remoteHasPre) return false
-                return info.versionCode != null && info.versionCode > currentVersionCode
-            }
-
-            if (info.versionCode != null) {
-                return info.versionCode > currentVersionCode
-            }
-            val cleanRemote = info.versionName.trim().removePrefix("v").removePrefix("V")
-            val cleanCurrent = currentVersionName.trim().removePrefix("v").removePrefix("V")
-            return cleanRemote.isNotBlank() && !cleanRemote.equals(cleanCurrent, ignoreCase = true)
-        }
-
-        private fun parseSemverTuple(version: String): List<Int> {
-            val core = version.trim()
-                .removePrefix("v")
-                .removePrefix("V")
-                .substringBefore('+')
-                .substringBefore('-')
-            if (core.isBlank()) return emptyList()
-            val parts = core.split('.')
-            val out = mutableListOf<Int>()
-            for (p in parts) {
-                val digits = p.takeWhile { it.isDigit() }.toIntOrNull() ?: return emptyList()
-                out.add(digits)
-            }
-            return out
-        }
+        ): Boolean = id.rakeepsake.shared.net.AppReleaseParser.isRemoteNewer(
+            id.rakeepsake.shared.net.ReleaseInfo(
+                versionName = info.versionName,
+                versionCode = info.versionCode,
+                tagName = info.tagName,
+                changelog = info.changelog,
+                apkUrl = info.apkUrl,
+                apkFileName = info.apkFileName,
+                sizeBytes = info.sizeBytes,
+                htmlUrl = info.htmlUrl,
+            ),
+            currentVersionCode,
+            currentVersionName,
+        )
     }
 
     @Immutable
@@ -420,201 +372,25 @@ class AppUpdater(
         data class Found(val info: ReleaseInfo) : FetchOutcome
     }
 
-    private fun fetchGitHubRelease(ownerRepo: String): FetchOutcome {
-        val apiLatestUrl = "https://api.github.com/repos/$ownerRepo/releases/latest"
-        val req = Request.Builder()
-            .url(apiLatestUrl)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "RaKeepsake/${BuildConfig.VERSION_NAME}")
-            .header("Cache-Control", "no-cache")
-            .build()
+    private suspend fun fetchGitHubRelease(ownerRepo: String): FetchOutcome =
+        mapOutcome(id.rakeepsake.shared.net.AppReleaseParser.fetchGitHubRelease(ownerRepo, ".apk"))
 
-        Http.client.newCall(req).execute().use { resp ->
-            when (resp.code) {
-                200 -> {
-                    val body = resp.body?.string().orEmpty()
-                    if (body.isBlank()) return FetchOutcome.NoReleaseYet
-                    val obj = json.parseToJsonElement(body) as? JsonObject ?: return FetchOutcome.NoReleaseYet
-                    return parseGitHubReleaseObject(obj)
-                }
-                404 -> {
-                    // Coba daftar releases terbaru (barangkali rilis ditandai pre-release di GitHub)
-                    return fetchGitHubReleaseListFallback(ownerRepo)
-                }
-                403, 429 -> {
-                    // Rate-limit API anonim GitHub: gunakan halaman HTML releases publik sebagai cadangan
-                    Log.w(TAG, "GitHub API HTTP ${resp.code}, beralih ke jalur HTML cadangan")
-                    return fetchGitHubHtmlFallback(ownerRepo)
-                }
-                else -> error("GitHub mengembalikan status HTTP ${resp.code}")
-            }
-        }
-    }
+    private suspend fun fetchJsonManifest(url: String): FetchOutcome =
+        mapOutcome(id.rakeepsake.shared.net.AppReleaseParser.fetchJsonManifest(url, ".apk"))
 
-    private fun fetchGitHubReleaseListFallback(ownerRepo: String): FetchOutcome {
-        val listUrl = "https://api.github.com/repos/$ownerRepo/releases?per_page=5"
-        val req = Request.Builder()
-            .url(listUrl)
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "RaKeepsake/${BuildConfig.VERSION_NAME}")
-            .header("Cache-Control", "no-cache")
-            .build()
-
-        Http.client.newCall(req).execute().use { resp ->
-            if (resp.code == 404) return FetchOutcome.NoReleaseYet
-            if (resp.code == 403 || resp.code == 429) return fetchGitHubHtmlFallback(ownerRepo)
-            if (!resp.isSuccessful) error("GitHub mengembalikan status HTTP ${resp.code}")
-            val arr = json.parseToJsonElement(resp.body?.string().orEmpty()) as? JsonArray ?: return FetchOutcome.NoReleaseYet
-            val nonDraft = arr.firstOrNull { el ->
-                val o = el as? JsonObject ?: return@firstOrNull false
-                o["draft"]?.jsonPrimitive?.booleanOrNull != true
-            } as? JsonObject ?: return FetchOutcome.NoReleaseYet
-            return parseGitHubReleaseObject(nonDraft)
-        }
-    }
-
-    private fun fetchGitHubHtmlFallback(ownerRepo: String): FetchOutcome {
-        val latestUrl = "https://github.com/$ownerRepo/releases/latest"
-        val req = Request.Builder()
-            .url(latestUrl)
-            .header("User-Agent", Http.UA_WEB)
-            .header("Cache-Control", "no-cache")
-            .build()
-
-        val (finalUrl, pageHtml) = Http.client.newCall(req).execute().use { resp ->
-            if (resp.code == 404) return FetchOutcome.NoReleaseYet
-            if (!resp.isSuccessful) error("GitHub halaman rilis HTTP ${resp.code}")
-            resp.request.url.toString() to resp.body?.string().orEmpty()
-        }
-        if (!finalUrl.contains("/releases/tag/")) {
-            return FetchOutcome.NoReleaseYet
-        }
-        val rawTag = finalUrl.substringAfter("/releases/tag/").substringBefore("?").substringBefore("#")
-        val tagName = Uri.decode(rawTag)
-        if (tagName.isBlank()) return FetchOutcome.NoReleaseYet
-
-        val expandedUrl = "https://github.com/$ownerRepo/releases/expanded_assets/$rawTag"
-        val expandedHtml = runCatching {
-            Http.getText(expandedUrl, referer = finalUrl, headers = mapOf("X-Requested-With" to "XMLHttpRequest"))
-        }.getOrElse { pageHtml }
-
-        val apkHrefRegex = Regex("""href="(/[^"]+/releases/download/[^"]+\.apk)"""", RegexOption.IGNORE_CASE)
-        val candidates = apkHrefRegex.findAll(expandedHtml).map { it.groupValues[1] }.toList()
-        val pickedHref = candidates.firstOrNull {
-            it.contains("release", ignoreCase = true) && !it.contains("debug", ignoreCase = true)
-        } ?: candidates.firstOrNull {
-            !it.contains("debug", ignoreCase = true)
-        } ?: candidates.firstOrNull()
-            ?: return FetchOutcome.MissingApk(tagName)
-
-        val apkUrl = "https://github.com$pickedHref"
-        val fileName = Uri.decode(pickedHref.substringAfterLast('/'))
-        val parsedTag = parseTagVersionAndCode(tagName)
-        val rawBodyHtml = Regex("""data-test-selector="body-content"[^>]*>(.*?)</div>""", setOf(RegexOption.DOT_MATCHES_ALL))
-            .find(pageHtml)
-            ?.groupValues
-            ?.getOrNull(1)
-            .orEmpty()
-        val parsedChangelog = android.text.Html.fromHtml(rawBodyHtml, android.text.Html.FROM_HTML_MODE_COMPACT)
-            .toString()
-            .trim()
-        val bodyCode = Regex("""versionCode\s*[:=]\s*(\d+)""", RegexOption.IGNORE_CASE)
-            .find(parsedChangelog)
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.toIntOrNull()
-
-        return FetchOutcome.Found(
+    private fun mapOutcome(out: id.rakeepsake.shared.net.ReleaseFetchOutcome): FetchOutcome = when (out) {
+        is id.rakeepsake.shared.net.ReleaseFetchOutcome.NoReleaseYet -> FetchOutcome.NoReleaseYet
+        is id.rakeepsake.shared.net.ReleaseFetchOutcome.MissingAsset -> FetchOutcome.MissingApk(out.tagName)
+        is id.rakeepsake.shared.net.ReleaseFetchOutcome.Found -> FetchOutcome.Found(
             ReleaseInfo(
-                versionName = parsedTag.first,
-                versionCode = parsedTag.second ?: bodyCode,
-                tagName = tagName,
-                changelog = parsedChangelog.ifBlank { "Pembaruan versi ${parsedTag.first} tersedia di GitHub Releases." },
-                apkUrl = apkUrl,
-                apkFileName = fileName,
-                sizeBytes = 0L,
-                htmlUrl = finalUrl,
-            ),
-        )
-    }
-
-    private fun parseGitHubReleaseObject(obj: JsonObject): FetchOutcome {
-        val tagName = obj["tag_name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val releaseName = obj["name"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val bodyText = obj["body"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val htmlUrl = obj["html_url"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-        val assets = obj["assets"] as? JsonArray
-
-        if (tagName.isBlank()) return FetchOutcome.NoReleaseYet
-
-        val apkAssets = assets?.mapNotNull { el ->
-            val asset = el as? JsonObject ?: return@mapNotNull null
-            val name = asset["name"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            val dlUrl = asset["browser_download_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
-            if (!name.endsWith(".apk", ignoreCase = true) || dlUrl.isBlank()) return@mapNotNull null
-            val size = asset["size"]?.jsonPrimitive?.longOrNull ?: 0L
-            Triple(name, dlUrl, size)
-        }.orEmpty()
-
-        val chosenApk = apkAssets.firstOrNull { (name, _, _) ->
-            name.contains("release", ignoreCase = true) && !name.contains("debug", ignoreCase = true)
-        } ?: apkAssets.firstOrNull { (name, _, _) ->
-            !name.contains("debug", ignoreCase = true)
-        } ?: apkAssets.firstOrNull()
-            ?: return FetchOutcome.MissingApk(tagName)
-
-        val (parsedVer, tagCode) = parseTagVersionAndCode(tagName.ifBlank { releaseName })
-        val bodyCode = Regex("""versionCode\s*[:=]\s*(\d+)""", RegexOption.IGNORE_CASE)
-            .find("$releaseName\n$bodyText")
-            ?.groupValues
-            ?.getOrNull(1)
-            ?.toIntOrNull()
-
-        return FetchOutcome.Found(
-            ReleaseInfo(
-                versionName = parsedVer,
-                versionCode = tagCode ?: bodyCode,
-                tagName = tagName,
-                changelog = bodyText.ifBlank { releaseName.ifBlank { "Pembaruan versi $parsedVer tersedia." } },
-                apkUrl = chosenApk.second,
-                apkFileName = chosenApk.first,
-                sizeBytes = chosenApk.third,
-                htmlUrl = htmlUrl,
-            ),
-        )
-    }
-
-    private fun fetchJsonManifest(url: String): FetchOutcome {
-        val body = Http.getText(url, headers = mapOf("Cache-Control" to "no-cache"))
-        val obj = json.parseToJsonElement(body) as? JsonObject ?: return FetchOutcome.NoReleaseYet
-        val apkUrl = obj["apkUrl"]?.jsonPrimitive?.contentOrNull
-            ?: obj["downloadUrl"]?.jsonPrimitive?.contentOrNull
-            ?: obj["url"]?.jsonPrimitive?.contentOrNull
-            ?: ""
-        if (apkUrl.isBlank()) return FetchOutcome.NoReleaseYet
-
-        val rawVer = obj["versionName"]?.jsonPrimitive?.contentOrNull
-            ?: obj["version"]?.jsonPrimitive?.contentOrNull
-            ?: ""
-        val verCode = obj["versionCode"]?.jsonPrimitive?.intOrNull
-        val (cleanVer, tagCode) = parseTagVersionAndCode(rawVer)
-        val changelog = obj["changelog"]?.jsonPrimitive?.contentOrNull
-            ?: obj["notes"]?.jsonPrimitive?.contentOrNull
-            ?: "Pembaruan versi $cleanVer tersedia."
-        val size = obj["sizeBytes"]?.jsonPrimitive?.longOrNull ?: 0L
-        val fileName = Uri.parse(apkUrl).lastPathSegment?.takeIf { it.endsWith(".apk", true) }
-            ?: "RaKeepsake-v$cleanVer.apk"
-
-        return FetchOutcome.Found(
-            ReleaseInfo(
-                versionName = cleanVer.ifBlank { "baru" },
-                versionCode = verCode ?: tagCode,
-                tagName = rawVer.ifBlank { cleanVer },
-                changelog = changelog,
-                apkUrl = apkUrl,
-                apkFileName = fileName,
-                sizeBytes = size,
-                htmlUrl = url,
+                versionName = out.info.versionName,
+                versionCode = out.info.versionCode,
+                tagName = out.info.tagName,
+                changelog = out.info.changelog,
+                apkUrl = out.info.apkUrl,
+                apkFileName = out.info.apkFileName,
+                sizeBytes = out.info.sizeBytes,
+                htmlUrl = out.info.htmlUrl,
             ),
         )
     }

@@ -110,6 +110,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -122,11 +123,12 @@ import id.rakeepsake.data.Platform
 import id.rakeepsake.util.MediaType
 import id.rakeepsake.util.ThumbCache
 
-/** Buka URL siaran langsung sesuai platform (TikTok, SHOWROOM, IDN). */
+/** Buka URL siaran langsung sesuai platform (TikTok, Instagram, SHOWROOM, IDN). */
 fun openLivePlatformUrl(context: Context, platform: String, handle: String) {
     val cleanHandle = handle.removePrefix("@").trim()
     val url = when (platform) {
         Platform.TIKTOK.name -> "https://www.tiktok.com/@$cleanHandle/live"
+        Platform.INSTAGRAM.name -> "https://www.instagram.com/$cleanHandle/live/"
         Platform.SHOWROOM.name -> "https://www.showroom-live.com/r/$cleanHandle"
         Platform.IDN.name -> "https://www.idn.app/$cleanHandle/live"
         else -> return
@@ -141,6 +143,7 @@ fun openLivePlatformUrl(context: Context, platform: String, handle: String) {
 fun platformNiceName(platform: String): String = when (platform) {
     Platform.TIKTOK.name -> "TikTok"
     Platform.TWITTER.name -> "Twitter / X"
+    Platform.INSTAGRAM.name -> "Instagram"
     Platform.SHOWROOM.name -> "SHOWROOM"
     Platform.IDN.name -> "IDN"
     else -> platform
@@ -376,6 +379,7 @@ fun LiveRingAvatar(
     val platformColor = when (account.platform) {
         Platform.TIKTOK.name -> Ra.colors.sun
         Platform.TWITTER.name -> Color(0xFF38BDF8)
+        Platform.INSTAGRAM.name -> Color(0xFFF28BB2)
         Platform.SHOWROOM.name -> Color(0xFF64B5F6)
         else -> Color(0xFFFF5A4F)
     }
@@ -730,7 +734,12 @@ fun SecretField(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Text(label, style = MaterialTheme.typography.titleMedium, color = Ra.colors.text)
+            Text(
+                label,
+                modifier = Modifier.weight(1f),
+                style = MaterialTheme.typography.titleMedium,
+                color = Ra.colors.text,
+            )
             if (onInfoClick != null) {
                 IconButton(onClick = onInfoClick, modifier = Modifier.size(48.dp)) {
                     Icon(Icons.Outlined.Info, "Penjelasan $label", tint = Ra.colors.sun, modifier = Modifier.size(20.dp))
@@ -740,7 +749,14 @@ fun SecretField(
         OutlinedTextField(
             value = value,
             onValueChange = onValueChange,
-            placeholder = { Text(placeholder, color = Ra.colors.textMuted) },
+            placeholder = {
+                Text(
+                    placeholder,
+                    color = Ra.colors.textMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            },
             visualTransformation = if (revealed) VisualTransformation.None else PasswordVisualTransformation('•'),
             singleLine = true,
             shape = RoundedCornerShape(14.dp),

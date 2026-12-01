@@ -1,9 +1,9 @@
 package id.rakeepsake.data
 
-import java.util.Calendar
+import id.rakeepsake.shared.util.TimeUtil
 
 /**
- * Pengelola jendela waktu aktif perekaman (mengikuti pola dyrecord ScheduleWindow).
+ * Pengelola jendela waktu aktif perekaman.
  * Mendukung rentang dalam satu hari (misal 18:00 - 23:00) maupun rentang lintas tengah malam (misal 21:00 - 02:00).
  */
 object ScheduleWindow {
@@ -12,7 +12,6 @@ object ScheduleWindow {
         return if (startMinutes < endMinutes) {
             currentMinutes in startMinutes until endMinutes
         } else {
-            // Lintas tengah malam: misal 21:00 (1260) sampai 02:00 (120)
             currentMinutes >= startMinutes || currentMinutes < endMinutes
         }
     }
@@ -21,17 +20,17 @@ object ScheduleWindow {
         enabled: Boolean,
         startMinutes: Int,
         endMinutes: Int,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = TimeUtil.currentTimeMillis(),
     ): Boolean {
         if (!enabled) return true
-        val cal = Calendar.getInstance().apply { timeInMillis = nowMs }
-        val currentMinutes = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        val ldt = TimeUtil.localDateTime(nowMs)
+        val currentMinutes = ldt.hour * 60 + ldt.minute
         return contains(startMinutes, endMinutes, currentMinutes)
     }
 
     fun formatMinutes(minutes: Int): String {
         val h = (minutes / 60) % 24
         val m = minutes % 60
-        return "%02d:%02d".format(h, m)
+        return "${TimeUtil.pad2(h)}:${TimeUtil.pad2(m)}"
     }
 }

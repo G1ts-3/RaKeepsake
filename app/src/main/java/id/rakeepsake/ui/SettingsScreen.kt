@@ -93,7 +93,7 @@ import kotlinx.coroutines.withContext
  * - Kartu Merek "Keepsake" di atas (logo polaroid, versi, statistik kenangan personal)
  * - Pengelompokan prioritas (Perekaman -> Unduhan & Penyimpanan -> Izin & Baterai -> Lanjutan terlipat)
  * - Kartu panduan MIUI dapat dilipat dengan status hijau ✓ jika sudah diatur
- * - Session ID dimaskir default (`••••••••••ccc`) + tombol mata/salin + FLAG_SECURE saat dibuka
+ * - Session ID dimaskir default (`••••••••`) + tombol mata/salin + FLAG_SECURE saat dibuka
  * - Penjelasan istilah teknis (Session ID & Relay) lewat ikon `ⓘ`
  */
 @Composable
@@ -135,6 +135,10 @@ fun SettingsScreen(
     val twitterSession = settings.twitterSession
     var twitterSessionField by remember(twitterSession) { mutableStateOf(twitterSession) }
     var revealTwitterSession by remember { mutableStateOf(false) }
+
+    val instagramSession = settings.instagramSession
+    var instagramSessionField by remember(instagramSession) { mutableStateOf(instagramSession) }
+    var revealInstagramSession by remember { mutableStateOf(false) }
 
     val relayUrl = settings.relayUrl
     var relayField by remember(relayUrl) { mutableStateOf(relayUrl) }
@@ -209,9 +213,10 @@ fun SettingsScreen(
     // Aktifkan FLAG_SECURE saat bagian Lanjutan/Session ID dibuka atau pengguna mengaktifkan perlindungan screenshot
     val window = (context as? Activity)?.window
     val secureAppliedRef = remember { booleanArrayOf(false) }
-    LaunchedEffect(expandAdvanced, revealSession, revealTwitterSession, hideSettingsScreenshots, isActiveFlow, isActiveTab) {
+    LaunchedEffect(expandAdvanced, revealSession, revealTwitterSession, revealInstagramSession, hideSettingsScreenshots, isActiveFlow, isActiveTab) {
         val applySecure: (Boolean) -> Unit = { active ->
-            val shouldSecure = active && hideSettingsScreenshots && (expandAdvanced || revealSession || revealTwitterSession)
+            val shouldSecure = active && hideSettingsScreenshots &&
+                (expandAdvanced || revealSession || revealTwitterSession || revealInstagramSession)
             if (shouldSecure && !secureAppliedRef[0]) {
                 window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 secureAppliedRef[0] = true
@@ -761,12 +766,12 @@ fun SettingsScreen(
             if (expandAdvanced) {
                 HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
                 Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    // SecretField dengan masking default (`••••••••ccc`) + Eye & Copy
+                    // SecretField dengan masking default (`••••••••`) + Eye & Copy
                     SecretField(
                         value = tiktokSessionField,
                         onValueChange = { tiktokSessionField = it },
                         label = "TikTok Session ID",
-                        placeholder = "Isi nilai cookie sessionid...",
+                        placeholder = "Isi cookie sessionid...",
                         revealed = revealSession,
                         onToggleReveal = { revealSession = !revealSession },
                         onInfoClick = {
@@ -777,7 +782,12 @@ fun SettingsScreen(
                     OutlinedButton(
                         onClick = {
                             scope.launch { container.settings.setTiktokSession(tiktokSessionField) }
-                            Toast.makeText(context, "Session ID TikTok disimpan dengan aman", Toast.LENGTH_SHORT).show()
+                            val msg = if (tiktokSessionField.isBlank()) {
+                                "Session ID TikTok dikosongkan"
+                            } else {
+                                "Session ID TikTok disimpan dengan aman"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                         },
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
@@ -787,8 +797,8 @@ fun SettingsScreen(
                     SecretField(
                         value = twitterSessionField,
                         onValueChange = { twitterSessionField = it },
-                        label = "X / Twitter Session ID (opsional)",
-                        placeholder = "auth_token atau auth_token=...; ct0=...",
+                        label = "Twitter / X Session ID",
+                        placeholder = "Isi cookie auth_token...",
                         revealed = revealTwitterSession,
                         onToggleReveal = { revealTwitterSession = !revealTwitterSession },
                         onInfoClick = {
@@ -809,6 +819,33 @@ fun SettingsScreen(
                         modifier = Modifier.heightIn(min = 48.dp),
                     ) {
                         Text("Simpan Session X", color = Ra.colors.sun)
+                    }
+
+                    SecretField(
+                        value = instagramSessionField,
+                        onValueChange = { instagramSessionField = it },
+                        label = "Instagram Session ID",
+                        placeholder = "Isi cookie sessionid...",
+                        revealed = revealInstagramSession,
+                        onToggleReveal = { revealInstagramSession = !revealInstagramSession },
+                        onInfoClick = {
+                            infoPopup = "Apa itu Session ID Instagram?" to
+                                "Cookie sesi akun Instagram (`sessionid` atau string cookie lengkap `sessionid=...; ds_user_id=...; csrftoken=...`) dipakai agar aplikasi bisa mengunduh Story, merekam Live, dan mengambil postingan akun privat yang sudah Anda follow dan disetujui (acc). Ambil nilai cookie dari instagram.com di browser, kosongkan jika tidak dipakai, dan jaga kerahasiaannya seperti kata sandi."
+                        },
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            scope.launch { container.settings.setInstagramSession(instagramSessionField) }
+                            val msg = if (instagramSessionField.isBlank()) {
+                                "Session ID Instagram dikosongkan"
+                            } else {
+                                "Session ID Instagram disimpan dengan aman"
+                            }
+                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                        },
+                        modifier = Modifier.heightIn(min = 48.dp),
+                    ) {
+                        Text("Simpan Session Instagram", color = Ra.colors.sun)
                     }
 
                     Row(
@@ -978,7 +1015,7 @@ fun SettingsScreen(
                         color = Ra.colors.textSecondary,
                     )
                     Text(
-                        "Dibuat agar kamu tak pernah lagi melewatkan momen siaran langsung, story, maupun postingan kreator favorit di SHOWROOM, IDN Live, TikTok, dan Twitter / X.",
+                        "Dibuat agar kamu tak pernah lagi melewatkan momen siaran langsung, story, maupun postingan kreator favorit di SHOWROOM, IDN Live, TikTok, Twitter / X, dan Instagram.",
                         style = MaterialTheme.typography.bodySmall,
                         color = Ra.colors.textMuted,
                     )

@@ -58,8 +58,9 @@ class LiveMonitorService : LifecycleService() {
     data class ActiveRec(
         val recordingId: Long,
         val thread: Thread,
-        val recorder: HlsRecorder,
+        val recorder: LiveStreamRecorder,
         val file: File,
+        val audioFile: File? = null,
         val account: Account,
         val startedAt: Long,
     )
@@ -234,8 +235,9 @@ class LiveMonitorService : LifecycleService() {
             }
 
             for ((account, status) in checkResults) {
-                if (!status.avatarUrl.isNullOrBlank() && PlatformApi.isAvatarUrlExpiredOrBlank(account.avatarUrl)) {
-                    container.db.accounts().setAvatarUrl(account.id, status.avatarUrl)
+                val resolvedAvatar = status.avatarUrl
+                if (!resolvedAvatar.isNullOrBlank() && PlatformApi.isAvatarUrlExpiredOrBlank(account.avatarUrl)) {
+                    container.db.accounts().setAvatarUrl(account.id, resolvedAvatar)
                 }
                 if (status.live) {
                     LiveStateHolder.liveNow[account.id] = LiveStateHolder.LiveNow(
@@ -282,6 +284,10 @@ class LiveMonitorService : LifecycleService() {
                     ?: runCatching { container.settings.tiktokSession.first() }.getOrNull()
                 PlatformApi.tiktokLive(account.handle, cookie)
             }
+            Platform.INSTAGRAM.name -> {
+                val igCookie = runCatching { container.settings.instagramSession.first() }.getOrNull()
+                PlatformApi.instagramLive(account.handle, igCookie)
+            }
             Platform.SHOWROOM.name -> PlatformApi.showroomLive(account.handle)
             Platform.IDN.name -> PlatformApi.idnLive(account.handle)
             else -> LiveStatus(false)
@@ -324,7 +330,12 @@ class LiveMonitorService : LifecycleService() {
         val minFreeBytes = (settingsSnap?.minFreeMb ?: 500) * 1024L * 1024L
         val recDir = File(getExternalFilesDir(null), "rec").apply { mkdirs() }
         val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-        val file = File(recDir, "${Storage.sanitize(account.handle)}_${ts}.bin")
+        val baseName = "${Storage.sanitize(account.handle)}_${ts}"
+        val initialStream = status.streamUrl.orEmpty()
+        val isDash = initialStream.contains(".mpd", ignoreCase = true) ||
+            (account.platform == Platform.INSTAGRAM.name && !initialStream.contains(".m3u8", ignoreCase = true) && initialStream.isNotBlank())
+        val file = File(recDir, if (isDash) "${baseName}_vid.mp4" else "${baseName}.bin")
+        val audioFile = if (isDash) File(recDir, "${baseName}_aud.mp4") else null
         val recStartedAt = System.currentTimeMillis()
         val displayTitle = account.displayName.ifBlank { "@${account.handle}" }
 
@@ -349,45 +360,60 @@ class LiveMonitorService : LifecycleService() {
                 ),
             )
             var lastDbProgressAt = 0L
-            val recorder = HlsRecorder(
-                quality = settingsSnap?.quality ?: "ASLI",
-                urlProvider = {
-                    try {
-                        val st = checkLive(account)
-                        if (!st.live) {
-                            android.util.Log.i("LiveMonitorService", "urlProvider: @${account.handle} terdeteksi offline.")
-                            null
-                        } else {
-                            st.streamUrl ?: lastStreamUrls[account.id] ?: status.streamUrl
-                        }
-                    } catch (t: Throwable) {
-                        lastStreamUrls[account.id] ?: status.streamUrl
+            val provider: suspend () -> String? = {
+                try {
+                    val st = checkLive(account)
+                    if (!st.live) {
+                        android.util.Log.i("LiveMonitorService", "urlProvider: @${account.handle} terdeteksi offline.")
+                        null
+                    } else {
+                        st.streamUrl ?: lastStreamUrls[account.id] ?: status.streamUrl
                     }
-                },
-                outputFile = file,
-                minFreeBytes = minFreeBytes,
-                onProgress = { bytes ->
-                    LiveStateHolder.recording[account.id] = LiveStateHolder.RecState(
-                        account.id, account.handle, account.platform,
-                        recStartedAt, bytes,
-                    )
-                    val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastDbProgressAt >= 2000L) {
-                        lastDbProgressAt = nowMs
-                        lifecycleScope.launch(Dispatchers.IO) {
-                            container.db.recordings().setSize(recRowId, bytes)
-                        }
+                } catch (_: Throwable) {
+                    lastStreamUrls[account.id] ?: status.streamUrl
+                }
+            }
+            val progressCallback: (Long) -> Unit = { bytes ->
+                LiveStateHolder.recording[account.id] = LiveStateHolder.RecState(
+                    account.id, account.handle, account.platform,
+                    recStartedAt, bytes,
+                )
+                val nowMs = System.currentTimeMillis()
+                if (nowMs - lastDbProgressAt >= 2000L) {
+                    lastDbProgressAt = nowMs
+                    lifecycleScope.launch(Dispatchers.IO) {
+                        container.db.recordings().setSize(recRowId, bytes)
                     }
-                },
-            )
+                }
+            }
+            val recorder: LiveStreamRecorder = if (isDash && audioFile != null) {
+                val igCookie = runCatching { container.settings.instagramSession.first() }.getOrNull()
+                DashLiveRecorder(
+                    urlProvider = provider,
+                    videoFile = file,
+                    audioFile = audioFile,
+                    minFreeBytes = minFreeBytes,
+                    quality = settingsSnap?.quality ?: "ASLI",
+                    sessionCookie = igCookie,
+                    onProgress = progressCallback,
+                )
+            } else {
+                HlsRecorder(
+                    quality = settingsSnap?.quality ?: "ASLI",
+                    urlProvider = provider,
+                    outputFile = file,
+                    minFreeBytes = minFreeBytes,
+                    onProgress = progressCallback,
+                )
+            }
             val thread = Thread {
-                android.util.Log.i("LiveMonitorService", "Thread rekam dimulai: rec-${account.handle}")
+                android.util.Log.i("LiveMonitorService", "Thread rekam dimulai: rec-${account.handle} (dash=$isDash)")
                 recorder.run()
-                finalizeRecording(recRowId, account, file, recorder, recStartedAt)
+                finalizeRecording(recRowId, account, file, audioFile, recorder, recStartedAt)
             }
             thread.name = "rec-${account.handle}"
             thread.start()
-            active[account.id] = ActiveRec(recRowId, thread, recorder, file, account, recStartedAt)
+            active[account.id] = ActiveRec(recRowId, thread, recorder, file, audioFile, account, recStartedAt)
             status.streamUrl?.let { lastStreamUrls[account.id] = it }
             LiveStateHolder.recording[account.id] = LiveStateHolder.RecState(
                 account.id, account.handle, account.platform, recStartedAt, 0L,
@@ -396,7 +422,14 @@ class LiveMonitorService : LifecycleService() {
         }
     }
 
-    private fun finalizeRecording(recRowId: Long, account: Account, file: File, recorder: HlsRecorder, startedAtMs: Long = 0L) {
+    private fun finalizeRecording(
+        recRowId: Long,
+        account: Account,
+        file: File,
+        audioFile: File?,
+        recorder: LiveStreamRecorder,
+        startedAtMs: Long = 0L,
+    ) {
         val container = (application as RaApp).container
         val outcome = recorder.outcome
         val endedAt = System.currentTimeMillis()
@@ -404,8 +437,10 @@ class LiveMonitorService : LifecycleService() {
         var publishedName = ""
         var publishedMime = ""
         try {
-            if (!file.exists() || file.length() == 0L) {
+            val hasData = file.exists() && file.length() > 0L || (audioFile != null && audioFile.exists() && audioFile.length() > 0L)
+            if (!hasData) {
                 file.delete()
+                audioFile?.delete()
                 lifecycleScope.launch(Dispatchers.IO) {
                     container.db.recordings().finish(
                         recRowId, endedAt, "", 0, "FAILED",
@@ -419,7 +454,20 @@ class LiveMonitorService : LifecycleService() {
                 )
                 return
             }
-            val (targetFile, ext) = remuxRecordingFile(file, sniffExt(file))
+            val (targetFile, ext) = if (audioFile != null) {
+                val mergedOut = File(file.parentFile, file.nameWithoutExtension.removeSuffix("_vid") + ".mp4")
+                val remuxed = DashToMp4Remuxer.remuxToMp4(file, audioFile, mergedOut)
+                if (remuxed != null && remuxed.exists() && remuxed.length() > 0L) {
+                    file.delete()
+                    audioFile.delete()
+                    remuxed to "mp4"
+                } else {
+                    audioFile.delete()
+                    file to "mp4"
+                }
+            } else {
+                remuxRecordingFile(file, sniffExt(file))
+            }
             val fileSize = targetFile.length()
             val displayName = Storage.resolveUniqueFileName(
                 context = this,
@@ -476,7 +524,10 @@ class LiveMonitorService : LifecycleService() {
             LiveStateHolder.recording.remove(account.id)
             LiveStateHolder.liveNow.remove(account.id)
             seen.remove("${account.platform}:${account.handle}")
-            Storage.cleanupTempRaw(this@LiveMonitorService, active.values.map { it.file.name }.toSet())
+            Storage.cleanupTempRaw(
+                this@LiveMonitorService,
+                active.values.flatMap { listOfNotNull(it.file.name, it.audioFile?.name) }.toSet(),
+            )
             refreshNotification()
             publishedUri?.let { uri ->
                 lifecycleScope.launch(Dispatchers.IO) {
@@ -497,8 +548,8 @@ class LiveMonitorService : LifecycleService() {
                 if (!recDir.exists()) return@launch
                 val files = recDir.listFiles() ?: return@launch
                 for (file in files) {
-                    if (!file.isFile || file.length() < 100_000L) continue
-                    val handle = file.nameWithoutExtension.substringBefore('_')
+                    if (!file.isFile || file.length() < 100_000L || file.name.endsWith("_aud.mp4")) continue
+                    val handle = file.nameWithoutExtension.removeSuffix("_vid").substringBefore('_')
                     android.util.Log.i("LiveMonitorService", "Memulihkan rekaman yang tersisa: ${file.name} (${file.length()} bytes)")
                     val (targetFile, ext) = remuxRecordingFile(file, sniffExt(file))
                     val fileSize = targetFile.length()

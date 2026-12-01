@@ -14,15 +14,16 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import id.rakeepsake.MainActivity
 import id.rakeepsake.RaApp
+import id.rakeepsake.cloud.VerifyOutcome
+import id.rakeepsake.cloud.data.CloudUploadDao
 import id.rakeepsake.cloud.data.UploadState
 import id.rakeepsake.cloud.drive.GoogleAuthManager
 import id.rakeepsake.cloud.drive.LocalFileMissingException
 import id.rakeepsake.cloud.drive.NeedsReconnectException
 import id.rakeepsake.cloud.drive.QuotaFullException
 import id.rakeepsake.cloud.drive.TransientCloudException
-import id.rakeepsake.monitor.LiveStateHolder
+import id.rakeepsake.data.AppContainer
 import id.rakeepsake.util.Storage
-import id.rakeepsake.work.DownloadProgressHolder
 import id.rakeepsake.work.Notifier
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -71,11 +72,12 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
         }
 
         // Bagian 7.4: deteksi apakah berkas masih ditulis (flag aktif/IS_PENDING atau stabil >= 10 detik)
-        if (initialMeta.isPending == 1 || isActivelyWrittenInApp(entry.displayName)) {
+        if (initialMeta.isPending == 1 || CloudUploadPlaybackGuard.isPlaying(localPath)) {
             dao.setState(localPath, UploadState.QUEUED, null)
             return@withContext Result.retry()
         }
 
+        var stableMeta = initialMeta
         val modifiedMs = initialMeta.dateModifiedSec * 1000L
         val ageMs = if (initialMeta.dateModifiedSec > 0L) System.currentTimeMillis() - modifiedMs else FILE_STABILITY_WINDOW_MS
         if (ageMs < FILE_STABILITY_WINDOW_MS) {
@@ -97,12 +99,17 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
                 dao.setState(localPath, UploadState.QUEUED, null)
                 return@withContext Result.retry()
             }
+            stableMeta = recheck
         }
 
-        val registeredSize = if (entry.sizeBytes > 0L) entry.sizeBytes else initialMeta.sizeBytes
+        val registeredSize = stableMeta.sizeBytes
+        val resolvedName = stableMeta.displayName.ifBlank { entry.displayName }
+        val resolvedMime = stableMeta.mimeType.ifBlank { entry.mimeType }
         val nextAttempt = entry.attempts + 1
         dao.upsert(
             entry.copy(
+                displayName = resolvedName,
+                mimeType = resolvedMime,
                 sizeBytes = registeredSize,
                 state = UploadState.UPLOADING,
                 attempts = nextAttempt,
@@ -118,15 +125,15 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
             val uploadResult = container.storageProvider.upload(
                 contentResolver = applicationContext.contentResolver,
                 localUri = uri,
-                remoteName = entry.displayName,
-                mimeType = entry.mimeType,
+                remoteName = resolvedName,
+                mimeType = resolvedMime,
             ) { sentBytes, totalBytes ->
                 CloudUploadProgressHolder.update(localPath, sentBytes, totalBytes)
                 val now = System.currentTimeMillis()
                 if (now - lastNotifAt >= 800L || sentBytes >= totalBytes) {
                     lastNotifAt = now
                     val pct = if (totalBytes > 0L) ((sentBytes * 100L) / totalBytes).toInt().coerceIn(0, 100) else 0
-                    setForegroundAsync(createForegroundInfo(notifId, batchIndex, batchTotal, pct, entry.displayName))
+                    setForegroundAsync(createForegroundInfo(notifId, batchIndex, batchTotal, pct, resolvedName))
                 }
             }
 
@@ -140,33 +147,49 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
             }
 
             val remoteId = uploadResult.getOrThrow()
-            val verifiedInAttempt = container.storageProvider.verify(remoteId, registeredSize)
-            if (!verifiedInAttempt) {
-                dao.setState(localPath, UploadState.FAILED, MSG_VERIFY_FAILED)
-                if (nextAttempt >= MAX_ATTEMPTS) Result.failure() else Result.retry()
-            } else {
-                val latestBeforeDone = dao.byLocalPath(localPath) ?: entry
-                dao.upsert(
-                    latestBeforeDone.copy(
-                        sizeBytes = registeredSize,
-                        state = UploadState.DONE,
-                        remoteId = remoteId,
-                        sessionUri = null,
-                        attempts = nextAttempt,
-                        lastError = null,
-                        updatedAt = System.currentTimeMillis(),
-                    ),
-                )
-                tryDeleteLocalIfAllowed(
-                    container = container,
-                    localPath = localPath,
-                    uri = uri,
-                    displayName = entry.displayName,
-                    registeredSize = registeredSize,
-                    relativeDir = initialMeta.relativeDir,
-                    verifiedInSameAttempt = true,
-                )
-                Result.success()
+            when (container.storageProvider.verifyDetailed(remoteId, registeredSize)) {
+                VerifyOutcome.VERIFIED -> {
+                    val latestBeforeDone = dao.byLocalPath(localPath) ?: entry
+                    dao.upsert(
+                        latestBeforeDone.copy(
+                            displayName = resolvedName,
+                            mimeType = resolvedMime,
+                            sizeBytes = registeredSize,
+                            state = UploadState.DONE,
+                            remoteId = remoteId,
+                            sessionUri = null,
+                            attempts = nextAttempt,
+                            lastError = null,
+                            updatedAt = System.currentTimeMillis(),
+                        ),
+                    )
+                    val deleteOutcome = deleteVerifiedEntryIfAllowed(
+                        context = applicationContext,
+                        container = container,
+                        localPath = localPath,
+                        uri = uri,
+                        displayName = resolvedName,
+                        registeredSize = registeredSize,
+                        relativeDir = stableMeta.relativeDir,
+                        verifiedInSameAttempt = true,
+                    )
+                    if (deleteOutcome == LocalDeleteOutcome.DELETED) {
+                        container.refreshLibrary()
+                    }
+                    Result.success()
+                }
+                VerifyOutcome.TRANSIENT_ERROR -> {
+                    handleUploadFailure(
+                        dao = dao,
+                        localPath = localPath,
+                        attempt = nextAttempt,
+                        err = TransientCloudException("Verifikasi Drive terganggu sementara."),
+                    )
+                }
+                VerifyOutcome.NOT_FOUND_OR_MISMATCH -> {
+                    dao.setState(localPath, UploadState.FAILED, MSG_VERIFY_FAILED)
+                    if (nextAttempt >= MAX_ATTEMPTS) Result.failure() else Result.retry()
+                }
             }
         } catch (t: Throwable) {
             if (t is kotlinx.coroutines.CancellationException) throw t
@@ -177,7 +200,7 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
     }
 
     private suspend fun handleUploadFailure(
-        dao: id.rakeepsake.cloud.data.CloudUploadDao,
+        dao: CloudUploadDao,
         localPath: String,
         attempt: Int,
         err: Throwable?,
@@ -222,70 +245,6 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
         }
     }
 
-    private suspend fun tryDeleteLocalIfAllowed(
-        container: id.rakeepsake.data.AppContainer,
-        localPath: String,
-        uri: Uri,
-        displayName: String,
-        registeredSize: Long,
-        relativeDir: String,
-        verifiedInSameAttempt: Boolean,
-    ) {
-        val freshSettings = container.cloudSettings.snapshot()
-        val dbRow = container.db.cloudUploads().byLocalPath(localPath)
-        val currentMeta = CloudUploadScheduler.queryLocalMediaMeta(applicationContext.contentResolver, uri)
-
-        val allowed = canDeleteLocalAfterUpload(
-            deleteAfterUploadSetting = freshSettings.deleteAfterUpload,
-            currentState = dbRow?.state ?: UploadState.FAILED,
-            verifiedInSameAttempt = verifiedInSameAttempt,
-            fileStillExists = currentMeta != null,
-            currentSizeBytes = currentMeta?.sizeBytes ?: -1L,
-            registeredSizeBytes = registeredSize,
-            isCurrentlyInUse = CloudUploadPlaybackGuard.isPlaying(localPath) ||
-                currentMeta?.isPending == 1 ||
-                isActivelyWrittenInApp(displayName),
-        )
-        if (!allowed) return
-
-        val deleteResult = runCatching {
-            Storage.deleteEntry(applicationContext, uri, displayName, relativeDir)
-        }
-        val deleted = deleteResult.getOrDefault(false)
-        if (deleted) {
-            Log.i(TAG, "File lokal dihapus setelah terunggah & terverifikasi: $displayName")
-            runCatching {
-                val posts = container.db.posts().allOnce()
-                for (p in posts) {
-                    if (p.status == "DELETED") continue
-                    if (p.filePaths.isNotBlank() && (p.filePaths.contains(localPath) || p.filePaths.contains(displayName))) {
-                        container.db.posts().markDeleted(p.id)
-                    }
-                }
-            }
-            container.refreshLibrary()
-        } else {
-            val errMsg = deleteResult.exceptionOrNull()?.message
-                ?: "Gagal menghapus file lokal secara otomatis."
-            Log.w(TAG, "File lokal tetap dipertahankan (DONE): $displayName ($errMsg)")
-            container.db.cloudUploads().setState(
-                localPath,
-                UploadState.DONE,
-                "Tersimpan di Drive, tetapi file lokal tidak dapat dihapus otomatis.",
-            )
-        }
-    }
-
-    private fun isActivelyWrittenInApp(displayName: String): Boolean {
-        val activeRec = LiveStateHolder.recording.values.any {
-            displayName.contains(it.handle, ignoreCase = true)
-        }
-        if (activeRec) return true
-        return DownloadProgressHolder.progress.value.values.any { prog ->
-            displayName.contains(prog.postId, ignoreCase = true)
-        }
-    }
-
     private fun createForegroundInfo(
         notifId: Int,
         n: Int,
@@ -321,6 +280,13 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
         }
     }
 
+    internal enum class LocalDeleteOutcome {
+        DELETED,
+        DEFERRED_IN_USE,
+        SKIPPED,
+        FAILED,
+    }
+
     companion object {
         const val KEY_LOCAL_PATH = "local_path"
         const val MAX_ATTEMPTS = 5
@@ -331,6 +297,80 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
         private const val MSG_QUOTA_FULL = "Penyimpanan Google Drive penuh. File lokal tidak dihapus."
         private const val MSG_FILE_MISSING = "File lokal tidak ditemukan."
         private const val MSG_VERIFY_FAILED = "Verifikasi gagal. File lokal tidak dihapus."
+        internal const val MSG_LOCAL_DELETE_DENIED =
+            "Tersimpan di Drive, tetapi file lokal tidak dapat dihapus otomatis."
+
+        /** Menghapus file lokal terverifikasi bila seluruh syarat Bagian 7.3 terpenuhi. */
+        internal suspend fun deleteVerifiedEntryIfAllowed(
+            context: Context,
+            container: AppContainer,
+            localPath: String,
+            uri: Uri,
+            displayName: String,
+            registeredSize: Long,
+            relativeDir: String,
+            verifiedInSameAttempt: Boolean,
+        ): LocalDeleteOutcome {
+            val freshSettings = container.cloudSettings.snapshot()
+            val dbRow = container.db.cloudUploads().byLocalPath(localPath)
+            val currentMeta = CloudUploadScheduler.queryLocalMediaMeta(context.contentResolver, uri)
+            val isInUse = CloudUploadPlaybackGuard.isPlaying(localPath) || currentMeta?.isPending == 1
+
+            val allowed = canDeleteLocalAfterUpload(
+                deleteAfterUploadSetting = freshSettings.deleteAfterUpload,
+                currentState = dbRow?.state ?: UploadState.FAILED,
+                verifiedInSameAttempt = verifiedInSameAttempt,
+                fileStillExists = currentMeta != null,
+                currentSizeBytes = currentMeta?.sizeBytes ?: -1L,
+                registeredSizeBytes = registeredSize,
+                isCurrentlyInUse = isInUse,
+            )
+            if (!allowed) {
+                if (freshSettings.deleteAfterUpload && dbRow?.state == UploadState.DONE && verifiedInSameAttempt && isInUse) {
+                    CloudUploadPlaybackGuard.markPendingCleanup(localPath)
+                    return LocalDeleteOutcome.DEFERRED_IN_USE
+                }
+                return LocalDeleteOutcome.SKIPPED
+            }
+
+            val deleteResult = runCatching {
+                Storage.deleteEntry(context, uri, displayName, relativeDir)
+            }
+            val deleted = deleteResult.getOrDefault(false)
+            if (deleted) {
+                Log.i(TAG, "File lokal dihapus setelah terunggah & terverifikasi: $displayName")
+                container.db.cloudUploads().setState(localPath, UploadState.DONE, null)
+                runCatching {
+                    val posts = container.db.posts().allOnce()
+                    for (p in posts) {
+                        if (p.status == "DELETED") continue
+                        val matches = p.filePaths.isNotBlank() &&
+                            (p.filePaths.contains(localPath) || p.filePaths.contains(displayName))
+                        if (!matches) continue
+                        val remainingContentUris = p.filePaths.lines()
+                            .map { it.trim() }
+                            .filter { it.startsWith("content://") && it != localPath }
+                        val anyOtherMediaExists = remainingContentUris.any { other ->
+                            CloudUploadScheduler.queryLocalMediaMeta(context.contentResolver, Uri.parse(other)) != null
+                        }
+                        if (!anyOtherMediaExists) {
+                            container.db.posts().markDeleted(p.id)
+                        }
+                    }
+                }
+                return LocalDeleteOutcome.DELETED
+            }
+
+            val ex = deleteResult.exceptionOrNull()
+            val detailMsg = if (ex is SecurityException) {
+                "$MSG_LOCAL_DELETE_DENIED Aktifkan Akses Semua Berkas di Setelan."
+            } else {
+                MSG_LOCAL_DELETE_DENIED
+            }
+            Log.w(TAG, "File lokal tetap dipertahankan (DONE): $displayName (${ex?.message ?: "delete=false"})")
+            container.db.cloudUploads().setState(localPath, UploadState.DONE, detailMsg)
+            return LocalDeleteOutcome.FAILED
+        }
 
         internal fun computeBatchPosition(
             allRows: List<id.rakeepsake.cloud.data.CloudUpload>,

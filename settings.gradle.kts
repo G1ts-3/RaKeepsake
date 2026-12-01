@@ -20,4 +20,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "RaKeepsake"
-include(":app")
+include(":app", ":shared")

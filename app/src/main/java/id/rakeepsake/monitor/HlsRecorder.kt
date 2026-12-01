@@ -16,23 +16,31 @@ import java.util.concurrent.atomic.AtomicBoolean
  *  - berhenti dengan rapi saat ruang disk di bawah ambang.
  * Output: .ts (MPEG-TS concat) atau .mp4 (fMP4: init segment + segmen .m4s).
  */
+/** Kontrak perekam siaran langsung (HLS / FLV / MPEG-DASH). */
+interface LiveStreamRecorder {
+    val outcome: String
+    val lastError: String?
+    fun run()
+    fun requestStop()
+}
+
 class HlsRecorder(
     private val urlProvider: suspend () -> String?,
     private val outputFile: File,
     private val minFreeBytes: Long,
     private val quality: String = "ASLI", // ASLI | 1080 | 720 | 480
     private val onProgress: (bytes: Long) -> Unit = {},
-) {
+) : LiveStreamRecorder {
     private val stopRequested = AtomicBoolean(false)
     @Volatile private var activeCall: okhttp3.Call? = null
-    @Volatile var lastError: String? = null
+    @Volatile override var lastError: String? = null
         private set
 
     /** Status keluar: DONE_ENDLIST, STOPPED_LOW_SPACE, FAILED_OFFLINE, STOPPED_MANUAL. */
-    var outcome: String = "FAILED"
+    override var outcome: String = "FAILED"
         private set
 
-    fun requestStop() {
+    override fun requestStop() {
         stopRequested.set(true)
         outcome = "STOPPED_MANUAL"
         try {
@@ -41,7 +49,7 @@ class HlsRecorder(
     }
 
     /** Jalankan di thread kerja; memblokir hingga selesai. */
-    fun run() {
+    override fun run() {
         val playlist = Playlist()
         val downloadedKeys = HashSet<String>()
         val recentCrcs = LinkedHashSet<Long>()
@@ -432,60 +440,11 @@ class HlsRecorder(
         }
     }
 
-    private fun pickVariant(master: String): String {
-        val lines = master.lines()
-        data class Var(val bw: Long, val height: Int, val uri: String)
-        val variants = mutableListOf<Var>()
-        var pendingBw = 0L
-        var pendingH = 0
-        for (line in lines) {
-            val trimmed = line.trim()
-            if (trimmed.startsWith("#EXT-X-STREAM-INF")) {
-                pendingBw = Regex("BANDWIDTH=(\\d+)").find(trimmed)?.groupValues?.get(1)?.toLongOrNull() ?: 0L
-                pendingH = Regex("RESOLUTION=\\d+x(\\d+)").find(trimmed)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            } else if (trimmed.isNotEmpty() && !trimmed.startsWith("#")) {
-                variants.add(Var(pendingBw, pendingH, trimmed))
-                pendingBw = 0
-                pendingH = 0
-            }
-        }
-        if (variants.isEmpty()) {
-            return lines.firstOrNull { it.isNotBlank() && !it.startsWith("#") } ?: throw Exception("master tanpa varian")
-        }
-        // ASLI = varian tertinggi; 1080/720/480 = varian tertinggi yang tingginya <= target.
-        val chosen: Var = if (quality == "ASLI" || variants.none { it.height > 0 }) {
-            variants.maxByOrNull { it.bw }!!
-        } else {
-            val target = quality.toIntOrNull() ?: 1080
-            (variants.filter { it.height in 1..target }.maxByOrNull { it.height }
-                ?: variants.minByOrNull { it.height })!!
-        }
-        return chosen.uri
-    }
+    private fun pickVariant(master: String): String =
+        id.rakeepsake.shared.net.HlsPlaylistParser.pickVariant(master, quality)
 
-    private fun resolve(base: String, ref: String): String {
-        val resolved = if (ref.startsWith("http")) {
-            ref
-        } else {
-            try {
-                base.toHttpUrl().resolve(ref)?.toString() ?: ref
-            } catch (_: Exception) {
-                ref
-            }
-        }
-        // Wariskan query string token keamanan jika ref tidak memiliki query
-        return try {
-            val baseHttp = base.toHttpUrl()
-            val baseQuery = baseHttp.query
-            if (!baseQuery.isNullOrBlank() && !resolved.contains("?")) {
-                "$resolved?$baseQuery"
-            } else {
-                resolved
-            }
-        } catch (_: Exception) {
-            resolved
-        }
-    }
+    private fun resolve(base: String, ref: String): String =
+        id.rakeepsake.shared.net.HlsPlaylistParser.resolveSegmentUri(base, ref)
 
     private fun fetchBytes(url: String): ByteArray? = try {
         Http.client.newCall(
@@ -517,53 +476,18 @@ class HlsRecorder(
         }
     }
 
-    /** Parser playlist media sederhana: segmen berurutan + ENDLIST + EXT-X-MAP + MEDIA-SEQUENCE. */
+    /** Parser playlist media: mendelegasikan ke [id.rakeepsake.shared.net.HlsPlaylistParser]. */
     class Playlist {
         fun ingest(baseUrl: String, body: String): Fetched {
-            var mapUri: String? = null
-            val segments = mutableListOf<SegmentRef>()
-            var endList = false
-            var pending: String? = null
-            var mediaSequence = 0L
-            var hasExplicitSeq = false
-
-            val lines = body.lines()
-            for (raw in lines) {
-                val line = raw.trim()
-                if (line.startsWith("#EXT-X-MEDIA-SEQUENCE:")) {
-                    mediaSequence = line.removePrefix("#EXT-X-MEDIA-SEQUENCE:").trim().toLongOrNull() ?: 0L
-                    hasExplicitSeq = true
-                    break
-                }
-            }
-
-            var currentSeq = mediaSequence
-            for (raw in lines) {
-                val line = raw.trim()
-                if (line.isEmpty()) continue
-                when {
-                    line.startsWith("#EXT-X-MAP:") -> {
-                        mapUri = Regex("URI=\"([^\"]+)\"").find(line)?.groupValues?.get(1)
-                    }
-                    line.startsWith("#EXTINF") -> { pending = "next" }
-                    line.startsWith("#EXT-X-ENDLIST") -> { endList = true }
-                    line.startsWith("#") -> { /* abaikan komentar lain */ }
-                    pending == "next" -> {
-                        // Ekstraksi nama file / path tanpa query parameter dinamis (?expire=...&sign=...)
-                        val cleanPath = line.substringBefore('?')
-                        val filename = cleanPath.substringAfterLast('/').ifBlank { cleanPath }
-                        val key = if (hasExplicitSeq) {
-                            "seq_${currentSeq}_$filename"
-                        } else {
-                            filename
-                        }
-                        segments.add(SegmentRef(uri = line, sequenceNumber = currentSeq, key = key))
-                        pending = null
-                        currentSeq++
-                    }
-                }
-            }
-            return Fetched(baseUrl, baseUrl, segments, endList, mapUri, hasExplicitSeq)
+            val parsed = id.rakeepsake.shared.net.HlsPlaylistParser.ingestMediaPlaylist(baseUrl, body)
+            return Fetched(
+                masterUrl = parsed.masterUrl,
+                mediaUrl = parsed.mediaUrl,
+                segments = parsed.segments.map { SegmentRef(it.uri, it.sequenceNumber, it.key) },
+                endList = parsed.endList,
+                mapUri = parsed.mapUri,
+                hasMediaSequence = parsed.hasMediaSequence,
+            )
         }
     }
 

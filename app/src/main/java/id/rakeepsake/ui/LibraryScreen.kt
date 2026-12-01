@@ -213,7 +213,7 @@ fun LibraryScreen(
     var selectedFilter by rememberSaveable { mutableStateOf("Semua") } // Semua | Favorit | Live | Story | Postingan | Foto | Audio
     var movingEntry by remember { mutableStateOf<Storage.LibEntry?>(null) }
     var playing by remember { mutableStateOf<Storage.LibEntry?>(null) }
-    var infoEntry by remember { mutableStateOf<Pair<Storage.LibEntry, Humanizer.HumanMediaInfo>?>(null) }
+    var infoEntry by remember { mutableStateOf<Pair<Storage.LibEntry, id.rakeepsake.util.HumanMediaInfo>?>(null) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var showHeaderMenu by remember { mutableStateOf(false) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
@@ -442,13 +442,19 @@ fun LibraryScreen(
                                     } else {
                                         scope.launch(Dispatchers.IO) {
                                             val count = CloudUploadScheduler.enqueueAllPending(context)
-                                            withContext(Dispatchers.Main) {
-                                                Toast.makeText(
+                                            val cleanupScheduled = if (cloudSettings.deleteAfterUpload) {
+                                                CloudUploadScheduler.enqueueCleanupIfDoneLocalFilesRemain(
                                                     context,
-                                                    if (count > 0) "$count file dimasukkan ke antrean upload Drive."
-                                                    else "Semua file sudah terunggah atau dalam antrean.",
-                                                    Toast.LENGTH_SHORT,
-                                                ).show()
+                                                    appendIfRunning = true,
+                                                )
+                                            } else false
+                                            withContext(Dispatchers.Main) {
+                                                val msg = when {
+                                                    count > 0 -> "$count file dimasukkan ke antrean upload Drive."
+                                                    cleanupScheduled -> "Memeriksa & membersihkan file lokal yang sudah terunggah…"
+                                                    else -> "Semua file sudah terunggah atau dalam antrean."
+                                                }
+                                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                                             }
                                         }
                                     }
@@ -767,7 +773,11 @@ fun LibraryScreen(
         val uriKey = entry.uri.toString()
         DisposableEffect(uriKey) {
             CloudUploadPlaybackGuard.markPlaying(uriKey)
-            onDispose { CloudUploadPlaybackGuard.unmarkPlaying(uriKey) }
+            onDispose {
+                if (CloudUploadPlaybackGuard.unmarkPlaying(uriKey)) {
+                    CloudUploadScheduler.enqueueCleanupUploaded(context.applicationContext)
+                }
+            }
         }
         val humanTitle = remember(entry, accountByHandle) {
             Humanizer.humanizeEntry(entry, accountByHandle).title
@@ -1024,7 +1034,7 @@ private fun InfoRow(label: String, value: String) {
 @Composable
 private fun LibCard(
     entry: Storage.LibEntry,
-    info: Humanizer.HumanMediaInfo,
+    info: id.rakeepsake.util.HumanMediaInfo,
     isFavorite: Boolean,
     isSelected: Boolean,
     multiSelectActive: Boolean,
@@ -1116,6 +1126,7 @@ private fun LibCard(
                         cloudEnabled = cloudEnabled,
                         state = cloudUpload?.state,
                         progress = cloudProgress,
+                        lastError = cloudUpload?.lastError,
                     )
                 }
             }
@@ -1236,6 +1247,7 @@ private fun CloudStateIndicator(
     cloudEnabled: Boolean,
     state: UploadState?,
     progress: CloudUploadProgress?,
+    lastError: String? = null,
 ) {
     when (state) {
         null, UploadState.PENDING -> {
@@ -1278,12 +1290,32 @@ private fun CloudStateIndicator(
             }
         }
         UploadState.DONE -> {
-            Icon(
-                imageVector = Icons.Filled.CloudDone,
-                contentDescription = "Terunggah & terverifikasi",
-                tint = Ra.colors.postFg,
-                modifier = Modifier.size(15.dp),
-            )
+            if (!lastError.isNullOrBlank()) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CloudDone,
+                        contentDescription = lastError,
+                        tint = Ra.colors.sun,
+                        modifier = Modifier.size(14.dp),
+                    )
+                    Text(
+                        text = "Lokal tertahan",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Ra.colors.sun,
+                        maxLines = 1,
+                    )
+                }
+            } else {
+                Icon(
+                    imageVector = Icons.Filled.CloudDone,
+                    contentDescription = "Terunggah & terverifikasi",
+                    tint = Ra.colors.postFg,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
         }
         UploadState.FAILED -> {
             Icon(
@@ -1338,7 +1370,7 @@ private fun CloudStateIndicator(
 @Composable
 private fun LibGridTile(
     entry: Storage.LibEntry,
-    info: Humanizer.HumanMediaInfo,
+    info: id.rakeepsake.util.HumanMediaInfo,
     isFavorite: Boolean,
     isSelected: Boolean,
     multiSelectActive: Boolean,
@@ -1506,7 +1538,11 @@ internal fun FullScreenMediaViewer(
     val uriKey = entry.uri.toString()
     DisposableEffect(uriKey) {
         CloudUploadPlaybackGuard.markPlaying(uriKey)
-        onDispose { CloudUploadPlaybackGuard.unmarkPlaying(uriKey) }
+        onDispose {
+            if (CloudUploadPlaybackGuard.unmarkPlaying(uriKey)) {
+                CloudUploadScheduler.enqueueCleanupUploaded(context.applicationContext)
+            }
+        }
     }
 
     val openExternal = {

@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import id.rakeepsake.cloud.CloudSettings
 import id.rakeepsake.cloud.StorageProvider
+import id.rakeepsake.cloud.VerifyOutcome
 import id.rakeepsake.cloud.data.CloudUploadDao
 import id.rakeepsake.net.Http
 import kotlinx.coroutines.currentCoroutineContext
@@ -56,29 +57,9 @@ class DriveClientException(
     cause: Throwable? = null,
 ) : CloudException(message, cause)
 
-internal data class UploadChunkRange(
-    val start: Long,
-    val endInclusive: Long,
-    val length: Long,
-    val totalBytes: Long,
-) {
-    fun toContentRangeHeader(): String = "bytes $start-$endInclusive/$totalBytes"
-}
-
-internal enum class DriveErrorKind {
-    UNAUTHORIZED,
-    QUOTA_FULL,
-    RATE_LIMIT,
-    SESSION_NOT_FOUND,
-    SERVER_ERROR,
-    CLIENT_ERROR,
-}
-
-internal data class MappedDriveError(
-    val kind: DriveErrorKind,
-    val reason: String?,
-    val userMessage: String,
-)
+internal typealias UploadChunkRange = id.rakeepsake.shared.net.UploadChunkRange
+internal typealias DriveErrorKind = id.rakeepsake.shared.net.DriveErrorKind
+internal typealias MappedDriveError = id.rakeepsake.shared.net.MappedDriveError
 
 /**
  * Implementasi [StorageProvider] untuk Google Drive REST API v3 menggunakan OkHttp
@@ -246,9 +227,12 @@ class DriveStorageProvider(
         throw TransientCloudException("Unggahan selesai mengirim byte tetapi ID file Drive belum diterima.")
     }
 
-    override suspend fun verify(remoteId: String, expectedSizeBytes: Long): Boolean {
-        if (remoteId.isBlank() || expectedSizeBytes < 0L) return false
-        var token = authManager.getAccessTokenOrNull(appContext) ?: return false
+    override suspend fun verify(remoteId: String, expectedSizeBytes: Long): Boolean =
+        verifyDetailed(remoteId, expectedSizeBytes) == VerifyOutcome.VERIFIED
+
+    override suspend fun verifyDetailed(remoteId: String, expectedSizeBytes: Long): VerifyOutcome {
+        if (remoteId.isBlank() || expectedSizeBytes < 0L) return VerifyOutcome.NOT_FOUND_OR_MISMATCH
+        var token = authManager.getAccessTokenOrNull(appContext) ?: return VerifyOutcome.TRANSIENT_ERROR
         val url = "$DRIVE_FILES_ENDPOINT/${Uri.encode(remoteId)}?fields=id,size,trashed"
 
         for (attempt in 0..1) {
@@ -259,21 +243,19 @@ class DriveStorageProvider(
                 .build()
             val result = runCatching {
                 driveClient.newCall(req).execute().use { resp ->
-                    val code = resp.code
-                    val body = resp.body?.string().orEmpty()
-                    code to body
+                    resp.code to resp.body?.string().orEmpty()
                 }
-            }.getOrNull() ?: return false
+            }.getOrNull() ?: return VerifyOutcome.TRANSIENT_ERROR
 
             val (code, body) = result
             if (code == 401 && attempt == 0) {
                 authManager.invalidateAccessToken(appContext, token)
-                token = authManager.getAccessTokenOrNull(appContext) ?: return false
+                token = authManager.getAccessTokenOrNull(appContext) ?: return VerifyOutcome.TRANSIENT_ERROR
                 continue
             }
-            return parseVerifyResponse(code, body, expectedSizeBytes)
+            return classifyVerifyResponse(code, body, expectedSizeBytes)
         }
-        return false
+        return VerifyOutcome.TRANSIENT_ERROR
     }
 
     override suspend fun disconnect() {
@@ -643,108 +625,41 @@ class DriveStorageProvider(
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
         private val rangeHeaderRegex = Regex("""bytes=(\d+)-(\d+)""", RegexOption.IGNORE_CASE)
 
-        /**
-         * Mem-parse header `Range: bytes=0-<N>` menjadi byte awal berikutnya (`N + 1`).
-         * Jika header `Range` kosong/tidak ada, mengembalikan `0L`.
-         */
-        internal fun parseRangeNextByte(rangeHeader: String?, totalBytes: Long): Long {
-            if (rangeHeader.isNullOrBlank()) return 0L
-            val m = rangeHeaderRegex.find(rangeHeader) ?: return 0L
-            val endByte = m.groupValues[2].toLongOrNull() ?: return 0L
-            return (endByte + 1L).coerceIn(0L, totalBytes.coerceAtLeast(0L))
-        }
+        internal fun parseRangeNextByte(rangeHeader: String?, totalBytes: Long): Long =
+            id.rakeepsake.shared.net.CloudVerify.parseRangeNextByte(rangeHeader, totalBytes)
 
-        /** Menghitung rentang potongan upload untuk offset saat ini. */
         internal fun computeChunkRange(
             offset: Long,
             totalBytes: Long,
             chunkSize: Long = DEFAULT_CHUNK_SIZE,
-        ): UploadChunkRange {
-            require(offset in 0 until totalBytes) { "Offset $offset di luar rentang [0, $totalBytes)" }
-            require(chunkSize > 0L) { "chunkSize harus > 0" }
-            val len = minOf(chunkSize, totalBytes - offset)
-            return UploadChunkRange(
-                start = offset,
-                endInclusive = offset + len - 1L,
-                length = len,
-                totalBytes = totalBytes,
-            )
-        }
+        ): UploadChunkRange =
+            id.rakeepsake.shared.net.CloudVerify.computeChunkRange(offset, totalBytes, chunkSize)
 
-        internal fun extractUploadedFileId(body: String): String? = runCatching {
-            (json.parseToJsonElement(body) as? JsonObject)
-                ?.get("id")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        }.getOrNull()
+        internal fun extractUploadedFileId(body: String): String? =
+            id.rakeepsake.shared.net.CloudVerify.extractUploadedFileId(body)
 
-        /** Memeriksa respons GET `/drive/v3/files/<id>?fields=id,size,trashed` sesuai 6.5. */
         internal fun parseVerifyResponse(
             httpCode: Int,
             responseBody: String,
             expectedSizeBytes: Long,
-        ): Boolean {
-            if (httpCode != 200 || responseBody.isBlank()) return false
-            return runCatching {
-                val obj = json.parseToJsonElement(responseBody) as? JsonObject ?: return false
-                val id = obj["id"]?.jsonPrimitive?.contentOrNull
-                val trashed = obj["trashed"]?.jsonPrimitive?.booleanOrNull ?: false
-                val remoteSize = obj["size"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-                    ?: obj["size"]?.jsonPrimitive?.longOrNull
-                !id.isNullOrBlank() && !trashed && remoteSize == expectedSizeBytes
-            }.getOrDefault(false)
+        ): Boolean = id.rakeepsake.shared.net.CloudVerify.parseVerifyResponse(httpCode, responseBody, expectedSizeBytes)
+
+        internal fun classifyVerifyResponse(
+            httpCode: Int,
+            responseBody: String,
+            expectedSizeBytes: Long,
+        ): VerifyOutcome = when (
+            id.rakeepsake.shared.net.CloudVerify.classifyVerifyResponse(httpCode, responseBody, expectedSizeBytes)
+        ) {
+            id.rakeepsake.shared.net.VerifyOutcome.VERIFIED -> VerifyOutcome.VERIFIED
+            id.rakeepsake.shared.net.VerifyOutcome.NOT_FOUND_OR_MISMATCH -> VerifyOutcome.NOT_FOUND_OR_MISMATCH
+            id.rakeepsake.shared.net.VerifyOutcome.TRANSIENT_ERROR -> VerifyOutcome.TRANSIENT_ERROR
         }
 
-        /** Memetakan respons error HTTP Google Drive API v3 sesuai Bagian 8 & Bagian 9. */
-        internal fun mapDriveHttpError(httpCode: Int, errorBody: String): MappedDriveError {
-            val reason = extractDriveErrorReason(errorBody)
-            val reasonLow = reason?.lowercase().orEmpty()
-            return when {
-                httpCode == 401 -> MappedDriveError(
-                    kind = DriveErrorKind.UNAUTHORIZED,
-                    reason = reason,
-                    userMessage = "Izin Google Drive hilang. Hubungkan ulang.",
-                )
-                httpCode == 403 && (reasonLow.contains("storagequotaexceeded") || reasonLow.contains("quotaexceeded") ||
-                    errorBody.contains("storageQuotaExceeded", ignoreCase = true)) -> MappedDriveError(
-                    kind = DriveErrorKind.QUOTA_FULL,
-                    reason = reason,
-                    userMessage = "Penyimpanan Google Drive penuh. File lokal tidak dihapus.",
-                )
-                httpCode == 429 || (httpCode == 403 && (reasonLow.contains("ratelimitexceeded") ||
-                    reasonLow.contains("userratelimitexceeded"))) -> MappedDriveError(
-                    kind = DriveErrorKind.RATE_LIMIT,
-                    reason = reason,
-                    userMessage = "Batas permintaan Google Drive tercapai sementara, mencoba lagi otomatis.",
-                )
-                httpCode == 403 -> MappedDriveError(
-                    kind = DriveErrorKind.UNAUTHORIZED,
-                    reason = reason,
-                    userMessage = "Izin Google Drive hilang. Hubungkan ulang.",
-                )
-                httpCode == 404 || httpCode == 410 -> MappedDriveError(
-                    kind = DriveErrorKind.SESSION_NOT_FOUND,
-                    reason = reason,
-                    userMessage = "Sesi unggahan tidak ditemukan.",
-                )
-                httpCode in 500..599 -> MappedDriveError(
-                    kind = DriveErrorKind.SERVER_ERROR,
-                    reason = reason,
-                    userMessage = "Server Google Drive bermasalah (HTTP $httpCode).",
-                )
-                else -> MappedDriveError(
-                    kind = DriveErrorKind.CLIENT_ERROR,
-                    reason = reason,
-                    userMessage = "Gagal mengunggah ke Google Drive (HTTP $httpCode).",
-                )
-            }
-        }
+        internal fun mapDriveHttpError(httpCode: Int, errorBody: String): MappedDriveError =
+            id.rakeepsake.shared.net.CloudVerify.mapDriveHttpError(httpCode, errorBody)
 
-        internal fun extractDriveErrorReason(errorBody: String): String? = runCatching {
-            val root = json.parseToJsonElement(errorBody) as? JsonObject ?: return null
-            val errObj = root["error"] as? JsonObject ?: return null
-            val errors = errObj["errors"] as? JsonArray
-            (errors?.firstOrNull() as? JsonObject)
-                ?.get("reason")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-                ?: errObj["status"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        }.getOrNull()
+        internal fun extractDriveErrorReason(errorBody: String): String? =
+            id.rakeepsake.shared.net.CloudVerify.extractDriveErrorReason(errorBody)
     }
 }

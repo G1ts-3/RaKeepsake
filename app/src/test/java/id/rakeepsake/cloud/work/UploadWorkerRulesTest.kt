@@ -4,11 +4,14 @@ import id.rakeepsake.cloud.CloudSettings
 import id.rakeepsake.cloud.data.CloudUpload
 import id.rakeepsake.cloud.data.UploadState
 import id.rakeepsake.cloud.data.UploadStateConverters
+import id.rakeepsake.util.Storage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.File
+import kotlin.io.path.createTempDirectory
 
 class UploadWorkerRulesTest {
 
@@ -126,5 +129,33 @@ class UploadWorkerRulesTest {
         )
         assertEquals(1 to 2, UploadWorker.computeBatchPosition(rows, "content://a"))
         assertEquals(2 to 2, UploadWorker.computeBatchPosition(rows, "content://b"))
+    }
+
+    @Test
+    fun playbackGuardAndEmptyDirCleanup_behaveSafely() {
+        val uri = "content://media/external/video/media/999"
+        CloudUploadPlaybackGuard.markPlaying(uri)
+        assertTrue(CloudUploadPlaybackGuard.isPlaying(uri))
+        CloudUploadPlaybackGuard.markPendingCleanup(uri)
+        assertTrue(CloudUploadPlaybackGuard.unmarkPlaying(uri))
+        assertFalse(CloudUploadPlaybackGuard.isPlaying(uri))
+        assertFalse(CloudUploadPlaybackGuard.unmarkPlaying(uri))
+
+        val root = createTempDirectory("rk_prune_test").toFile()
+        try {
+            val postingan = File(root, "Movies/RaKeepsake/Postingan")
+            val creatorEmpty = File(postingan, "YumeBoom").apply { mkdirs() }
+            val creatorKeep = File(postingan, "Aralie").apply { mkdirs() }
+            File(creatorKeep, "tw_post_aralie.mp4").writeBytes(byteArrayOf(1, 2, 3))
+
+            Storage.pruneEmptyCreatorDirs(creatorEmpty)
+
+            assertFalse(creatorEmpty.exists())
+            assertTrue(postingan.exists())
+            assertTrue(creatorKeep.exists())
+            assertTrue(File(creatorKeep, "tw_post_aralie.mp4").exists())
+        } finally {
+            root.deleteRecursively()
+        }
     }
 }

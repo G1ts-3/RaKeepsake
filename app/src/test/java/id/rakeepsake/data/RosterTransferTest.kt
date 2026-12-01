@@ -19,7 +19,8 @@ class RosterTransferTest {
                   "media_showroom": "JKT48_Ella",
                   "media_idn": "jkt48_ella",
                   "media_tiktok": "jkt48.ella.a",
-                  "media_twitter": "AM_EllaJKT48"
+                  "media_twitter": "AM_EllaJKT48",
+                  "media_instagram": "jkt48.ella.a"
                 }
               ]
             }
@@ -31,6 +32,7 @@ class RosterTransferTest {
         assertEquals("jkt48_ella", parsedBundled[0].idnUser)
         assertEquals("jkt48.ella.a", parsedBundled[0].tiktokUser)
         assertEquals("AM_EllaJKT48", parsedBundled[0].twitterUser)
+        assertEquals("jkt48.ella.a", parsedBundled[0].instagramUser)
 
         val apiArray = """
             [
@@ -42,6 +44,7 @@ class RosterTransferTest {
                 "socials": [
                   {"title": "TikTok", "url": "https://www.tiktok.com/@jkt48.aralie/"},
                   {"title": "X", "url": "https://twitter.com/Aralie_JKT48"},
+                  {"title": "Instagram", "url": "https://www.instagram.com/jkt48.aralie/"},
                   {"title": "SHOWROOM", "url": "https://www.showroom-live.com/JKT48_Aralie"}
                 ]
               },
@@ -62,6 +65,7 @@ class RosterTransferTest {
         assertEquals("JKT48_Aralie", parsedApi[0].showroomKey)
         assertEquals("jkt48.aralie", parsedApi[0].tiktokUser)
         assertEquals("Aralie_JKT48", parsedApi[0].twitterUser)
+        assertEquals("jkt48.aralie", parsedApi[0].instagramUser)
         assertTrue(parsedApi.none { it.name == "Old" })
 
         val accounts = RosterTransfer.toAccounts(parsedApi)
@@ -70,9 +74,16 @@ class RosterTransferTest {
         assertTrue(!twitterAcc.recordLive)
         assertTrue(twitterAcc.watchPosts)
 
-        val exported = RosterTransfer.exportToJson(listOf(twitterAcc))
+        val igAcc = accounts.first { it.platform == Platform.INSTAGRAM.name }
+        assertEquals("jkt48.aralie", igAcc.handle)
+        assertTrue(igAcc.recordLive)
+        assertTrue(igAcc.watchPosts)
+
+        val exported = RosterTransfer.exportToJson(listOf(twitterAcc, igAcc))
         assertTrue(exported.contains("media_twitter"))
         assertTrue(exported.contains("Aralie_JKT48"))
+        assertTrue(exported.contains("media_instagram"))
+        assertTrue(exported.contains("jkt48.aralie"))
     }
 
     @Test
@@ -96,7 +107,16 @@ class RosterTransferTest {
 
         val freya = entries.first { it.name.equals("Freya", ignoreCase = true) }
         assertEquals("Freya_JKT48", freya.twitterUser)
+        assertEquals("jkt48.freya", freya.instagramUser)
         val jkt48 = entries.first { it.name.equals("JKT48", ignoreCase = true) }
         assertEquals("officialJKT48", jkt48.twitterUser)
+        assertEquals("jkt48", jkt48.instagramUser)
+
+        val igEntries = entries.filter { it.instagramUser.isNotBlank() }
+        assertEquals("All bundled entries should have Instagram handles", entries.size, igEntries.size)
+        for (m in igEntries) {
+            assertFalse("IG handle must not keep @: ${m.instagramUser}", m.instagramUser.startsWith("@"))
+            assertTrue("Invalid IG handle for ${m.name}: ${m.instagramUser}", m.instagramUser.matches(Regex("[A-Za-z0-9_.]{1,35}")))
+        }
     }
 }

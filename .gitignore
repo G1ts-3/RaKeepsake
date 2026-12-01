@@ -3,6 +3,10 @@
 .kotlin/
 build/
 app/build/
+shared/build/
+iosApp/DerivedData/
+dist-android/
+dist-ios/
 
 # Local SDK & keystore signing secrets (DO NOT COMMIT)
 local.properties

@@ -1,5 +1,6 @@
 package id.rakeepsake.cloud.drive
 
+import id.rakeepsake.cloud.VerifyOutcome
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -71,5 +72,21 @@ class DriveStorageProviderTest {
 
         val missingSizeJson = """{"id":"file123","trashed":false}"""
         assertFalse(DriveStorageProvider.parseVerifyResponse(200, missingSizeJson, 20_000_000L))
+    }
+
+    @Test
+    fun classifyVerifyResponse_distinguishesVerifiedMissingAndTransientErrors() {
+        val okJson = """{"id":"file123","size":"2048","trashed":false}"""
+        assertEquals(VerifyOutcome.VERIFIED, DriveStorageProvider.classifyVerifyResponse(200, okJson, 2048L))
+        assertEquals(VerifyOutcome.NOT_FOUND_OR_MISMATCH, DriveStorageProvider.classifyVerifyResponse(200, okJson, 1024L))
+        assertEquals(
+            VerifyOutcome.NOT_FOUND_OR_MISMATCH,
+            DriveStorageProvider.classifyVerifyResponse(200, """{"id":"file123","size":"2048","trashed":true}""", 2048L),
+        )
+        assertEquals(VerifyOutcome.NOT_FOUND_OR_MISMATCH, DriveStorageProvider.classifyVerifyResponse(404, "{}", 2048L))
+        assertEquals(VerifyOutcome.NOT_FOUND_OR_MISMATCH, DriveStorageProvider.classifyVerifyResponse(410, "{}", 2048L))
+        assertEquals(VerifyOutcome.TRANSIENT_ERROR, DriveStorageProvider.classifyVerifyResponse(429, "{}", 2048L))
+        assertEquals(VerifyOutcome.TRANSIENT_ERROR, DriveStorageProvider.classifyVerifyResponse(503, "{}", 2048L))
+        assertEquals(VerifyOutcome.TRANSIENT_ERROR, DriveStorageProvider.classifyVerifyResponse(401, "{}", 2048L))
     }
 }

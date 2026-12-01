@@ -1,0 +1,148 @@
+package id.rakeepsake.shared
+
+import id.rakeepsake.data.Platform
+import id.rakeepsake.data.ScheduleWindow
+import id.rakeepsake.data.SharedRosterTransfer
+import id.rakeepsake.shared.net.AppReleaseParser
+import id.rakeepsake.shared.net.CloudVerify
+import id.rakeepsake.shared.net.HlsPlaylistParser
+import id.rakeepsake.shared.net.ReleaseFetchOutcome
+import id.rakeepsake.shared.net.ReleaseInfo
+import id.rakeepsake.shared.net.SharedInstagramResolver
+import id.rakeepsake.shared.net.SharedTiktokResolver
+import id.rakeepsake.shared.net.SharedTwitterResolver
+import id.rakeepsake.shared.net.VerifyOutcome
+import id.rakeepsake.util.HumanizerCore
+import id.rakeepsake.util.MediaType
+import id.rakeepsake.util.StorageNaming
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.jsonObject
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+
+class SharedCoreTest {
+    @Test
+    fun instagramDashManifestAndShortcodeWorkWithoutJvmLibs() {
+        val mpd = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <MPD type="dynamic">
+              <Period>
+                <AdaptationSet mimeType="video/mp4" codecs="avc1.64001f">
+                  <Representation id="v720" bandwidth="1500000" width="720" height="1280" codecs="avc1.64001f">
+                    <SegmentTemplate initialization="init-${'$'}RepresentationID${'$'}.mp4?t=1&amp;x=2" media="seg-${'$'}RepresentationID${'$'}-${'$'}Time${'$'}.m4v?t=1&amp;x=2">
+                      <SegmentTimeline>
+                        <S t="100" d="2000" r="1"/>
+                      </SegmentTimeline>
+                    </SegmentTemplate>
+                  </Representation>
+                </AdaptationSet>
+                <AdaptationSet mimeType="audio/mp4" codecs="mp4a.40.2">
+                  <Representation id="a128" bandwidth="128000" codecs="mp4a.40.2">
+                    <SegmentTemplate initialization="init-a.mp4" media="seg-a-${'$'}Time${'$'}.m4a">
+                      <SegmentTimeline>
+                        <S t="100" d="2000"/>
+                      </SegmentTimeline>
+                    </SegmentTemplate>
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        """.trimIndent()
+        val plan = SharedInstagramResolver.parseDashManifest(mpd, "https://scontent.cdninstagram.com/live/stream.mpd", "720")
+        assertTrue(plan.isDynamic)
+        assertNotNull(plan.video)
+        assertEquals("https://scontent.cdninstagram.com/live/init-v720.mp4?t=1&x=2", plan.video?.initializationUrl)
+        assertEquals(2, plan.video?.segments?.size)
+        assertEquals("https://scontent.cdninstagram.com/live/seg-v720-2100.m4v?t=1&x=2", plan.video?.segments?.get(1)?.url)
+        assertEquals(1, plan.audio?.segments?.size)
+
+        assertEquals("1", SharedInstagramResolver.shortcodeToMediaId("B"))
+        assertEquals("64", SharedInstagramResolver.shortcodeToMediaId("BA"))
+        assertEquals("1318963006142925426", SharedInstagramResolver.shortcodeToMediaId("BJN5d2tB8py"))
+    }
+
+    @Test
+    fun twitterRssXmlParserHandlesCdataAndEnclosures() {
+        val rss = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <rss version="2.0">
+              <channel>
+                <title>Christy JKT48 (@A_ChristyJKT48)</title>
+                <link>https://x.com/A_ChristyJKT48</link>
+                <image><url>https://pbs.twimg.com/profile_images/1/pic_normal.jpg</url></image>
+                <item>
+                  <title><![CDATA[Halo semuanya!]]></title>
+                  <link>https://x.com/A_ChristyJKT48/status/1899999999999999999</link>
+                  <pubDate>Mon, 25 Nov 2026 10:15:30 +0000</pubDate>
+                  <enclosure url="https://video.twimg.com/ext_tw_video/1/pu/vid/hd.mp4" type="video/mp4"/>
+                  <description><![CDATA[<img src="https://pbs.twimg.com/media/abc.jpg"/>]]></description>
+                </item>
+              </channel>
+            </rss>
+        """.trimIndent()
+        val user = SharedTwitterResolver.parseFxTwitterChannelUser(rss, "A_ChristyJKT48")
+        assertNotNull(user)
+        assertEquals("Christy JKT48", user.displayName)
+        assertEquals("https://pbs.twimg.com/profile_images/1/pic_400x400.jpg", user.avatarUrl)
+
+        val posts = SharedTwitterResolver.parseFxTwitterMediaRss(rss, "A_ChristyJKT48")
+        assertEquals(1, posts.size)
+        assertEquals("1899999999999999999", posts[0].id)
+        assertFalse(posts[0].isPhoto)
+        assertTrue(posts[0].mediaUrls.contains("https://video.twimg.com/ext_tw_video/1/pu/vid/hd.mp4"))
+        assertTrue(posts[0].mediaUrls.contains("https://pbs.twimg.com/media/abc.jpg"))
+    }
+
+    @Test
+    fun humanizerAndStorageNamingAndScheduleWorkCrossPlatform() {
+        assertTrue(ScheduleWindow.contains(21 * 60, 2 * 60, 23 * 60))
+        assertTrue(ScheduleWindow.contains(21 * 60, 2 * 60, 1 * 60))
+        assertFalse(ScheduleWindow.contains(21 * 60, 2 * 60, 12 * 60))
+
+        val file = StorageNaming.buildFileName(Platform.INSTAGRAM.name, "LIVE", "@jkt48.anindya_", 1764000000000L, "mp4")
+        assertTrue(file.startsWith("ig_live_jkt48.anindya_"))
+        val info = HumanizerCore.humanizeRaw(file, "Movies/RaKeepsake/Rekaman", 1764000L, "video/mp4", "LIVE", mapOf("jkt48.anindya_" to "Anindya"))
+        assertEquals(MediaType.LIVE, info.mediaType)
+        assertEquals("Instagram", info.platformLabel)
+        assertTrue(info.title.contains("Anindya"))
+    }
+
+    @Test
+    fun appReleaseParserPicksApkOrIpaPerPlatform() {
+        val jsonText = """
+            {
+              "tag_name": "v0.3.0+10",
+              "name": "RaKeepsake v0.3.0",
+              "body": "Tambah IG & iOS",
+              "html_url": "https://github.com/G1ts-3/RaKeepsake/releases/tag/v0.3.0",
+              "assets": [
+                {"name": "RaKeepsake-v0.3.0-release.apk", "browser_download_url": "https://example.com/app.apk", "size": 25000000},
+                {"name": "RaKeepsake-v0.3.0-ios-unsigned.ipa", "browser_download_url": "https://example.com/app.ipa", "size": 30000000}
+              ]
+            }
+        """.trimIndent()
+        val obj = Json.parseToJsonElement(jsonText).jsonObject
+        val apkRes = AppReleaseParser.parseGitHubReleaseObject(obj, ".apk") as ReleaseFetchOutcome.Found
+        assertEquals("RaKeepsake-v0.3.0-release.apk", apkRes.info.apkFileName)
+
+        val ipaRes = AppReleaseParser.parseGitHubReleaseObject(obj, ".ipa") as ReleaseFetchOutcome.Found
+        assertEquals("RaKeepsake-v0.3.0-ios-unsigned.ipa", ipaRes.info.apkFileName)
+        assertTrue(AppReleaseParser.isRemoteNewer(ipaRes.info, 9, "0.2.7"))
+    }
+
+    @Test
+    fun hlsCloudVerifyRosterAndTiktokHelpersWork() {
+        val m3u8 = "#EXT-X-STREAM-INF:BANDWIDTH=2000000,RESOLUTION=1280x720\nhd.m3u8\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=854x480\nsd.m3u8"
+        assertEquals("hd.m3u8", HlsPlaylistParser.pickVariant(m3u8, "720"))
+        assertEquals(
+            VerifyOutcome.VERIFIED,
+            CloudVerify.classifyVerifyResponse(200, """{"id":"123","size":"500","trashed":false}""", 500L),
+        )
+        val members = SharedRosterTransfer.parseJson("""{"members":[{"nama_panggilan":"Christy","media_tiktok":"jkt48.christy","media_instagram":"jkt48.christy"}]}""")
+        assertEquals(2, SharedRosterTransfer.toSharedAccounts(members).size)
+        assertEquals("7400000000000000001", SharedTiktokResolver.videoIdFrom("https://www.tiktok.com/@a/video/7400000000000000001"))
+    }
+}

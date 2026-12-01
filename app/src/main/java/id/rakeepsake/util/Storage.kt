@@ -18,27 +18,14 @@ import java.util.Date
 import java.util.Locale
 
 object Storage {
-    const val APP_DIR = "RaKeepsake"
-    const val POST_DIR = "Postingan"
-    const val STORY_DIR = "Story"
-    const val REC_DIR = "Rekaman"
+    const val APP_DIR = StorageNaming.APP_DIR
+    const val POST_DIR = StorageNaming.POST_DIR
+    const val STORY_DIR = StorageNaming.STORY_DIR
+    const val REC_DIR = StorageNaming.REC_DIR
 
-    fun detectKind(relativeDir: String, name: String): String {
-        val r = relativeDir.lowercase()
-        val n = name.lowercase()
-        return when {
-            n.contains("_story_") || r.contains("story") -> "STORY"
-            n.contains("_live_") || r.contains("rekaman") || r.contains("live") -> "LIVE"
-            n.contains("_post_") || r.contains("postingan") -> "POSTINGAN"
-            else -> "POSTINGAN"
-        }
-    }
+    fun detectKind(relativeDir: String, name: String): String =
+        StorageNaming.detectKind(relativeDir, name)
 
-    /**
-     * Membentuk nama berkas terstandar sesuai permintaan:
-     * PlatformnyaApa(tt/idn/sr)_tipenya(post/story/live)_namanyaSiapa_hari_tanggal-bulan-tahun
-     * Contoh: tt_post_sayoraraw_selasa_24-11-2026.mp4
-     */
     fun buildFileName(
         platform: String,
         type: String,
@@ -47,42 +34,7 @@ object Storage {
         ext: String = "mp4",
         index: Int? = null,
         suffix: String? = null,
-    ): String {
-        val plat = when (platform.uppercase()) {
-            "TIKTOK" -> "tt"
-            "TWITTER" -> "tw"
-            "IDN" -> "idn"
-            "SHOWROOM" -> "sr"
-            else -> platform.lowercase().take(5)
-        }
-        val typ = when (type.uppercase()) {
-            "STORY" -> "story"
-            "LIVE" -> "live"
-            else -> "post"
-        }
-        val cleanHandle = handle.removePrefix("@").trim().lowercase().replace(Regex("[^a-z0-9._-]"), "_")
-
-        val cal = Calendar.getInstance().apply { timeInMillis = timestampMs }
-        val hari = when (cal.get(Calendar.DAY_OF_WEEK)) {
-            Calendar.SUNDAY -> "minggu"
-            Calendar.MONDAY -> "senin"
-            Calendar.TUESDAY -> "selasa"
-            Calendar.WEDNESDAY -> "rabu"
-            Calendar.THURSDAY -> "kamis"
-            Calendar.FRIDAY -> "jumat"
-            Calendar.SATURDAY -> "sabtu"
-            else -> "senin"
-        }
-        val tgl = SimpleDateFormat("dd-MM-yyyy", Locale.US).format(Date(timestampMs))
-
-        val base = "${plat}_${typ}_${cleanHandle}_${hari}_${tgl}"
-
-        return when {
-            index != null -> "${base}_%02d.$ext".format(index)
-            !suffix.isNullOrBlank() -> "${base}_$suffix.$ext"
-            else -> "$base.$ext"
-        }
-    }
+    ): String = StorageNaming.buildFileName(platform, type, handle, timestampMs, ext, index, suffix)
 
     /**
      * Menghasilkan nama berkas unik yang belum dipakai di Pustaka.
@@ -553,6 +505,9 @@ object Storage {
 
         // Jika MediaStore menolak dan berkas fisik masih ada di disk, lemparkan agar Activity memunculkan dialog sistem createDeleteRequest
         val stillOnDisk = pathToDelete != null && File(pathToDelete).exists()
+        if (stillOnDisk) {
+            deleted = false
+        }
         if (!deleted && mediaStoreException != null && stillOnDisk) {
             throw mediaStoreException
         }
@@ -563,6 +518,9 @@ object Storage {
         if (pathToDelete != null) {
             runCatching {
                 MediaScannerConnection.scanFile(context, arrayOf(pathToDelete), null, null)
+            }
+            if (deleted && !stillOnDisk) {
+                pruneEmptyCreatorDirs(File(pathToDelete).parentFile)
             }
         }
 
@@ -576,6 +534,21 @@ object Storage {
         }
 
         return deleted
+    }
+
+    /** Menghapus folder kreator kosong di bawah RaKeepsake setelah berkas terakhirnya terhapus. */
+    internal fun pruneEmptyCreatorDirs(startDir: File?) {
+        var dir = startDir
+        val protectedNames = setOf(APP_DIR, POST_DIR, STORY_DIR, REC_DIR, "Movies", "Pictures", "Music")
+        while (dir != null && dir.exists() && dir.isDirectory) {
+            val name = dir.name
+            if (protectedNames.any { it.equals(name, ignoreCase = true) }) break
+            val children = dir.listFiles() ?: break
+            if (children.isNotEmpty()) break
+            val parent = dir.parentFile
+            if (!dir.delete()) break
+            dir = parent
+        }
     }
 
     /** Hapus seluruh berkas rekaman, postingan, dan foto dari Pustaka MediaStore dan disk. */

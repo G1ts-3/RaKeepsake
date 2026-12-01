@@ -42,9 +42,10 @@ class SettingsStore(private val context: Context) {
         val STORAGE_MAX_DAYS = intPreferencesKey("storage_max_days") // default 7 hari
         val DELETE_AFTER_MOVE = booleanPreferencesKey("delete_after_move") // default true
 
-        // TikTok & X (Twitter) session cookies
+        // TikTok, X (Twitter), & Instagram session cookies
         val TIKTOK_SESSION = stringPreferencesKey("tiktok_session")
         val TWITTER_SESSION = stringPreferencesKey("twitter_session")
+        val INSTAGRAM_SESSION = stringPreferencesKey("instagram_session")
 
         // Preferensi UI & Kenangan (Favorit Pustaka, Mode Tampilan, Keamanan Layar)
         val FAVORITE_MEDIA = stringSetPreferencesKey("favorite_media")
@@ -79,10 +80,13 @@ class SettingsStore(private val context: Context) {
     val storageMaxDays: Flow<Int> = context.dataStore.data.map { it[Keys.STORAGE_MAX_DAYS] ?: 7 }
     val deleteAfterMove: Flow<Boolean> = context.dataStore.data.map { it[Keys.DELETE_AFTER_MOVE] ?: true }
     val tiktokSession: Flow<String> = context.dataStore.data.map {
-        it[Keys.TIKTOK_SESSION]?.takeIf { s -> s.isNotBlank() } ?: "2db26e8650ba667ebb15f466ca55cccc"
+        it[Keys.TIKTOK_SESSION]?.trim().orEmpty()
     }
     val twitterSession: Flow<String> = context.dataStore.data.map {
         it[Keys.TWITTER_SESSION]?.trim().orEmpty()
+    }
+    val instagramSession: Flow<String> = context.dataStore.data.map {
+        it[Keys.INSTAGRAM_SESSION]?.trim().orEmpty()
     }
     val favoriteMedia: Flow<Set<String>> = context.dataStore.data.map { it[Keys.FAVORITE_MEDIA] ?: emptySet() }
     val libraryViewMode: Flow<String> = context.dataStore.data.map { it[Keys.LIBRARY_VIEW_MODE] ?: "LIST" }
@@ -111,8 +115,9 @@ class SettingsStore(private val context: Context) {
         storageMaxGb = p[Keys.STORAGE_MAX_GB] ?: 20,
         storageMaxDays = p[Keys.STORAGE_MAX_DAYS] ?: 7,
         deleteAfterMove = p[Keys.DELETE_AFTER_MOVE] ?: true,
-        tiktokSession = p[Keys.TIKTOK_SESSION]?.takeIf { s -> s.isNotBlank() } ?: "2db26e8650ba667ebb15f466ca55cccc",
+        tiktokSession = p[Keys.TIKTOK_SESSION]?.trim().orEmpty(),
         twitterSession = p[Keys.TWITTER_SESSION]?.trim().orEmpty(),
+        instagramSession = p[Keys.INSTAGRAM_SESSION]?.trim().orEmpty(),
         favoriteMedia = p[Keys.FAVORITE_MEDIA] ?: emptySet(),
         libraryViewMode = p[Keys.LIBRARY_VIEW_MODE] ?: "LIST",
         libraryGroupMode = p[Keys.LIBRARY_GROUP_MODE] ?: "DATE",
@@ -144,8 +149,9 @@ class SettingsStore(private val context: Context) {
         val storageMaxGb: Int = 20,
         val storageMaxDays: Int = 7,
         val deleteAfterMove: Boolean = true,
-        val tiktokSession: String = "2db26e8650ba667ebb15f466ca55cccc",
+        val tiktokSession: String = "",
         val twitterSession: String = "",
+        val instagramSession: String = "",
         val favoriteMedia: Set<String> = emptySet(),
         val libraryViewMode: String = "LIST",
         val libraryGroupMode: String = "DATE",
@@ -177,6 +183,7 @@ class SettingsStore(private val context: Context) {
     suspend fun setDeleteAfterMove(v: Boolean) = context.dataStore.edit { it[Keys.DELETE_AFTER_MOVE] = v }
     suspend fun setTiktokSession(v: String) = context.dataStore.edit { it[Keys.TIKTOK_SESSION] = v.trim() }
     suspend fun setTwitterSession(v: String) = context.dataStore.edit { it[Keys.TWITTER_SESSION] = v.trim() }
+    suspend fun setInstagramSession(v: String) = context.dataStore.edit { it[Keys.INSTAGRAM_SESSION] = v.trim() }
 
     suspend fun toggleFavoriteMedia(key: String) = context.dataStore.edit { prefs ->
         val cur = prefs[Keys.FAVORITE_MEDIA]?.toMutableSet() ?: mutableSetOf()
