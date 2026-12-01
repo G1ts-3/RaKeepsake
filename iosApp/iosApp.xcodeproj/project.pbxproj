@@ -160,7 +160,7 @@
 
 /* Begin XCBuildConfiguration section */
 		1A00000B0000000000000001 /* Debug */ = {
-			isa = PBXBuildConfiguration;
+			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;
@@ -180,7 +180,7 @@
 			name = Debug;
 		};
 		1A00000B0000000000000002 /* Release */ = {
-			isa = PBXBuildConfiguration;
+			isa = XCBuildConfiguration;
 			buildSettings = {
 				ALWAYS_SEARCH_USER_PATHS = NO;
 				CLANG_ENABLE_MODULES = YES;
@@ -200,7 +200,7 @@
 			name = Release;
 		};
 		1A00000B0000000000000003 /* Debug */ = {
-			isa = PBXBuildConfiguration;
+			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGNING_ALLOWED = NO;
@@ -231,7 +231,7 @@
 			name = Debug;
 		};
 		1A00000B0000000000000004 /* Release */ = {
-			isa = PBXBuildConfiguration;
+			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGNING_ALLOWED = NO;
@@ -265,7 +265,7 @@
 
 /* Begin XCConfigurationList section */
 		1A0000090000000000000001 /* Build configuration list for PBXProject "iosApp" */ = {
-			isa = PBXConfigurationList;
+			isa = XCConfigurationList;
 			buildConfigurations = (
 				1A00000B0000000000000001 /* Debug */,
 				1A00000B0000000000000002 /* Release */,
@@ -274,7 +274,7 @@
 			defaultConfigurationName = Release;
 		};
 		1A0000090000000000000002 /* Build configuration list for PBXNativeTarget "iosApp" */ = {
-			isa = PBXConfigurationList;
+			isa = XCConfigurationList;
 			buildConfigurations = (
 				1A00000B0000000000000003 /* Debug */,
 				1A00000B0000000000000004 /* Release */,
