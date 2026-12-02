@@ -322,4 +322,66 @@ class InstagramResolverTest {
         assertEquals("mp4", resolved.extension)
         assertEquals(listOf("https://instagram.fbdo9-1.fna.fbcdn.net/reel.mp4?a=1&b=2"), resolved.mediaUrls)
     }
+
+    @Test
+    fun parseGooglebotShortcodeHtml_extractsModernReelVideoAndFullCarousel() {
+        val reelHtml = """
+            <html><body>
+            <script type="application/json" data-sjs>{"require":[["ScheduledServerJS","handle",null,[{"__bbox":{"complete":true,"result":{"data":{"xdt_api__v1__media__shortcode__web_info":{"items":[{"pk":"4040365498557988023","code":"DgSQwOgSvy3","taken_at":1795869299,"user":{"username":"jkt48"},"caption":{"text":"Ngantor!"},"video_versions":[{"width":480,"height":854,"type":102,"url":"https:\/\/instagram.fbdo9-1.fna.fbcdn.net\/sd.mp4"},{"width":720,"height":1280,"type":101,"url":"https:\/\/instagram.fbdo9-1.fna.fbcdn.net\/hd.mp4\u0026x=1"}]}]}}}}}]]]}</script>
+            </body></html>
+        """.trimIndent()
+        val reelResolved = InstagramResolver.parseGooglebotShortcodeHtml(reelHtml, "DgSQwOgSvy3")
+        assertNotNull(reelResolved)
+        assertEquals("DgSQwOgSvy3", reelResolved!!.postId)
+        assertEquals("jkt48", reelResolved.author)
+        assertEquals("mp4", reelResolved.extension)
+        assertEquals("Ngantor!", reelResolved.caption)
+        assertEquals(listOf("https://instagram.fbdo9-1.fna.fbcdn.net/hd.mp4&x=1"), reelResolved.mediaUrls)
+
+        val carouselHtml = """
+            <html><script type="application/json" data-sjs>{"data":{"xdt_api__v1__media__shortcode__web_info":{"items":[{"pk":"4040336779777378657","code":"DgSKOUDk4lh","taken_at":1795865698,"user":{"username":"jkt48.nala"},"carousel_media":[{"image_versions2":{"candidates":[{"width":1080,"height":810,"url":"https://cdn.example/s1.jpg"}]}},{"image_versions2":{"candidates":[{"width":1080,"height":810,"url":"https://cdn.example/s2.jpg"}]}},{"image_versions2":{"candidates":[{"width":1080,"height":810,"url":"https://cdn.example/s3.jpg"}]}}]}]}}}</script></html>
+        """.trimIndent()
+        val carResolved = InstagramResolver.parseGooglebotShortcodeHtml(carouselHtml, "DgSKOUDk4lh")
+        assertNotNull(carResolved)
+        assertEquals("jkt48.nala", carResolved!!.author)
+        assertEquals("jpg", carResolved.extension)
+        assertEquals(
+            listOf("https://cdn.example/s1.jpg", "https://cdn.example/s2.jpg", "https://cdn.example/s3.jpg"),
+            carResolved.mediaUrls,
+        )
+    }
+
+    @Test
+    fun parseSession_handlesQuotesPrefixTabsAndCrawlerXigProfile() {
+        val quoted = InstagramResolver.parseSession("\"63367504599%3AtokABC%3A28\"")
+        assertNotNull(quoted)
+        assertEquals("63367504599%3AtokABC%3A28", quoted!!.sessionId)
+        assertEquals("63367504599", quoted.dsUserId)
+
+        val prefixed = InstagramResolver.parseSession("Cookie: sessionid=\"9988:tok\"; csrftoken=\"csrf123\"")
+        assertNotNull(prefixed)
+        assertEquals("9988:tok", prefixed!!.sessionId)
+        assertEquals("csrf123", prefixed.csrfToken)
+
+        val tabbed = InstagramResolver.parseSession("sessionid\t63367504599%3AtokTab%3A1")
+        assertNotNull(tabbed)
+        assertEquals("63367504599%3AtokTab%3A1", tabbed!!.sessionId)
+
+        val xigHtml = """
+            <html><script type="application/json" data-sjs>{"data":{"xig_user_by_igid_v2":{"pk":"63367504599","username":"jkt48.nala","full_name":"Shabilqis Naila","profile_pic_url":"https://scontent.cdninstagram.com/nala.jpg"}}}</script></html>
+        """.trimIndent()
+        val check = InstagramResolver.parseCrawlerProfileHtml(xigHtml, "jkt48.nala")
+        assertNotNull(check)
+        assertEquals("jkt48.nala", check!!.handle)
+        assertEquals("Shabilqis Naila", check.displayName)
+        assertEquals("https://scontent.cdninstagram.com/nala.jpg", check.avatarUrl)
+
+        val trayBody = """
+            {"tray":[{"id":"63367504599","user":{"pk":"63367504599","username":"jkt48.nala"},"items":[{"pk":"555000111","taken_at":1796187117,"video_versions":[{"url":"https://cdninstagram.com/nala_story.mp4","width":1080,"height":1920,"type":101}]}]}]}
+        """.trimIndent()
+        val trayStories = InstagramResolver.parseStoryItemsJson(trayBody, "jkt48.nala", "63367504599")
+        assertEquals(1, trayStories.size)
+        assertTrue(trayStories[0].isStory)
+        assertEquals(listOf("https://cdninstagram.com/nala_story.mp4"), trayStories[0].mediaUrls)
+    }
 }

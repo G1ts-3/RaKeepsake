@@ -102,6 +102,7 @@ fun PostScreen(
     var message by remember { mutableStateOf<String?>(null) }
     val settings by container.settingsFlow.collectAsState()
     val audioOnly = settings.audioOnly
+    val igSessionWarning by id.rakeepsake.monitor.LiveStateHolder.igSessionWarning.collectAsState()
     var postFilter by rememberSaveable { mutableStateOf("Semua") }
     var showHeaderMenu by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
@@ -375,6 +376,22 @@ fun PostScreen(
 
             message?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = Ra.colors.sun)
+            }
+
+            if (igSessionWarning != null && settings.instagramSession.isNotBlank()) {
+                Surface(
+                    color = Ra.colors.danger.copy(alpha = 0.14f),
+                    shape = RoundedCornerShape(12.dp),
+                    border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.5f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        igSessionWarning!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Ra.colors.danger,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                    )
+                }
             }
         }
 

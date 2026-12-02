@@ -183,7 +183,12 @@ class SettingsStore(private val context: Context) {
     suspend fun setDeleteAfterMove(v: Boolean) = context.dataStore.edit { it[Keys.DELETE_AFTER_MOVE] = v }
     suspend fun setTiktokSession(v: String) = context.dataStore.edit { it[Keys.TIKTOK_SESSION] = v.trim() }
     suspend fun setTwitterSession(v: String) = context.dataStore.edit { it[Keys.TWITTER_SESSION] = v.trim() }
-    suspend fun setInstagramSession(v: String) = context.dataStore.edit { it[Keys.INSTAGRAM_SESSION] = v.trim() }
+    suspend fun setInstagramSession(v: String) {
+        val cleaned = v.trim()
+        context.dataStore.edit { it[Keys.INSTAGRAM_SESSION] = cleaned }
+        id.rakeepsake.shared.net.SharedInstagramResolver.clearExpiredSessionCache(cleaned)
+        id.rakeepsake.monitor.LiveStateHolder.setIgSessionWarning(null)
+    }
 
     suspend fun toggleFavoriteMedia(key: String) = context.dataStore.edit { prefs ->
         val cur = prefs[Keys.FAVORITE_MEDIA]?.toMutableSet() ?: mutableSetOf()

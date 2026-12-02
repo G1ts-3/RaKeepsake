@@ -9,6 +9,7 @@ import id.rakeepsake.RaApp
 import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.data.Platform
 import id.rakeepsake.data.Post
+import id.rakeepsake.monitor.LiveStateHolder
 import id.rakeepsake.net.Http
 import id.rakeepsake.net.InstagramResolver
 import id.rakeepsake.net.ResolveException
@@ -198,6 +199,11 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 }
             } catch (e: ResolveException) {
                 android.util.Log.w(LOG_TAG, "resolve gagal utk $postId: ${e.message}")
+                if (isInstagram && !instagramCookie.isNullOrBlank()) {
+                    InstagramResolver.lastSessionAuthWarning(instagramCookie)?.let { warn ->
+                        LiveStateHolder.setIgSessionWarning(warn)
+                    }
+                }
                 val errMsg = if (e.watermarkOnly) "Hanya versi ber-watermark tersedia. Belum disimpan (kebijakan tanpa watermark)."
                 else e.message ?: e.javaClass.simpleName
                 db.posts().updateResult(postId, "FAILED", errMsg, "", System.currentTimeMillis())

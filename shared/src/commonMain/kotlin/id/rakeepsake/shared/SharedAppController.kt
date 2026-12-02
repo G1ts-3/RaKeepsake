@@ -189,9 +189,20 @@ class SharedAppController(
 
     // ---------- Settings ----------
     fun updateSettings(transform: (SharedSettings) -> SharedSettings) {
-        val next = transform(_settings.value)
+        val prev = _settings.value
+        val next = transform(prev)
         _settings.value = next
         bridge.saveSettings(next)
+        if (next.instagramSession != prev.instagramSession) {
+            scope.launch { SharedInstagramResolver.clearExpiredSessionCache(next.instagramSession) }
+        }
+    }
+
+    fun verifyInstagramSession(sessionCookie: String = _settings.value.instagramSession) {
+        scope.launch {
+            val res = SharedInstagramResolver.verifySession(sessionCookie)
+            showBanner(res.message)
+        }
     }
 
     // ---------- Monitor Toggle ----------
@@ -507,9 +518,6 @@ class SharedAppController(
             when (platform) {
                 Platform.INSTAGRAM.name -> {
                     put("Referer", "https://www.instagram.com/")
-                    if (s.instagramSession.isNotBlank()) {
-                        SharedInstagramResolver.parseSession(s.instagramSession)?.let { put("Cookie", it.cookieHeader()) }
-                    }
                 }
                 Platform.TWITTER.name -> put("Referer", "https://x.com/")
                 else -> {

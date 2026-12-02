@@ -8,7 +8,7 @@
 
 ![Android](https://img.shields.io/badge/ANDROID-8.0%2B-FFC85A?style=flat-square&labelColor=18120F)
 ![iOS](https://img.shields.io/badge/iOS-15.0%2B%20IPA%20(KMP)-6FD6C2?style=flat-square&labelColor=18120F)
-![Versi](https://img.shields.io/badge/VERSI-0.3.1-FFC85A?style=flat-square&labelColor=18120F)
+![Versi](https://img.shields.io/badge/VERSI-0.3.2-FFC85A?style=flat-square&labelColor=18120F)
 ![Kotlin](https://img.shields.io/badge/KOTLIN-COMPOSE%20%2F%20KMP-6FD6C2?style=flat-square&labelColor=18120F)
 
 **Pantau live, rekam otomatis, unduh postingan baru, backup ke Google Drive. Semuanya rapi di satu pustaka.**
@@ -73,7 +73,7 @@ Karena Apple tidak mengizinkan pemasangan berkas `.ipa` langsung dari Safari sep
 **🎞️ Pemantau & Pengunduh Postingan (TikTok, X/Twitter, Instagram)**
 - Mengambil video tanpa watermark + slideshow foto TikTok, foto/carousel/GIF/video Twitter/X, serta postingan/Reels/Carousel/Story Instagram.
 - Mendukung **Share Link** / URL scheme `rakeepsake://` dan **Tempel Tautan** manual di tab Postingan.
-- **Sesi Login Akun Privat:** Masukkan Session ID **TikTok**, **X/Twitter (`auth_token`)**, dan **Instagram (`sessionid`)** di **Setelan → Lanjutan** (dilindungi masking & `FLAG_SECURE`) agar akun privat yang sudah kamu ikuti dan disetujui tetap dapat diunduh/direkam.
+- **Sesi Login Akun Privat:** Masukkan Session ID **TikTok**, **X/Twitter (`auth_token`)**, dan **Instagram (`sessionid`)** (atau tombol **Login Instagram** di Android serta **Tes Session IG**) di **Setelan → Lanjutan** (dilindungi masking & `FLAG_SECURE`) agar akun privat yang sudah kamu ikuti dan disetujui, Story 24 jam, serta Live tetap dapat diunduh/direkam. Peringatan otomatis juga muncul bila session IG kedaluwarsa.
 
 **☁️ Backup Google Drive & Auto-Hapus Lokal (Android)**
 - Hubungkan Google Drive (`drive.file`) di **Setelan** untuk mengunggah rekaman & unduhan secara otomatis (bisa dibatasi khusus Wi-Fi).

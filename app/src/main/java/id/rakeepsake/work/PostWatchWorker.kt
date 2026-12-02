@@ -175,6 +175,21 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 }
             }
             jobs.awaitAll()
+            val igWarn = if (!igCookie.isNullOrBlank()) {
+                id.rakeepsake.shared.net.SharedInstagramResolver.lastSessionAuthWarning(igCookie)
+            } else null
+            id.rakeepsake.monitor.LiveStateHolder.setIgSessionWarning(igWarn)
+            if (igWarn != null && id.rakeepsake.monitor.LiveStateHolder.lastIgWarningNotified != igWarn) {
+                id.rakeepsake.monitor.LiveStateHolder.lastIgWarningNotified = igWarn
+                Notifier.notify(
+                    context,
+                    Notifier.CH_DOWNLOAD,
+                    998,
+                    "Session Instagram kedaluwarsa",
+                    igWarn,
+                    openTab = 4,
+                )
+            }
         }
         fun enqueueDownload(
             context: Context,

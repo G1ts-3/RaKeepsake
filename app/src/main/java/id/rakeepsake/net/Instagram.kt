@@ -100,6 +100,15 @@ object InstagramResolver {
     internal fun parsePostEmbedHtml(html: String, shortcode: String): ResolvedMedia? =
         SharedInstagramResolver.parsePostEmbedHtml(html, shortcode)
 
+    internal fun parseGooglebotShortcodeHtml(html: String, shortcode: String): ResolvedMedia? =
+        SharedInstagramResolver.parseGooglebotShortcodeHtml(html, shortcode)
+
+    suspend fun verifySession(sessionCookie: String?): id.rakeepsake.shared.net.InstagramSessionStatus =
+        SharedInstagramResolver.verifySession(sessionCookie)
+
+    suspend fun lastSessionAuthWarning(sessionCookie: String?): String? =
+        SharedInstagramResolver.lastSessionAuthWarning(sessionCookie)
+
     internal fun parseLiveFromReelsMedia(body: String, expectedHandle: String, userId: String): LiveStatus? =
         SharedInstagramResolver.parseLiveFromReelsMedia(body, expectedHandle, userId)
 

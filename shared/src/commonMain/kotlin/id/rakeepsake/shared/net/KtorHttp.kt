@@ -29,6 +29,7 @@ data class HttpRawResponse(
     val body: String,
     val finalUrl: String,
     val setCookies: List<String>,
+    val location: String = "",
 ) {
     val isSuccessful: Boolean get() = statusCode in 200..299
 }
@@ -41,6 +42,10 @@ object KtorHttp {
     const val UA_EMBED = "Mozilla/5.0"
     const val UA_MOBILE =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
+    const val UA_GOOGLEBOT =
+        "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
+    const val UA_GOOGLEBOT_MOBILE =
+        "Mozilla/5.0 (Linux; Android 6.0.1; Nexus 5X Build/MMB29P) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 
     val client: HttpClient by lazy { createPlatformHttpClient(followRedirects = true) }
     private val noRedirectClient: HttpClient by lazy { createPlatformHttpClient(followRedirects = false) }
@@ -101,6 +106,7 @@ object KtorHttp {
             body = resp.bodyAsText(),
             finalUrl = resp.request.url.toString(),
             setCookies = resp.headers.getAll(HttpHeaders.SetCookie).orEmpty(),
+            location = resp.headers[HttpHeaders.Location].orEmpty(),
         )
     }
 
@@ -230,6 +236,7 @@ object KtorHttp {
             body = resp.bodyAsText(),
             finalUrl = resp.request.url.toString(),
             setCookies = resp.headers.getAll(HttpHeaders.SetCookie).orEmpty(),
+            location = resp.headers[HttpHeaders.Location].orEmpty(),
         )
     }
 }

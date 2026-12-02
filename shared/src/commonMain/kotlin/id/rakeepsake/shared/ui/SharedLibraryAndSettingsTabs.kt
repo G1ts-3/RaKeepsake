@@ -543,9 +543,18 @@ fun SharedSettingsTab(controller: SharedAppController) {
                             value = settings.instagramSession,
                             onSave = { v ->
                                 controller.updateSettings { it.copy(instagramSession = v) }
-                                controller.showBanner(if (v.isBlank()) "Session ID Instagram dikosongkan." else "Session ID Instagram disimpan.")
+                                if (v.isBlank()) {
+                                    controller.showBanner("Session ID Instagram dikosongkan.")
+                                } else {
+                                    controller.verifyInstagramSession(v)
+                                }
                             },
                         )
+                        if (settings.instagramSession.isNotBlank()) {
+                            OutlinedButton(onClick = { controller.verifyInstagramSession() }) {
+                                Text("Tes Session IG")
+                            }
+                        }
                     }
                 }
             }

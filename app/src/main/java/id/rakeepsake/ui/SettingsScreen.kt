@@ -1,5 +1,6 @@
 package id.rakeepsake.ui
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
@@ -7,6 +8,10 @@ import android.net.Uri
 import android.os.PowerManager
 import android.provider.Settings
 import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -18,6 +23,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -31,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -71,6 +78,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
@@ -80,7 +90,11 @@ import id.rakeepsake.cloud.ui.CloudSettingsSection
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.data.ScheduleWindow
 import id.rakeepsake.monitor.LiveMonitorService
+import id.rakeepsake.monitor.LiveStateHolder
 import id.rakeepsake.net.AppUpdater
+import id.rakeepsake.net.Http
+import id.rakeepsake.net.InstagramResolver
+import id.rakeepsake.shared.net.InstagramSessionStatus
 import id.rakeepsake.util.Humanizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
@@ -139,6 +153,10 @@ fun SettingsScreen(
     val instagramSession = settings.instagramSession
     var instagramSessionField by remember(instagramSession) { mutableStateOf(instagramSession) }
     var revealInstagramSession by remember { mutableStateOf(false) }
+    val igSessionWarning by LiveStateHolder.igSessionWarning.collectAsState()
+    var igSessionStatus by remember { mutableStateOf<InstagramSessionStatus?>(null) }
+    var igChecking by remember { mutableStateOf(false) }
+    var showIgLoginDialog by remember { mutableStateOf(false) }
 
     val relayUrl = settings.relayUrl
     var relayField by remember(relayUrl) { mutableStateOf(relayUrl) }
@@ -823,29 +841,107 @@ fun SettingsScreen(
 
                     SecretField(
                         value = instagramSessionField,
-                        onValueChange = { instagramSessionField = it },
+                        onValueChange = {
+                            instagramSessionField = it
+                            igSessionStatus = null
+                        },
                         label = "Instagram Session ID",
-                        placeholder = "Isi cookie sessionid...",
+                        placeholder = "Isi cookie sessionid atau Login IG...",
                         revealed = revealInstagramSession,
                         onToggleReveal = { revealInstagramSession = !revealInstagramSession },
                         onInfoClick = {
                             infoPopup = "Apa itu Session ID Instagram?" to
-                                "Cookie sesi akun Instagram (`sessionid` atau string cookie lengkap `sessionid=...; ds_user_id=...; csrftoken=...`) dipakai agar aplikasi bisa mengunduh Story, merekam Live, dan mengambil postingan akun privat yang sudah Anda follow dan disetujui (acc). Ambil nilai cookie dari instagram.com di browser, kosongkan jika tidak dipakai, dan jaga kerahasiaannya seperti kata sandi."
+                                "Cookie sesi akun Instagram (`sessionid` atau string cookie lengkap) dipakai agar aplikasi bisa mengunduh Story, merekam Live, dan mengambil postingan akun privat yang sudah Anda follow dan disetujui (acc). Gunakan tombol Login Instagram agar lebih praktis atau tempel nilai cookie dari instagram.com, dan jaga kerahasiaannya seperti kata sandi."
                         },
                     )
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch { container.settings.setInstagramSession(instagramSessionField) }
-                            val msg = if (instagramSessionField.isBlank()) {
-                                "Session ID Instagram dikosongkan"
-                            } else {
-                                "Session ID Instagram disimpan dengan aman"
-                            }
-                            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-                        },
-                        modifier = Modifier.heightIn(min = 48.dp),
+                    val activeIgBanner = igSessionWarning ?: igSessionStatus?.takeIf { !it.valid }?.message
+                    if (activeIgBanner != null && instagramSessionField.isNotBlank()) {
+                        Surface(
+                            color = Ra.colors.danger.copy(alpha = 0.14f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.55f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                activeIgBanner,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Ra.colors.danger,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    } else if (igSessionStatus?.valid == true) {
+                        Surface(
+                            color = Ra.colors.live.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, Ra.colors.live.copy(alpha = 0.5f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                igSessionStatus!!.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Ra.colors.live,
+                                modifier = Modifier.padding(10.dp),
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Text("Simpan Session Instagram", color = Ra.colors.sun)
+                        Button(
+                            onClick = { showIgLoginDialog = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Text("Login Instagram", maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        OutlinedButton(
+                            enabled = !igChecking,
+                            onClick = {
+                                val raw = instagramSessionField.trim()
+                                scope.launch {
+                                    container.settings.setInstagramSession(raw)
+                                    if (raw.isBlank()) {
+                                        igSessionStatus = null
+                                        Toast.makeText(context, "Session ID Instagram dikosongkan", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        igChecking = true
+                                        val res = withContext(Dispatchers.IO) { InstagramResolver.verifySession(raw) }
+                                        igSessionStatus = res
+                                        LiveStateHolder.setIgSessionWarning(if (res.valid) null else res.message)
+                                        igChecking = false
+                                        Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Text(
+                                if (instagramSessionField.isBlank()) "Kosongkan" else if (igChecking) "Menguji…" else "Simpan & Tes",
+                                color = Ra.colors.sun,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        enabled = !igChecking && instagramSessionField.isNotBlank(),
+                        onClick = {
+                            val raw = instagramSessionField.trim()
+                            scope.launch {
+                                igChecking = true
+                                val res = withContext(Dispatchers.IO) { InstagramResolver.verifySession(raw) }
+                                igSessionStatus = res
+                                LiveStateHolder.setIgSessionWarning(if (res.valid) null else res.message)
+                                igChecking = false
+                                Toast.makeText(context, res.message, Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text(if (igChecking) "Memeriksa Session IG…" else "Tes Session Sekarang", color = Ra.colors.textSecondary)
                     }
 
                     Row(
@@ -1080,6 +1176,26 @@ fun SettingsScreen(
                 showRetentionDialog = false
             },
             onDismiss = { showRetentionDialog = false },
+        )
+    }
+
+    if (showIgLoginDialog) {
+        InstagramLoginWebViewDialog(
+            resetCookiesOnOpen = igSessionWarning != null || igSessionStatus?.expired == true,
+            onSessionCaptured = { capturedCookie ->
+                showIgLoginDialog = false
+                instagramSessionField = capturedCookie
+                scope.launch {
+                    container.settings.setInstagramSession(capturedCookie)
+                    igChecking = true
+                    val res = withContext(Dispatchers.IO) { InstagramResolver.verifySession(capturedCookie) }
+                    igSessionStatus = res
+                    LiveStateHolder.setIgSessionWarning(if (res.valid) null else res.message)
+                    igChecking = false
+                    Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                }
+            },
+            onDismiss = { showIgLoginDialog = false },
         )
     }
 }
@@ -1410,6 +1526,153 @@ private fun AppUpdateDialog(
             }
         },
     )
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+private fun InstagramLoginWebViewDialog(
+    resetCookiesOnOpen: Boolean,
+    onSessionCaptured: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var statusText by remember { mutableStateOf("Masuk ke akun Instagram Anda di bawah ini…") }
+    var sessionReady by remember { mutableStateOf<String?>(null) }
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+
+    fun collectInstagramCookie(): String? {
+        val cm = CookieManager.getInstance()
+        runCatching { cm.flush() }
+        val c1 = cm.getCookie("https://www.instagram.com/").orEmpty()
+        val c2 = cm.getCookie("https://instagram.com/").orEmpty()
+        val merged = Http.mergeCookies(c2, c1)
+        val parsed = InstagramResolver.parseSession(merged) ?: return null
+        return if (parsed.sessionId.isNotBlank()) parsed.cookieHeader() else null
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            color = Ra.colors.surfaceAlt,
+            shape = RoundedCornerShape(18.dp),
+            modifier = Modifier.fillMaxWidth(0.95f).fillMaxHeight(0.88f),
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Login Instagram", style = MaterialTheme.typography.titleMedium, color = Ra.colors.sun)
+                        Text(
+                            statusText,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (sessionReady != null) Ra.colors.live else Ra.colors.textMuted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(
+                        onClick = {
+                            val cm = CookieManager.getInstance()
+                            cm.removeAllCookies {
+                                cm.flush()
+                                sessionReady = null
+                                statusText = "Cookie dibersihkan. Silakan masuk kembali."
+                                webViewRef?.loadUrl("https://www.instagram.com/accounts/login/")
+                            }
+                        },
+                    ) {
+                        Text("Reset", color = Ra.colors.textSecondary)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Filled.Close, "Tutup", tint = Ra.colors.textMuted)
+                    }
+                }
+                HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
+                Box(Modifier.weight(1f).fillMaxWidth()) {
+                    AndroidView(
+                        modifier = Modifier.fillMaxSize(),
+                        factory = { ctx ->
+                            val cm = CookieManager.getInstance()
+                            cm.setAcceptCookie(true)
+                            if (resetCookiesOnOpen) {
+                                runCatching {
+                                    cm.removeAllCookies(null)
+                                    cm.flush()
+                                }
+                            }
+                            WebView(ctx).apply {
+                                webViewRef = this
+                                cm.setAcceptThirdPartyCookies(this, true)
+                                settings.javaScriptEnabled = true
+                                settings.domStorageEnabled = true
+                                settings.useWideViewPort = true
+                                settings.loadWithOverviewMode = true
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                                        val u = request?.url?.toString().orEmpty()
+                                        if (u.startsWith("intent://", true) || u.startsWith("instagram://", true)) return true
+                                        return false
+                                    }
+
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        val captured = collectInstagramCookie()
+                                        if (captured != null) {
+                                            sessionReady = captured
+                                            val curUrl = url.orEmpty().lowercase()
+                                            val outsideAuthFlow = !curUrl.contains("/accounts/login") &&
+                                                !curUrl.contains("/challenge") &&
+                                                !curUrl.contains("/two_factor") &&
+                                                !curUrl.contains("/accounts/onetap")
+                                            if (outsideAuthFlow) {
+                                                statusText = "Login berhasil! Menyimpan sesi…"
+                                                onSessionCaptured(captured)
+                                            } else {
+                                                statusText = "Sesi terdeteksi — ketuk Gunakan Sesi jika halaman belum berpindah."
+                                            }
+                                        }
+                                    }
+                                }
+                                loadUrl("https://www.instagram.com/accounts/login/")
+                            }
+                        },
+                    )
+                }
+                HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
+                Row(
+                    Modifier.fillMaxWidth().padding(12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    TextButton(onClick = onDismiss) {
+                        Text("Batal", color = Ra.colors.textMuted)
+                    }
+                    Spacer(Modifier.weight(1f))
+                    Button(
+                        onClick = {
+                            val captured = sessionReady ?: collectInstagramCookie()
+                            if (captured != null) {
+                                onSessionCaptured(captured)
+                            } else {
+                                Toast.makeText(
+                                    webViewRef?.context ?: return@Button,
+                                    "Selesaikan login Instagram terlebih dahulu hingga beranda terbuka.",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        },
+                        colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.heightIn(min = 44.dp),
+                    ) {
+                        Text("Gunakan Sesi")
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

@@ -17,6 +17,9 @@ class RaApp : Application(), ImageLoaderFactory {
         super.onCreate()
         container = AppContainer(this)
         Notifier.ensureChannels(this)
+        id.rakeepsake.shared.net.SharedInstagramResolver.diagLogger = { msg ->
+            android.util.Log.d("RaIg", msg)
+        }
     }
 
     override fun newImageLoader(): ImageLoader =
