@@ -1,10 +1,10 @@
 <div align="center">
 
-<img src="assets/hero.svg" alt="RaKeepsake — keep your precious moments" width="100%">
+<img src="assets/hero.gif" alt="RaKeepsake — keep your precious moments" width="100%">
 
 <br>
 
-<a href="https://github.com/G1ts-3/RaKeepsake/releases/latest"><img src="assets/download.svg" alt="Unduh RaKeepsake" width="420"></a>
+<a href="https://github.com/G1ts-3/RaKeepsake/releases/latest"><img src="assets/download.gif" alt="Unduh RaKeepsake" width="420"></a>
 
 ![Android](https://img.shields.io/badge/ANDROID-8.0%2B-FFC85A?style=flat-square&labelColor=18120F)
 ![iOS](https://img.shields.io/badge/iOS-15.0%2B%20IPA%20(KMP)-6FD6C2?style=flat-square&labelColor=18120F)
@@ -31,7 +31,7 @@ RaKeepsake adalah aplikasi untuk menyimpan momen yang kamu suka dari platform si
 
 Tambahkan akun sekali (atau pilih cepat dari roster **member JKT48**), lalu biarkan aplikasi bekerja. Begitu akun mulai live, RaKeepsake merekamnya otomatis menjadi berkas **MP4** utuh. Begitu ada postingan, foto, Reels, atau story baru, RaKeepsake mengunduhnya otomatis dan dapat langsung dicadangkan ke Google Drive.
 
-<img src="assets/flow.svg" alt="Alur kerja: platform → RaKeepsake → pustaka" width="100%">
+<img src="assets/flow.gif" alt="Alur kerja: platform → RaKeepsake → pustaka" width="100%">
 
 <img src="assets/divider.svg" alt="" width="100%">
 
