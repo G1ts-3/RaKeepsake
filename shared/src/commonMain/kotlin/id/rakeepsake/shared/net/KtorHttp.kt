@@ -42,6 +42,8 @@ object KtorHttp {
     const val UA_EMBED = "Mozilla/5.0"
     const val UA_MOBILE =
         "Mozilla/5.0 (iPhone; CPU iPhone OS 16_6 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.6 Mobile/15E148 Safari/604.1"
+    const val UA_ANDROID_CHROME =
+        "Mozilla/5.0 (Linux; Android 12; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36"
     const val UA_GOOGLEBOT =
         "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
     const val UA_GOOGLEBOT_MOBILE =
@@ -53,7 +55,7 @@ object KtorHttp {
     fun parseCookiePairs(cookieHeader: String): LinkedHashMap<String, String> {
         val map = LinkedHashMap<String, String>()
         if (cookieHeader.isBlank()) return map
-        for (part in cookieHeader.split(';')) {
+        for (part in cookieHeader.split(';', '\n', '\r')) {
             val trimmed = part.trim()
             val eq = trimmed.indexOf('=')
             if (eq > 0) {
@@ -222,8 +224,10 @@ object KtorHttp {
         body: String,
         headers: Map<String, String> = emptyMap(),
         reqContentType: ContentType = ContentType.Application.Json,
+        followRedirects: Boolean = true,
     ): HttpRawResponse {
-        val resp = client.post(url) {
+        val c = if (followRedirects) client else noRedirectClient
+        val resp = c.post(url) {
             if (!headers.containsKey("User-Agent")) header("User-Agent", UA_WEB)
             headers.forEach { (k, v) -> header(k, v) }
             if (body.isNotEmpty()) {

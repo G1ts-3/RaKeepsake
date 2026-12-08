@@ -542,17 +542,29 @@ fun SharedSettingsTab(controller: SharedAppController) {
                             helper = "Untuk Post/Carousel/Reels/Story & Live akun Instagram privat yang sudah Anda follow dan ACC.",
                             value = settings.instagramSession,
                             onSave = { v ->
-                                controller.updateSettings { it.copy(instagramSession = v) }
-                                if (v.isBlank()) {
+                                val clean = id.rakeepsake.shared.net.SharedInstagramResolver.normalizeSessionInput(v)
+                                controller.updateSettings { it.copy(instagramSession = clean) }
+                                if (clean.isBlank()) {
                                     controller.showBanner("Session ID Instagram dikosongkan.")
                                 } else {
-                                    controller.verifyInstagramSession(v)
+                                    controller.verifyInstagramSession(clean)
                                 }
                             },
                         )
-                        if (settings.instagramSession.isNotBlank()) {
-                            OutlinedButton(onClick = { controller.verifyInstagramSession() }) {
-                                Text("Tes Session IG")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(
+                                onClick = {
+                                    controller.showBanner(
+                                        "Login WebView belum didukung di iOS. Masuk ke instagram.com lewat Safari, salin cookie sessionid, tempel di atas lalu tekan Tes Session IG.",
+                                    )
+                                },
+                            ) {
+                                Text("Login Instagram")
+                            }
+                            if (settings.instagramSession.isNotBlank()) {
+                                OutlinedButton(onClick = { controller.verifyInstagramSession() }) {
+                                    Text("Tes Session IG")
+                                }
                             }
                         }
                     }

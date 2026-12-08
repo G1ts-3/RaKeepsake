@@ -4,6 +4,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.ServiceCompat
@@ -22,6 +23,7 @@ import id.rakeepsake.data.ScheduleWindow
 import id.rakeepsake.util.Storage
 import id.rakeepsake.work.Notifier
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -48,13 +50,24 @@ class LiveMonitorService : LifecycleService() {
 
     private val tickMutex = Mutex()
     private val active = ConcurrentHashMap<Long, ActiveRec>()
+    private val pendingResume = ConcurrentHashMap<Long, PendingResume>()
     private val seen = ConcurrentHashMap<String, Long>() // key -> waktu live terakhir berakhir
     private var settingsSnap: id.rakeepsake.data.SettingsStore.Snapshot? = null
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var wakeUntil: Long = 0
     private var lastPostCheckAt: Long = 0
+    private var recoveryJob: Job? = null
+    @Volatile private var lastNotifText: String? = null
     private val lastStreamUrls = ConcurrentHashMap<Long, String>()
     private val notifiedLive = ConcurrentHashMap.newKeySet<Long>()
+
+    data class PendingResume(
+        val meta: ActiveRecordingMeta,
+        val file: File,
+        val audioFile: File? = null,
+        val detectedAt: Long = System.currentTimeMillis(),
+    )
 
     data class ActiveRec(
         val recordingId: Long,
@@ -70,23 +83,31 @@ class LiveMonitorService : LifecycleService() {
 
     override fun onCreate() {
         super.onCreate()
+        running = true
         Notifier.ensureChannels(this)
+        startInForeground()
         acquireWake()
-        recoverUnfinishedRecordings()
+        recoveryJob = lifecycleScope.launch(Dispatchers.IO) { recoverUnfinishedRecordings() }
         lifecycleScope.launch(Dispatchers.Default) { loop() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
+        startInForeground()
         val settings = (application as RaApp).container.settings
         lifecycleScope.launch {
             settingsSnap = settings.snapshot()
-            startInForeground()
+            if (settingsSnap?.monitorWanted == true) {
+                MonitorSurvivalHelper.scheduleWatchdog(this@LiveMonitorService)
+                MonitorSurvivalHelper.scheduleAlarmRevive(this@LiveMonitorService, 3 * 60_000L)
+            }
         }
         when (intent?.action) {
             ACTION_STOP -> {
                 stopAllRecorders()
                 lifecycleScope.launch {
+                    MonitorSurvivalHelper.cancelWatchdog(this@LiveMonitorService)
+                    finalizeAllPendingResumes()
                     settings.setMonitorWanted(false)
                     stopSelf()
                 }
@@ -98,6 +119,11 @@ class LiveMonitorService : LifecycleService() {
                     if (activeRec != null) {
                         android.util.Log.i("LiveMonitorService", "Permintaan stop rekaman manual untuk @${activeRec.account.handle}")
                         activeRec.recorder.requestStop()
+                    }
+                    pendingResume.remove(accountId)?.let { pr ->
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            finalizeRecoveredFile(pr.meta, pr.file, pr.audioFile)
+                        }
                     }
                 }
             }
@@ -112,6 +138,14 @@ class LiveMonitorService : LifecycleService() {
         return START_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        val wanted = settingsSnap?.monitorWanted ?: true
+        if (wanted) {
+            MonitorSurvivalHelper.scheduleAlarmRevive(applicationContext, 3_000L)
+        }
+    }
+
     private fun startInForeground() {
         val notif = monitorNotification()
         if (android.os.Build.VERSION.SDK_INT >= 29) {
@@ -121,15 +155,18 @@ class LiveMonitorService : LifecycleService() {
         }
     }
 
-    private fun monitorNotification(): android.app.Notification {
+    private fun buildNotificationText(): String {
         val n = active.size
         val now = LiveStateHolder.liveNow.size
         val totalBytes = LiveStateHolder.recording.values.sumOf { it.sizeBytes }
-        val text = when {
+        return when {
             n > 0 -> "Merekam $n live · ${formatSize(totalBytes)} — ketuk untuk membuka"
             now > 0 -> "$now live berlangsung — dipantau"
             else -> "Pemantau aktif — mencari live"
         }
+    }
+
+    private fun monitorNotification(text: String = buildNotificationText()): android.app.Notification {
         val open = Intent(this, id.rakeepsake.MainActivity::class.java)
         return NotificationCompat.Builder(this, Notifier.CH_MONITOR)
             .setSmallIcon(android.R.drawable.stat_notify_sync)
@@ -154,8 +191,11 @@ class LiveMonitorService : LifecycleService() {
     }
 
     private fun refreshNotification() {
+        val text = buildNotificationText()
+        if (text == lastNotifText) return
+        lastNotifText = text
         val nm = getSystemService(Context.NOTIFICATION_SERVICE) as android.app.NotificationManager
-        nm.notify(Notifier.ID_MONITOR, monitorNotification())
+        nm.notify(Notifier.ID_MONITOR, monitorNotification(text))
     }
 
     // ---------- loop utama ----------
@@ -168,9 +208,12 @@ class LiveMonitorService : LifecycleService() {
                 settingsSnap = container.settings.snapshot()
                 val s = settingsSnap ?: continue
                 if (!s.monitorWanted) {
+                    MonitorSurvivalHelper.cancelWatchdog(this@LiveMonitorService)
+                    finalizeAllPendingResumes()
                     stopSelf()
                     return
                 }
+                MonitorSurvivalHelper.scheduleAlarmRevive(this@LiveMonitorService, 3 * 60_000L)
                 tick()
                 val intervalSec = maxOf(s.pollSeconds, 20)
                 LiveStateHolder.nextCheckAt = System.currentTimeMillis() + intervalSec * 1000
@@ -185,6 +228,7 @@ class LiveMonitorService : LifecycleService() {
     private suspend fun tick() = withContext(Dispatchers.IO) {
         if (!tickMutex.tryLock()) return@withContext
         try {
+            runCatching { recoveryJob?.join() }
             val container = (application as RaApp).container
             val accounts = container.db.accounts().allOnce()
             val now = System.currentTimeMillis()
@@ -199,6 +243,17 @@ class LiveMonitorService : LifecycleService() {
             val allAccountIds = accounts.map { it.id }.toSet()
             LiveStateHolder.liveNow.keys.retainAll(allAccountIds)
             LiveStateHolder.recording.keys.retainAll(allAccountIds)
+            // Selesaikan pendingResume yang akunnya dihapus atau melewati batas tunggu atau di luar jadwal
+            for (accId in pendingResume.keys.toList()) {
+                val pr = pendingResume[accId] ?: continue
+                val acc = accounts.firstOrNull { it.id == accId }
+                val expired = (now - pr.detectedAt) >= RecordingContinuity.RESUME_WINDOW_MS
+                val disallowed = acc == null || !acc.recordLive || acc.notifyOnly || !(s?.autoRecord ?: true) || !inSchedule
+                if (expired || disallowed) {
+                    pendingResume.remove(accId)
+                    finalizeRecoveredFile(pr.meta, pr.file, pr.audioFile)
+                }
+            }
 
             // Pantau postingan & story baru dari akun yang dipantau (tiap ~1 menit di latar belakang secara asinkron tanpa memblokir pemantau live)
             if (now - lastPostCheckAt >= 60_000L) {
@@ -288,6 +343,10 @@ class LiveMonitorService : LifecycleService() {
                 } else if (!status.rateLimited) {
                     LiveStateHolder.liveNow.remove(account.id)
                     notifiedLive.remove(account.id)
+                    pendingResume.remove(account.id)?.let { pr ->
+                        android.util.Log.i("LiveMonitorService", "@${account.handle} sudah offline; menyelesaikan rekaman tertunda ${pr.file.name}")
+                        finalizeRecoveredFile(pr.meta, pr.file, pr.audioFile)
+                    }
                 }
             }
             refreshNotification()
@@ -358,58 +417,119 @@ class LiveMonitorService : LifecycleService() {
         val container = (application as RaApp).container
         val minFreeBytes = (settingsSnap?.minFreeMb ?: 500) * 1024L * 1024L
         val recDir = File(getExternalFilesDir(null), "rec").apply { mkdirs() }
-        val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
-        val baseName = "${Storage.sanitize(account.handle)}_${ts}"
         val initialStream = status.streamUrl.orEmpty()
         val isDash = initialStream.contains(".mpd", ignoreCase = true) ||
             (account.platform == Platform.INSTAGRAM.name && !initialStream.contains(".m3u8", ignoreCase = true) && initialStream.isNotBlank())
-        val file = File(recDir, if (isDash) "${baseName}_vid.mp4" else "${baseName}.bin")
-        val audioFile = if (isDash) File(recDir, "${baseName}_aud.mp4") else null
-        val recStartedAt = System.currentTimeMillis()
+
+        val candidateResume = pendingResume.remove(account.id)
+        val canResumeExisting = candidateResume != null &&
+            candidateResume.meta.isDash == isDash &&
+            candidateResume.file.exists() &&
+            (!isDash || (candidateResume.audioFile != null && candidateResume.audioFile.exists()))
+
+        val ts = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+        val baseName = "${Storage.sanitize(account.handle)}_${ts}"
+        val file: File
+        val audioFile: File?
+        val recStartedAt: Long
+        var existingRowId: Long
+        var existingBytes = 0L
+
+        if (canResumeExisting) {
+            file = candidateResume.file
+            audioFile = candidateResume.audioFile
+            recStartedAt = candidateResume.meta.startedAt.takeIf { it > 0L } ?: System.currentTimeMillis()
+            existingRowId = candidateResume.meta.recRowId
+            existingBytes = file.length() + (audioFile?.length() ?: 0L)
+            android.util.Log.i("LiveMonitorService", "Menyambung rekaman sebelumnya @${account.handle} ke berkas yang sama: ${file.name} (${existingBytes} B)")
+        } else {
+            if (candidateResume != null) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    finalizeRecoveredFile(candidateResume.meta, candidateResume.file, candidateResume.audioFile)
+                }
+            }
+            file = File(recDir, if (isDash) "${baseName}_vid.mp4" else "${baseName}.bin")
+            audioFile = if (isDash) File(recDir, "${baseName}_aud.mp4") else null
+            recStartedAt = System.currentTimeMillis()
+            existingRowId = 0L
+        }
+
         val displayTitle = account.displayName.ifBlank { "@${account.handle}" }
 
         LiveStateHolder.recording[account.id] = LiveStateHolder.RecState(
-            account.id, account.handle, account.platform, recStartedAt, 0L,
+            account.id, account.handle, account.platform, recStartedAt, existingBytes,
         )
         Notifier.notify(
             this, Notifier.CH_RECORD,
             Notifier.ID_RECORD_BASE + (account.id % 50).toInt(),
-            "$displayTitle lagi live! Merekam sekarang…",
+            if (canResumeExisting) "$displayTitle melanjutkan rekaman…" else "$displayTitle lagi live! Merekam sekarang…",
             status.title?.takeIf { it.isNotBlank() } ?: "Disimpan otomatis ke Pustaka (${account.platform})",
             openTab = 2,
         )
 
         lifecycleScope.launch(Dispatchers.IO) {
-            val recRowId = container.db.recordings().insert(
-                Recording(
+            val recRowId = if (existingRowId > 0L && container.db.recordings().byId(existingRowId) != null) {
+                existingRowId
+            } else {
+                container.db.recordings().insert(
+                    Recording(
+                        accountId = account.id,
+                        platform = account.platform,
+                        handle = account.handle,
+                        startedAt = recStartedAt,
+                    ),
+                )
+            }
+            RecordingContinuity.writeMeta(
+                file,
+                ActiveRecordingMeta(
                     accountId = account.id,
+                    recRowId = recRowId,
                     platform = account.platform,
                     handle = account.handle,
+                    displayName = displayTitle,
                     startedAt = recStartedAt,
+                    fileName = file.name,
+                    audioFileName = audioFile?.name,
+                    isDash = isDash,
                 ),
             )
+
             var lastDbProgressAt = 0L
             var initialUrlConsumed = false
-            val provider: suspend () -> String? = {
-                if (!initialUrlConsumed && !status.streamUrl.isNullOrBlank()) {
+            suspend fun resolveUrl(forceFresh: Boolean): String? {
+                if (!forceFresh && !initialUrlConsumed && !status.streamUrl.isNullOrBlank()) {
                     initialUrlConsumed = true
-                    status.streamUrl
-                } else {
-                    try {
-                        val st = withTimeoutOrNull(15_000L) { checkLive(account) }
-                        if (st == null || (!st.live && st.rateLimited)) {
+                    return status.streamUrl
+                }
+                initialUrlConsumed = true
+                return try {
+                    val st = withTimeoutOrNull(15_000L) { checkLive(account) }
+                    when {
+                        st == null || (!st.live && st.rateLimited) ->
                             lastStreamUrls[account.id] ?: status.streamUrl
-                        } else if (!st.live) {
+                        !st.live -> {
                             android.util.Log.i("LiveMonitorService", "urlProvider: @${account.handle} terdeteksi offline.")
                             null
-                        } else {
-                            st.streamUrl ?: lastStreamUrls[account.id] ?: status.streamUrl
                         }
-                    } catch (_: Throwable) {
-                        lastStreamUrls[account.id] ?: status.streamUrl
+                        else -> {
+                            val fresh = st.streamUrl
+                            if (!fresh.isNullOrBlank()) {
+                                lastStreamUrls[account.id] = fresh
+                                fresh
+                            } else {
+                                lastStreamUrls[account.id] ?: status.streamUrl
+                            }
+                        }
                     }
+                } catch (_: Throwable) {
+                    lastStreamUrls[account.id] ?: status.streamUrl
                 }
             }
+
+            val provider: suspend () -> String? = { resolveUrl(forceFresh = false) }
+            val freshProvider: suspend () -> String? = { resolveUrl(forceFresh = true) }
+
             val progressCallback: (Long) -> Unit = { bytes ->
                 LiveStateHolder.recording[account.id] = LiveStateHolder.RecState(
                     account.id, account.handle, account.platform,
@@ -441,10 +561,11 @@ class LiveMonitorService : LifecycleService() {
                     outputFile = file,
                     minFreeBytes = minFreeBytes,
                     onProgress = progressCallback,
+                    freshUrlProvider = freshProvider,
                 )
             }
             val thread = Thread {
-                android.util.Log.i("LiveMonitorService", "Thread rekam dimulai: rec-${account.handle} (dash=$isDash)")
+                android.util.Log.i("LiveMonitorService", "Thread rekam dimulai: rec-${account.handle} (dash=$isDash resume=$canResumeExisting)")
                 recorder.run()
                 finalizeRecording(recRowId, account, file, audioFile, recorder, recStartedAt)
             }
@@ -453,7 +574,7 @@ class LiveMonitorService : LifecycleService() {
             active[account.id] = ActiveRec(recRowId, thread, recorder, file, audioFile, account, recStartedAt)
             status.streamUrl?.let { lastStreamUrls[account.id] = it }
             LiveStateHolder.recording[account.id] = LiveStateHolder.RecState(
-                account.id, account.handle, account.platform, recStartedAt, 0L,
+                account.id, account.handle, account.platform, recStartedAt, existingBytes,
             )
             refreshNotification()
         }
@@ -561,10 +682,12 @@ class LiveMonitorService : LifecycleService() {
             LiveStateHolder.recording.remove(account.id)
             LiveStateHolder.liveNow.remove(account.id)
             seen.remove("${account.platform}:${account.handle}")
-            Storage.cleanupTempRaw(
-                this@LiveMonitorService,
-                active.values.flatMap { listOfNotNull(it.file.name, it.audioFile?.name) }.toSet(),
-            )
+            RecordingContinuity.deleteMeta(file)
+            val protectedNames = (
+                active.values.flatMap { listOfNotNull(it.file.name, it.audioFile?.name, RecordingContinuity.metaFileFor(it.file).name) } +
+                    pendingResume.values.flatMap { listOfNotNull(it.file.name, it.audioFile?.name, RecordingContinuity.metaFileFor(it.file).name) }
+                ).toSet()
+            Storage.cleanupTempRaw(this@LiveMonitorService, protectedNames)
             refreshNotification()
             publishedUri?.let { uri ->
                 lifecycleScope.launch(Dispatchers.IO) {
@@ -578,51 +701,164 @@ class LiveMonitorService : LifecycleService() {
         }
     }
 
-    private fun recoverUnfinishedRecordings() {
-        lifecycleScope.launch(Dispatchers.IO) {
-            try {
-                val recDir = File(getExternalFilesDir(null), "rec")
-                if (!recDir.exists()) return@launch
-                val files = recDir.listFiles() ?: return@launch
-                for (file in files) {
-                    if (!file.isFile || file.length() < 100_000L || file.name.endsWith("_aud.mp4")) continue
-                    val handle = file.nameWithoutExtension.removeSuffix("_vid").substringBefore('_')
-                    android.util.Log.i("LiveMonitorService", "Memulihkan rekaman yang tersisa: ${file.name} (${file.length()} bytes)")
-                    val (targetFile, ext) = remuxRecordingFile(file, sniffExt(file))
-                    val fileSize = targetFile.length()
-                    val displayName = Storage.resolveUniqueFileName(
-                        context = this@LiveMonitorService,
-                        platform = "TIKTOK",
-                        type = "live",
-                        handle = handle,
-                        timestampMs = targetFile.lastModified(),
-                        ext = ext,
-                    )
-                    val relativeDir = "${Storage.APP_DIR}/${Storage.REC_DIR}/TIKTOK/${Storage.sanitize(handle)}"
-                    val mime = Storage.mimeFor(ext)
-                    val uri = Storage.publish(this@LiveMonitorService, targetFile, relativeDir, displayName, mime)
-                    targetFile.delete()
-                    if (uri != null) {
-                        runCatching { CloudUploadScheduler.enqueueIfAuto(this@LiveMonitorService, uri, displayName, mime) }
-                    }
-                    val container = (application as RaApp).container
-                    container.db.recordings().insert(
-                        Recording(
-                            accountId = 0,
-                            platform = "TIKTOK",
-                            handle = handle,
-                            startedAt = file.lastModified() - 60_000L,
-                            endedAt = System.currentTimeMillis(),
-                            filePath = uri?.toString() ?: displayName,
-                            sizeBytes = fileSize,
-                            status = "DONE",
-                        )
-                    )
-                    android.util.Log.i("LiveMonitorService", "Rekaman tersisa @$handle berhasil dipulihkan ke pustaka: $uri ($fileSize bytes)")
+    private suspend fun recoverUnfinishedRecordings() {
+        try {
+            val recDir = File(getExternalFilesDir(null), "rec")
+            if (!recDir.exists()) return
+            val files = recDir.listFiles() ?: return
+            val rawStems = files
+                .filter { it.isFile && (it.name.endsWith(".bin") || it.name.endsWith("_vid.mp4")) }
+                .mapTo(mutableSetOf()) { it.nameWithoutExtension.removeSuffix("_vid") }
+            val container = (application as RaApp).container
+            val accounts = container.db.accounts().allOnce()
+            val wanted = runCatching { container.settings.monitorWanted.first() }.getOrDefault(false)
+            val nowMs = System.currentTimeMillis()
+
+            for (file in files) {
+                if (!file.isFile || file.name.endsWith(RecordingContinuity.META_SUFFIX) || file.name.endsWith("_aud.mp4")) continue
+                if (file.name.endsWith(".mp4") && !file.name.endsWith("_vid.mp4") && file.nameWithoutExtension in rawStems) {
+                    file.delete()
+                    continue
                 }
-            } catch (t: Throwable) {
-                android.util.Log.w("LiveMonitorService", "Pemulihan rekaman tersisa gagal: ${t.message}")
+                val meta = RecordingContinuity.readMeta(file)
+                val candHandle = meta?.handle?.takeIf { it.isNotBlank() }
+                    ?: RecordingContinuity.parseHandleFallback(file.name)
+                val matchedAccount = accounts.firstOrNull {
+                    (meta != null && meta.accountId > 0L && it.id == meta.accountId) ||
+                        it.handle.equals(candHandle, ignoreCase = true)
+                }
+                val resolvedPlatform = meta?.platform?.takeIf { it.isNotBlank() }
+                    ?: matchedAccount?.platform
+                    ?: "TIKTOK"
+                val resolvedHandle = meta?.handle?.takeIf { it.isNotBlank() }
+                    ?: matchedAccount?.handle
+                    ?: candHandle
+                val resolvedDisplay = meta?.displayName?.takeIf { it.isNotBlank() }
+                    ?: matchedAccount?.displayName?.takeIf { it.isNotBlank() }
+                    ?: "@$resolvedHandle"
+                val audName = meta?.audioFileName
+                    ?: "${file.nameWithoutExtension.removeSuffix("_vid")}_aud.mp4".takeIf {
+                        file.name.endsWith("_vid.mp4")
+                    }
+                val audioFile = audName?.let { File(recDir, it) }?.takeIf { it.isFile && it.length() > 0L }
+                val hasUsefulData = file.length() >= 100_000L || (audioFile != null && audioFile.length() >= 32_000L)
+                if (!hasUsefulData) {
+                    file.delete()
+                    audioFile?.delete()
+                    RecordingContinuity.deleteMeta(file)
+                    continue
+                }
+
+                val resolvedMeta = meta ?: ActiveRecordingMeta(
+                    accountId = matchedAccount?.id ?: 0L,
+                    recRowId = 0L,
+                    platform = resolvedPlatform,
+                    handle = resolvedHandle,
+                    displayName = resolvedDisplay,
+                    startedAt = file.lastModified() - 60_000L,
+                    fileName = file.name,
+                    audioFileName = audioFile?.name,
+                    isDash = file.name.endsWith("_vid.mp4"),
+                )
+
+                val deferForResume = wanted &&
+                    matchedAccount != null &&
+                    matchedAccount.recordLive &&
+                    !matchedAccount.notifyOnly &&
+                    !active.containsKey(matchedAccount.id) &&
+                    RecordingContinuity.shouldDeferForResume(file.lastModified(), nowMs)
+
+                if (deferForResume) {
+                    RecordingContinuity.writeMeta(file, resolvedMeta)
+                    pendingResume[matchedAccount.id] = PendingResume(resolvedMeta, file, audioFile, nowMs)
+                    android.util.Log.i(
+                        "LiveMonitorService",
+                        "Rekaman @${resolvedHandle} ditahan untuk disambung ulang (${file.name}, ${file.length()} B)",
+                    )
+                } else {
+                    finalizeRecoveredFile(resolvedMeta, file, audioFile)
+                }
             }
+        } catch (t: Throwable) {
+            android.util.Log.w("LiveMonitorService", "Pemulihan rekaman tersisa gagal: ${t.message}")
+        }
+    }
+
+    private suspend fun finalizeAllPendingResumes() {
+        for (key in pendingResume.keys.toList()) {
+            val pr = pendingResume.remove(key) ?: continue
+            finalizeRecoveredFile(pr.meta, pr.file, pr.audioFile)
+        }
+    }
+
+    private suspend fun finalizeRecoveredFile(meta: ActiveRecordingMeta, file: File, audioFile: File?) {
+        try {
+            if (!file.exists() && (audioFile == null || !audioFile.exists())) {
+                RecordingContinuity.deleteMeta(file)
+                return
+            }
+            val handle = meta.handle.ifBlank { RecordingContinuity.parseHandleFallback(file.name) }
+            val platform = meta.platform.ifBlank { "TIKTOK" }
+            android.util.Log.i("LiveMonitorService", "Memulihkan & menyelesaikan rekaman: ${file.name} ($platform @$handle, ${file.length()} B)")
+
+            val (targetFile, ext) = if (audioFile != null && audioFile.exists() && audioFile.length() > 0L) {
+                val mergedOut = File(file.parentFile, file.nameWithoutExtension.removeSuffix("_vid") + ".mp4")
+                val remuxed = DashToMp4Remuxer.remuxToMp4(file, audioFile, mergedOut)
+                if (remuxed != null && remuxed.exists() && remuxed.length() > 0L) {
+                    file.delete()
+                    audioFile.delete()
+                    remuxed to "mp4"
+                } else {
+                    audioFile.delete()
+                    file to "mp4"
+                }
+            } else {
+                val fmt = sniffExt(file)
+                if (fmt == "flv") RecordingContinuity.trimFlvToLastCompleteTag(file)
+                else if (fmt == "ts") RecordingContinuity.trimTsToPacketBoundary(file)
+                remuxRecordingFile(file, fmt)
+            }
+
+            val fileSize = targetFile.length()
+            val displayName = Storage.resolveUniqueFileName(
+                context = this@LiveMonitorService,
+                platform = platform,
+                type = "live",
+                handle = handle,
+                timestampMs = targetFile.lastModified(),
+                ext = ext,
+            )
+            val relativeDir = "${Storage.APP_DIR}/${Storage.REC_DIR}/$platform/${Storage.sanitize(handle)}"
+            val mime = Storage.mimeFor(ext)
+            val uri = Storage.publish(this@LiveMonitorService, targetFile, relativeDir, displayName, mime)
+            targetFile.delete()
+            RecordingContinuity.deleteMeta(file)
+            if (uri != null) {
+                runCatching { CloudUploadScheduler.enqueueIfAuto(this@LiveMonitorService, uri, displayName, mime) }
+            }
+            val container = (application as RaApp).container
+            val existingRow = if (meta.recRowId > 0L) container.db.recordings().byId(meta.recRowId) else null
+            if (existingRow != null) {
+                container.db.recordings().finish(
+                    meta.recRowId, System.currentTimeMillis(), uri?.toString() ?: displayName, fileSize, "DONE", null,
+                )
+            } else {
+                container.db.recordings().insert(
+                    Recording(
+                        accountId = meta.accountId,
+                        platform = platform,
+                        handle = handle,
+                        startedAt = meta.startedAt.takeIf { it > 0L } ?: (file.lastModified() - 60_000L),
+                        endedAt = System.currentTimeMillis(),
+                        filePath = uri?.toString() ?: displayName,
+                        sizeBytes = fileSize,
+                        status = "DONE",
+                    ),
+                )
+            }
+            android.util.Log.i("LiveMonitorService", "Rekaman tersisa @$handle berhasil dipulihkan: $uri ($fileSize bytes)")
+        } catch (t: Throwable) {
+            android.util.Log.w("LiveMonitorService", "Gagal menyelesaikan file tersisa ${file.name}: ${t.message}")
         }
     }
 
@@ -670,20 +906,34 @@ class LiveMonitorService : LifecycleService() {
         else -> "$bytes B"
     }
 
-    // ---------- wakelock ----------
+    // ---------- wakelock & wifilock ----------
 
+    @Suppress("DEPRECATION")
     private fun acquireWake() {
         val pm = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock?.release()
+        runCatching { wakeLock?.release() }
         wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "rakeepsake:monitor").apply {
             setReferenceCounted(false)
             acquire(WAKELOCK_MS)
         }
+        val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wifiLock == null && wm != null) {
+            val mode = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = runCatching {
+                wm.createWifiLock(mode, "rakeepsake:wifi").apply { setReferenceCounted(false) }
+            }.getOrNull()
+        }
+        runCatching { if (wifiLock?.isHeld == false) wifiLock?.acquire() }
         wakeUntil = System.currentTimeMillis() + WAKELOCK_MS
     }
 
     private fun renewWakeIfNeeded() {
         if (System.currentTimeMillis() > wakeUntil - RENEW_BEFORE_MS) acquireWake()
+        else runCatching { if (wifiLock?.isHeld == false) wifiLock?.acquire() }
     }
 
     private fun stopAllRecorders() {
@@ -691,10 +941,17 @@ class LiveMonitorService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        running = false
         stopAllRecorders()
-        wakeLock?.release()
+        runCatching { if (wakeLock?.isHeld == true) wakeLock?.release() }
         wakeLock = null
+        runCatching { if (wifiLock?.isHeld == true) wifiLock?.release() }
+        wifiLock = null
         LiveStateHolder.clear()
+        val wanted = settingsSnap?.monitorWanted == true
+        if (wanted) {
+            MonitorSurvivalHelper.scheduleAlarmRevive(applicationContext, 5_000L)
+        }
         super.onDestroy()
     }
 
@@ -707,8 +964,13 @@ class LiveMonitorService : LifecycleService() {
         const val WAKELOCK_MS = 12 * 60 * 60_000L
         const val RENEW_BEFORE_MS = 15 * 60_000L
 
+        @Volatile
+        private var running = false
+
+        fun isServiceRunning(): Boolean = running
+
         fun start(context: Context) {
-            ContextCompat.startForegroundService(context, Intent(context, LiveMonitorService::class.java))
+            MonitorSurvivalHelper.startMonitorSafely(context, reason = "explicit")
         }
 
         fun checkNow(context: Context) {

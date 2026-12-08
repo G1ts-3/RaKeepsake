@@ -35,6 +35,10 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
     }
 
     companion object {
+        private val checkMutex = kotlinx.coroutines.sync.Mutex()
+        @Volatile
+        private var lastCheckFinishedAt = 0L
+
         suspend fun checkSingleAccount(
             context: Context,
             container: AppContainer,
@@ -147,48 +151,64 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
         }
 
         suspend fun checkAccounts(context: Context, container: AppContainer) = coroutineScope {
-            val sessionCookie = runCatching { container.settings.tiktokSession.first() }.getOrNull()
-            val twCookie = runCatching { container.settings.twitterSession.first() }.getOrNull()
-            val igCookie = runCatching { container.settings.instagramSession.first() }.getOrNull()
-            android.util.Log.d("RaPostWatch", "checkAccounts dipanggil. Sesi cookie: ${sessionCookie?.take(8)}...")
-            val accounts = container.db.accounts().allOnce()
-                .filter {
-                    it.watchPosts && (
-                        it.platform == Platform.TIKTOK.name ||
-                            it.platform == Platform.TWITTER.name ||
-                            it.platform == Platform.INSTAGRAM.name
-                        )
+            if (!checkMutex.tryLock()) {
+                android.util.Log.d("RaPostWatch", "checkAccounts dilewati: cek sebelumnya masih berjalan")
+                return@coroutineScope
+            }
+            try {
+                if (System.currentTimeMillis() - lastCheckFinishedAt < 10_000L) {
+                    android.util.Log.d("RaPostWatch", "checkAccounts dilewati: baru saja berjalan")
+                    return@coroutineScope
                 }
-            android.util.Log.d("RaPostWatch", "Jumlah akun watchPosts: ${accounts.size}")
+                val sessionCookie = runCatching { container.settings.tiktokSession.first() }.getOrNull()
+                val twCookie = runCatching { container.settings.twitterSession.first() }.getOrNull()
+                val igCookie = runCatching { container.settings.instagramSession.first() }.getOrNull()
+                android.util.Log.d("RaPostWatch", "checkAccounts dipanggil. Sesi cookie: ${sessionCookie?.take(8)}...")
+                val accounts = container.db.accounts().allOnce()
+                    .filter {
+                        it.watchPosts && (
+                            it.platform == Platform.TIKTOK.name ||
+                                it.platform == Platform.TWITTER.name ||
+                                it.platform == Platform.INSTAGRAM.name
+                            )
+                    }
+                android.util.Log.d("RaPostWatch", "Jumlah akun watchPosts: ${accounts.size}")
 
-            val semaphore = Semaphore(3)
-            val jobs = accounts.map { account ->
-                async(Dispatchers.IO) {
-                    semaphore.withPermit {
-                        try {
-                            checkSingleAccount(context, container, account, sessionCookie, twCookie, igCookie)
-                        } catch (e: Exception) {
-                            android.util.Log.w("RaPostWatch", "Gagal cek akun ${account.handle}: ${e.message}", e)
-                            0
+                val semaphore = Semaphore(2)
+                val jobs = accounts.map { account ->
+                    async(Dispatchers.IO) {
+                        semaphore.withPermit {
+                            try {
+                                checkSingleAccount(context, container, account, sessionCookie, twCookie, igCookie)
+                            } catch (e: Exception) {
+                                android.util.Log.w("RaPostWatch", "Gagal cek akun ${account.handle}: ${e.message}", e)
+                                0
+                            }
                         }
                     }
                 }
-            }
-            jobs.awaitAll()
-            val igWarn = if (!igCookie.isNullOrBlank()) {
-                id.rakeepsake.shared.net.SharedInstagramResolver.lastSessionAuthWarning(igCookie)
-            } else null
-            id.rakeepsake.monitor.LiveStateHolder.setIgSessionWarning(igWarn)
-            if (igWarn != null && id.rakeepsake.monitor.LiveStateHolder.lastIgWarningNotified != igWarn) {
-                id.rakeepsake.monitor.LiveStateHolder.lastIgWarningNotified = igWarn
-                Notifier.notify(
-                    context,
-                    Notifier.CH_DOWNLOAD,
-                    998,
-                    "Session Instagram kedaluwarsa",
-                    igWarn,
-                    openTab = 4,
-                )
+                jobs.awaitAll()
+                val latestIgCookie = runCatching { container.settings.instagramSession.first() }.getOrNull()
+                if (latestIgCookie == igCookie) {
+                    val igWarn = if (!igCookie.isNullOrBlank()) {
+                        id.rakeepsake.shared.net.SharedInstagramResolver.lastSessionAuthWarning(igCookie)
+                    } else null
+                    id.rakeepsake.monitor.LiveStateHolder.setIgSessionWarning(igWarn)
+                    if (igWarn != null && id.rakeepsake.monitor.LiveStateHolder.lastIgWarningNotified != igWarn) {
+                        id.rakeepsake.monitor.LiveStateHolder.lastIgWarningNotified = igWarn
+                        Notifier.notify(
+                            context,
+                            Notifier.CH_DOWNLOAD,
+                            998,
+                            "Session Instagram kedaluwarsa",
+                            igWarn,
+                            openTab = 4,
+                        )
+                    }
+                }
+            } finally {
+                lastCheckFinishedAt = System.currentTimeMillis()
+                checkMutex.unlock()
             }
         }
         fun enqueueDownload(

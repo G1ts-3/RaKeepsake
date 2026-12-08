@@ -3,6 +3,7 @@ package id.rakeepsake.monitor
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMuxer
 import android.util.Log
 import androidx.annotation.OptIn
 import androidx.media3.common.Format
@@ -24,16 +25,28 @@ import java.nio.ByteBuffer
 object TsRemuxer {
     private const val TAG = "TsRemuxer"
     private const val BUFFER_SIZE = 1 * 1024 * 1024 // 1 MB buffer per chunk
+    internal const val NATIVE_MUXER_THRESHOLD_BYTES = 512L * 1024L * 1024L
 
     /**
      * Remux berkas MPEG-TS [srcTs] menjadi MP4 di [dstMp4].
-     * @return File MP4 yang berhasil dibuat, atau null bila gagal (agar sistem bisa fallback ke .ts).
+     * Berkas >= 512 MiB atau yang memicu OOM pada Media3 dialihkan ke native MediaMuxer C++ agar hemat heap.
      */
     fun remuxToMp4(srcTs: File, dstMp4: File): File? {
         if (!srcTs.exists() || srcTs.length() == 0L) {
             Log.w(TAG, "Berkas sumber tidak ada atau kosong: ${srcTs.path}")
             return null
         }
+        if (srcTs.length() >= NATIVE_MUXER_THRESHOLD_BYTES) {
+            Log.i(TAG, "Berkas TS besar (${srcTs.length()} B), memakai native MediaMuxer untuk ${srcTs.name}")
+            return remuxWithNativeMediaMuxer(srcTs, dstMp4)
+        }
+        return remuxWithMedia3(srcTs, dstMp4) ?: run {
+            System.gc()
+            remuxWithNativeMediaMuxer(srcTs, dstMp4)
+        }
+    }
+
+    private fun remuxWithMedia3(srcTs: File, dstMp4: File): File? {
 
         val extractor = MediaExtractor()
         var muxer: Mp4Muxer? = null
@@ -92,57 +105,17 @@ object TsRemuxer {
             val buffer = ByteBuffer.allocateDirect(BUFFER_SIZE)
             val bufferInfo = MediaCodec.BufferInfo()
             val normalizer = RemuxTimelineNormalizer()
-            var seenVideoKeyframe = (videoTrackIndex < 0)
-
-            while (true) {
-                val trackIndex = extractor.sampleTrackIndex
-                if (trackIndex < 0) break
-
-                val token = trackMap[trackIndex]
-                if (token == null) {
-                    extractor.advance()
-                    continue
-                }
-
-                buffer.clear()
-                val sampleSize = extractor.readSampleData(buffer, 0)
-                if (sampleSize < 0) break
-                if (sampleSize == 0) {
-                    extractor.advance()
-                    continue
-                }
-
-                val isVideo = trackIsVideo[trackIndex] == true
-                val rawFlags = extractor.sampleFlags
-                val isKeyframe = (rawFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
-
-                if (isVideo && !seenVideoKeyframe) {
-                    if (!isKeyframe) {
-                        extractor.advance()
-                        continue
-                    }
-                    seenVideoKeyframe = true
-                }
-
-                val stepUs = trackStepUs[trackIndex] ?: 40_000L
-                val adjustedTime = normalizer.nextPtsUs(
-                    trackId = trackIndex,
-                    rawTimeUs = extractor.sampleTime,
-                    isVideo = isVideo,
-                    stepUs = stepUs,
-                )
-                if (adjustedTime == null) {
-                    extractor.advance()
-                    continue
-                }
-
-                buffer.position(0)
-                buffer.limit(sampleSize)
-                val muxFlags = if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                bufferInfo.set(0, sampleSize, adjustedTime, muxFlags)
-
-                muxer.writeSampleData(token, buffer, bufferInfo)
-                extractor.advance()
+            pumpSamples(
+                extractor = extractor,
+                activeTrackIndices = trackMap.keys,
+                trackIsVideo = trackIsVideo,
+                trackStepUs = trackStepUs,
+                hasVideoTrack = videoTrackIndex >= 0,
+                buffer = buffer,
+                bufferInfo = bufferInfo,
+                normalizer = normalizer,
+            ) { trackIdx, sampleBuf, info ->
+                muxer.writeSampleData(trackMap.getValue(trackIdx), sampleBuf, info)
             }
 
             muxer.close()
@@ -158,13 +131,146 @@ object TsRemuxer {
                 dstMp4.delete()
                 return null
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Gagal remux ${srcTs.name} ke MP4: ${e.message}", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Media3 remux gagal ${srcTs.name}: ${t.message}", t)
             runCatching { muxer?.close() }
             runCatching { fos?.close() }
             runCatching { extractor.release() }
             if (dstMp4.exists()) dstMp4.delete()
             return null
+        }
+    }
+
+    private fun remuxWithNativeMediaMuxer(srcTs: File, dstMp4: File): File? {
+        val extractor = MediaExtractor()
+        var muxer: MediaMuxer? = null
+        var started = false
+        try {
+            extractor.setDataSource(srcTs.absolutePath)
+            val trackCount = extractor.trackCount
+            if (trackCount == 0) return null
+
+            dstMp4.parentFile?.mkdirs()
+            if (dstMp4.exists()) dstMp4.delete()
+
+            muxer = MediaMuxer(dstMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val trackMap = HashMap<Int, Int>()
+            val trackIsVideo = HashMap<Int, Boolean>()
+            val trackStepUs = HashMap<Int, Long>()
+            var videoTrackIndex = -1
+
+            for (i in 0 until trackCount) {
+                val rawFormat = extractor.getTrackFormat(i)
+                val mime = rawFormat.getString(MediaFormat.KEY_MIME) ?: ""
+                if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+                    if (buildMedia3Format(rawFormat, mime) == null) continue
+                    val idx = runCatching { muxer.addTrack(rawFormat) }.getOrNull() ?: continue
+                    extractor.selectTrack(i)
+                    trackMap[i] = idx
+                    val isVideo = mime.startsWith("video/")
+                    trackIsVideo[i] = isVideo
+                    trackStepUs[i] = if (isVideo) 40_000L else 42_667L
+                    if (isVideo && videoTrackIndex < 0) videoTrackIndex = i
+                }
+            }
+
+            if (trackMap.isEmpty()) {
+                dstMp4.delete()
+                return null
+            }
+
+            muxer.start()
+            started = true
+            val buffer = ByteBuffer.allocateDirect(BUFFER_SIZE)
+            val bufferInfo = MediaCodec.BufferInfo()
+            val normalizer = RemuxTimelineNormalizer()
+            pumpSamples(
+                extractor = extractor,
+                activeTrackIndices = trackMap.keys,
+                trackIsVideo = trackIsVideo,
+                trackStepUs = trackStepUs,
+                hasVideoTrack = videoTrackIndex >= 0,
+                buffer = buffer,
+                bufferInfo = bufferInfo,
+                normalizer = normalizer,
+            ) { trackIdx, sampleBuf, info ->
+                muxer.writeSampleData(trackMap.getValue(trackIdx), sampleBuf, info)
+            }
+
+            muxer.stop()
+            started = false
+            muxer.release()
+            muxer = null
+            extractor.release()
+
+            return if (dstMp4.exists() && dstMp4.length() > 0L) {
+                Log.i(TAG, "Sukses native remux ${srcTs.name} -> ${dstMp4.name} (${dstMp4.length()} bytes)")
+                dstMp4
+            } else {
+                dstMp4.delete()
+                null
+            }
+        } catch (t: Throwable) {
+            Log.e(TAG, "Native remux gagal ${srcTs.name}: ${t.message}", t)
+            if (started) runCatching { muxer?.stop() }
+            runCatching { muxer?.release() }
+            runCatching { extractor.release() }
+            if (dstMp4.exists()) dstMp4.delete()
+            return null
+        }
+    }
+
+    private inline fun pumpSamples(
+        extractor: MediaExtractor,
+        activeTrackIndices: Set<Int>,
+        trackIsVideo: Map<Int, Boolean>,
+        trackStepUs: Map<Int, Long>,
+        hasVideoTrack: Boolean,
+        buffer: ByteBuffer,
+        bufferInfo: MediaCodec.BufferInfo,
+        normalizer: RemuxTimelineNormalizer,
+        writeSample: (trackIndex: Int, ByteBuffer, MediaCodec.BufferInfo) -> Unit,
+    ) {
+        var seenVideoKeyframe = !hasVideoTrack
+        while (true) {
+            val trackIndex = extractor.sampleTrackIndex
+            if (trackIndex < 0) break
+            if (trackIndex !in activeTrackIndices) {
+                extractor.advance()
+                continue
+            }
+            buffer.clear()
+            val sampleSize = extractor.readSampleData(buffer, 0)
+            if (sampleSize < 0) break
+            if (sampleSize == 0) {
+                extractor.advance()
+                continue
+            }
+            val isVideo = trackIsVideo[trackIndex] == true
+            val isKeyframe = (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC) != 0
+            if (isVideo && !seenVideoKeyframe) {
+                if (!isKeyframe) {
+                    extractor.advance()
+                    continue
+                }
+                seenVideoKeyframe = true
+            }
+            val stepUs = trackStepUs[trackIndex] ?: 40_000L
+            val adjustedTime = normalizer.nextPtsUs(
+                trackId = trackIndex,
+                rawTimeUs = extractor.sampleTime,
+                isVideo = isVideo,
+                stepUs = stepUs,
+            )
+            if (adjustedTime == null) {
+                extractor.advance()
+                continue
+            }
+            buffer.position(0)
+            buffer.limit(sampleSize)
+            bufferInfo.set(0, sampleSize, adjustedTime, if (isKeyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0)
+            writeSample(trackIndex, buffer, bufferInfo)
+            extractor.advance()
         }
     }
 

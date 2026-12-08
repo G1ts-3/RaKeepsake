@@ -190,11 +190,14 @@ class SharedAppController(
     // ---------- Settings ----------
     fun updateSettings(transform: (SharedSettings) -> SharedSettings) {
         val prev = _settings.value
-        val next = transform(prev)
+        val rawNext = transform(prev)
+        val next = rawNext.copy(
+            instagramSession = SharedInstagramResolver.normalizeSessionInput(rawNext.instagramSession),
+        )
         _settings.value = next
         bridge.saveSettings(next)
         if (next.instagramSession != prev.instagramSession) {
-            scope.launch { SharedInstagramResolver.clearExpiredSessionCache(next.instagramSession) }
+            scope.launch { SharedInstagramResolver.clearExpiredSessionCache(null) }
         }
     }
 

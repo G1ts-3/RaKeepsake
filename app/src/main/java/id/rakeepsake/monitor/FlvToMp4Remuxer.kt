@@ -109,6 +109,7 @@ object FlvToMp4Remuxer {
 
                 val tagHdr = ByteArray(11)
                 val prevTagSize = ByteArray(4)
+                var data = ByteArray(256 * 1024)
 
                 while (true) {
                     if (readFully(bis, tagHdr) != 11) break
@@ -121,11 +122,14 @@ object FlvToMp4Remuxer {
                         ((tagHdr[5].toInt() and 0xFF).toLong() shl 8) or
                         (tagHdr[6].toInt() and 0xFF).toLong())
 
-                    val data = ByteArray(dataSize)
-                    if (readFully(bis, data) != dataSize) break
+                    if (dataSize < 0 || dataSize > 32 * 1024 * 1024) break
+                    if (dataSize > data.size) {
+                        data = ByteArray(maxOf(dataSize, data.size * 2))
+                    }
+                    if (readFully(bis, data, 0, dataSize) != dataSize) break
                     if (readFully(bis, prevTagSize) != 4) break
 
-                    if (tagType == 9 && videoTrack != null && data.size >= 5) { // Video
+                    if (tagType == 9 && videoTrack != null && dataSize >= 5) { // Video
                         val frameType = (data[0].toInt() shr 4) and 0x0F
                         val codecId = data[0].toInt() and 0x0F
                         val packetType = data[1].toInt() and 0xFF
@@ -144,18 +148,18 @@ object FlvToMp4Remuxer {
                             val rawPtsUs = (rawTsMs + cts.toLong()) * 1000L
                             val ptsUs = normalizer.nextPtsUs(0, rawPtsUs, isVideo = true, stepUs = 40_000L, hasValidPts = true) ?: continue
 
-                            if (sampleBuffer.capacity() < data.size + 128) {
-                                sampleBuffer = ByteBuffer.allocateDirect(data.size * 2)
+                            if (sampleBuffer.capacity() < dataSize + 128) {
+                                sampleBuffer = ByteBuffer.allocateDirect(dataSize * 2)
                             }
                             sampleBuffer.clear()
                             var pos = 5
-                            while (pos + 4 <= data.size) {
+                            while (pos + 4 <= dataSize) {
                                 val nalLen = ((data[pos].toInt() and 0xFF) shl 24) or
                                     ((data[pos + 1].toInt() and 0xFF) shl 16) or
                                     ((data[pos + 2].toInt() and 0xFF) shl 8) or
                                     (data[pos + 3].toInt() and 0xFF)
                                 pos += 4
-                                if (nalLen <= 0 || pos + nalLen > data.size) break
+                                if (nalLen <= 0 || pos + nalLen > dataSize) break
 
                                 sampleBuffer.put(0.toByte())
                                 sampleBuffer.put(0.toByte())
@@ -173,12 +177,12 @@ object FlvToMp4Remuxer {
                                 muxer.writeSampleData(videoTrack, sampleBuffer, bufferInfo)
                             }
                         }
-                    } else if (tagType == 8 && audioTrack != null && data.size >= 2) { // Audio
+                    } else if (tagType == 8 && audioTrack != null && dataSize >= 2) { // Audio
                         val soundFormat = (data[0].toInt() shr 4) and 0x0F
                         val packetType = data[1].toInt() and 0xFF
 
                         if (soundFormat == 10 && packetType == 1) { // Raw AAC frame
-                            val aacLen = data.size - 2
+                            val aacLen = dataSize - 2
                             if (aacLen > 0 && hasSeenKeyframe) {
                                 val ptsUs = normalizer.nextPtsUs(1, rawTsMs * 1000L, isVideo = false, stepUs = audioStepUs, hasValidPts = true) ?: continue
 
@@ -210,8 +214,8 @@ object FlvToMp4Remuxer {
                 dstMp4.delete()
                 null
             }
-        } catch (e: Exception) {
-            Log.e(TAG, "Gagal remux FLV ke MP4: ${e.message}", e)
+        } catch (t: Throwable) {
+            Log.e(TAG, "Gagal remux FLV ke MP4: ${t.message}", t)
             runCatching { muxer?.close() }
             runCatching { fos?.close() }
             if (dstMp4.exists()) dstMp4.delete()
@@ -232,6 +236,7 @@ object FlvToMp4Remuxer {
 
             val tagHdr = ByteArray(11)
             val prevTagSize = ByteArray(4)
+            var data = ByteArray(64 * 1024)
             var count = 0
 
             while (count < 2000) {
@@ -242,15 +247,18 @@ object FlvToMp4Remuxer {
                         ((tagHdr[2].toInt() and 0xFF) shl 8) or
                         (tagHdr[3].toInt() and 0xFF)
 
-                val data = ByteArray(dataSize)
-                if (readFully(bis, data) != dataSize) break
+                if (dataSize < 0 || dataSize > 16 * 1024 * 1024) break
+                if (dataSize > data.size) {
+                    data = ByteArray(maxOf(dataSize, data.size * 2))
+                }
+                if (readFully(bis, data, 0, dataSize) != dataSize) break
                 if (readFully(bis, prevTagSize) != 4) break
 
-                if (tagType == 9 && data.size >= 13) {
+                if (tagType == 9 && dataSize >= 13) {
                     val codecId = data[0].toInt() and 0x0F
                     val packetType = data[1].toInt() and 0xFF
                     if (codecId == 7 && packetType == 0) { // AVC sequence header
-                        val avcc = data.copyOfRange(5, data.size)
+                        val avcc = data.copyOfRange(5, dataSize)
                         if (avcc.size >= 8) {
                             val spsLen = ((avcc[6].toInt() and 0xFF) shl 8) or (avcc[7].toInt() and 0xFF)
                             if (avcc.size >= 8 + spsLen + 3) {
@@ -263,11 +271,11 @@ object FlvToMp4Remuxer {
                             }
                         }
                     }
-                } else if (tagType == 8 && data.size >= 4) {
+                } else if (tagType == 8 && dataSize >= 4) {
                     val soundFormat = (data[0].toInt() shr 4) and 0x0F
                     val packetType = data[1].toInt() and 0xFF
                     if (soundFormat == 10 && packetType == 0) { // AAC sequence header
-                        asc = data.copyOfRange(2, data.size)
+                        asc = data.copyOfRange(2, dataSize)
                         val parsed = parseAsc(asc)
                         sampleRate = parsed.first
                         channels = parsed.second
@@ -302,10 +310,10 @@ object FlvToMp4Remuxer {
         return Pair(rate, if (channel > 0) channel else 2)
     }
 
-    private fun readFully(stream: InputStream, b: ByteArray): Int {
+    private fun readFully(stream: InputStream, b: ByteArray, offset: Int = 0, length: Int = b.size): Int {
         var read = 0
-        while (read < b.size) {
-            val r = stream.read(b, read, b.size - read)
+        while (read < length) {
+            val r = stream.read(b, offset + read, length - read)
             if (r == -1) break
             read += r
         }

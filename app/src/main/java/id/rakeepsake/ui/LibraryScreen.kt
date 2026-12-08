@@ -218,7 +218,20 @@ fun LibraryScreen(
     var showHeaderMenu by remember { mutableStateOf(false) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
 
-    val pendingDeletes = remember { mutableStateListOf<String>() }
+    val pendingDeletes by container.pendingDeleteUris.collectAsState()
+    val lifecycleOwner = context as? androidx.lifecycle.LifecycleOwner
+    androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
+            if (event == androidx.lifecycle.Lifecycle.Event.ON_STOP) {
+                container.flushPendingDeletesNow()
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(obs)
+        onDispose {
+            lifecycleOwner?.lifecycle?.removeObserver(obs)
+            container.flushPendingDeletesNow()
+        }
+    }
 
     val selectedUris = remember { mutableStateListOf<String>() }
     val multiSelectActive = selectedUris.isNotEmpty()
@@ -252,12 +265,14 @@ fun LibraryScreen(
         if (result.resultCode == android.app.Activity.RESULT_OK) {
             Toast.makeText(context, "Berkas berhasil dihapus!", Toast.LENGTH_SHORT).show()
             scope.launch(Dispatchers.IO) {
-                syncDeletedPostsWithStorage(context, container)
+                Storage.pruneRaKeepsakeEmptyDirs(context)
+                container.syncDeletedPostsWithStorage()
+                container.clearPendingDeleteUiState()
+                container.refreshLibrary()
             }
-            pendingDeletes.clear()
-            container.refreshLibrary()
         } else {
-            pendingDeletes.clear()
+            container.clearPendingDeleteUiState()
+            container.refreshLibrary()
         }
     }
 
@@ -289,29 +304,28 @@ fun LibraryScreen(
 
     fun requestDeleteWithUndo(entry: Storage.LibEntry, humanTitle: String) {
         val uriKey = entry.uri.toString()
-        if (!pendingDeletes.contains(uriKey)) pendingDeletes.add(uriKey)
-
-        if (snackbarHostState == null) {
-            scope.launch(Dispatchers.IO) {
-                performPhysicalDelete(context, container, entry, intentSenderLauncher) { container.refreshLibrary() }
-            }
-            return
-        }
-
-        scope.launch {
-            val res = snackbarHostState.showSnackbar(
-                message = "Dihapus · $humanTitle",
-                actionLabel = "Urungkan",
-                duration = SnackbarDuration.Long,
-            )
-            if (res == SnackbarResult.ActionPerformed) {
-                pendingDeletes.remove(uriKey)
-            } else {
-                withContext(Dispatchers.IO) {
-                    performPhysicalDelete(context, container, entry, intentSenderLauncher) {
-                        pendingDeletes.remove(uriKey)
-                        container.refreshLibrary()
-                    }
+        val hasSnackbar = snackbarHostState != null
+        container.scheduleLibraryDeleteWithUndo(
+            entry = entry,
+            undoTimeoutMs = if (hasSnackbar) 4_500L else 0L,
+            onNeedsSystemConsent = { sender ->
+                intentSenderLauncher.launch(
+                    androidx.activity.result.IntentSenderRequest.Builder(sender).build(),
+                )
+            },
+            onError = { errMsg ->
+                Toast.makeText(context, errMsg, Toast.LENGTH_SHORT).show()
+            },
+        )
+        if (hasSnackbar) {
+            scope.launch {
+                val res = snackbarHostState!!.showSnackbar(
+                    message = "Dihapus · $humanTitle",
+                    actionLabel = "Urungkan",
+                    duration = SnackbarDuration.Short,
+                )
+                if (res == SnackbarResult.ActionPerformed) {
+                    container.cancelPendingDelete(uriKey)
                 }
             }
         }
@@ -839,12 +853,23 @@ fun LibraryScreen(
                         selectedUris.clear()
                         scope.launch(Dispatchers.IO) {
                             val unowned = mutableListOf<Uri>()
+                            val deletedItems = mutableListOf<Storage.LibEntry>()
+                            var failedCount = 0
                             for (t in targets) {
                                 try {
-                                    Storage.deleteEntry(context, t.uri, t.name, t.relativeDir)
+                                    if (Storage.deleteEntry(context, t.uri, t.name, t.relativeDir)) {
+                                        deletedItems.add(t)
+                                    } else {
+                                        failedCount++
+                                    }
                                 } catch (_: SecurityException) {
                                     unowned.add(t.uri)
-                                } catch (_: Exception) {}
+                                } catch (_: Exception) {
+                                    failedCount++
+                                }
+                            }
+                            if (deletedItems.isNotEmpty()) {
+                                container.finalizeDeletedLibraryEntries(deletedItems)
                             }
                             if (unowned.isNotEmpty() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
                                 val pi = runCatching {
@@ -859,10 +884,15 @@ fun LibraryScreen(
                                     return@launch
                                 }
                             }
-                            syncDeletedPostsWithStorage(context, container)
+                            container.syncDeletedPostsWithStorage()
+                            container.refreshLibrary()
+                            val msg = if (failedCount == 0 && unowned.isEmpty()) {
+                                "${deletedItems.size} berkas dihapus"
+                            } else {
+                                "${deletedItems.size} berkas dihapus, ${failedCount + unowned.size} masih tertahan di penyimpanan"
+                            }
                             withContext(Dispatchers.Main) {
-                                Toast.makeText(context, "$count berkas dihapus", Toast.LENGTH_SHORT).show()
-                                container.refreshLibrary()
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             }
                         }
                     },
@@ -895,15 +925,20 @@ fun LibraryScreen(
                             val list = entries ?: emptyList()
                             var count = 0
                             val unownedUris = mutableListOf<Uri>()
+                            val deletedItems = mutableListOf<Storage.LibEntry>()
 
                             for (e in list) {
                                 try {
                                     if (Storage.deleteEntry(context, e.uri, e.name, e.relativeDir)) {
                                         count++
+                                        deletedItems.add(e)
                                     }
-                                } catch (sec: SecurityException) {
+                                } catch (_: SecurityException) {
                                     unownedUris.add(e.uri)
                                 } catch (_: Exception) {}
+                            }
+                            if (deletedItems.isNotEmpty()) {
+                                container.finalizeDeletedLibraryEntries(deletedItems)
                             }
 
                             if (unownedUris.isNotEmpty() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
@@ -921,11 +956,22 @@ fun LibraryScreen(
                             }
 
                             Storage.clearLibrary(context)
-                            container.db.posts().markAllDeleted()
-                            container.db.recordings().deleteAll()
+                            Storage.pruneRaKeepsakeEmptyDirs(context)
+                            val remaining = Storage.queryLibrary(context)
+                            if (remaining.isEmpty()) {
+                                container.db.posts().markAllDeleted()
+                                container.db.recordings().deleteAll()
+                            } else {
+                                container.syncDeletedPostsWithStorage()
+                            }
+                            container.refreshLibrary()
+                            val msg = if (remaining.isEmpty()) {
+                                "$count berkas dihapus permanen dari Pustaka & HP"
+                            } else {
+                                "$count berkas dihapus, ${remaining.size} berkas masih tersisa"
+                            }
                             withContext(Dispatchers.Main) {
-                                Toast.makeText(context, "$count berkas dihapus dari Pustaka", Toast.LENGTH_SHORT).show()
-                                container.refreshLibrary()
+                                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
                             }
                         }
                     },
@@ -1432,92 +1478,6 @@ private fun LibGridTile(
             ) {
                 Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
             }
-        }
-    }
-}
-
-private suspend fun syncDeletedPostsWithStorage(context: Context, container: AppContainer) {
-    runCatching {
-        val posts = container.db.posts().allOnce()
-        val entriesRemaining = Storage.queryLibrary(context)
-        val remainingNames = entriesRemaining.map { it.name }.toSet()
-        val remainingUris = entriesRemaining.map { it.uri.toString() }.toSet()
-        for (p in posts) {
-            if (p.status == "DELETED") continue
-            val rawId = p.postId.removePrefix("tt_${p.author}_").removePrefix("manual_")
-            val stillThere = remainingNames.any { it.contains(p.postId) || (rawId.length >= 8 && it.contains(rawId)) } ||
-                remainingUris.any { p.filePaths.contains(it) } ||
-                remainingNames.any { p.filePaths.isNotBlank() && p.filePaths.contains(it) }
-            if (!stillThere) {
-                container.db.posts().markDeleted(p.id)
-            }
-        }
-    }
-}
-
-private suspend fun performPhysicalDelete(
-    context: Context,
-    container: AppContainer,
-    toDel: Storage.LibEntry,
-    intentSenderLauncher: androidx.activity.result.ActivityResultLauncher<androidx.activity.result.IntentSenderRequest>,
-    onDone: () -> Unit,
-) {
-    var deleteSuccess = false
-    var intentSenderToLaunch: android.content.IntentSender? = null
-
-    try {
-        deleteSuccess = Storage.deleteEntry(context, toDel.uri, toDel.name, toDel.relativeDir)
-    } catch (secEx: SecurityException) {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            runCatching {
-                val pi = android.provider.MediaStore.createDeleteRequest(context.contentResolver, listOf(toDel.uri))
-                intentSenderToLaunch = pi.intentSender
-            }
-        }
-    } catch (e: Exception) {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q && e is android.app.RecoverableSecurityException) {
-            intentSenderToLaunch = e.userAction.actionIntent.intentSender
-        }
-    }
-
-    val sender = intentSenderToLaunch
-    if (sender != null) {
-        withContext(Dispatchers.Main) {
-            intentSenderLauncher.launch(
-                androidx.activity.result.IntentSenderRequest.Builder(sender).build(),
-            )
-        }
-    } else if (deleteSuccess) {
-        runCatching {
-            val posts = container.db.posts().allOnce()
-            for (p in posts) {
-                val rawId = p.postId.removePrefix("tt_${p.author}_").removePrefix("manual_")
-                val match = toDel.name.contains(p.postId) ||
-                    (rawId.length >= 8 && toDel.name.contains(rawId)) ||
-                    (p.filePaths.isNotBlank() && (p.filePaths.contains(toDel.name) || p.filePaths.contains(toDel.uri.toString())))
-                if (match) {
-                    container.db.posts().markDeleted(p.id)
-                }
-            }
-        }
-        withContext(Dispatchers.Main) { onDone() }
-    } else {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-            val pi = runCatching {
-                android.provider.MediaStore.createDeleteRequest(context.contentResolver, listOf(toDel.uri))
-            }.getOrNull()
-            if (pi != null) {
-                withContext(Dispatchers.Main) {
-                    intentSenderLauncher.launch(
-                        androidx.activity.result.IntentSenderRequest.Builder(pi.intentSender).build(),
-                    )
-                }
-                return
-            }
-        }
-        withContext(Dispatchers.Main) {
-            Toast.makeText(context, "Gagal menghapus berkas '${toDel.name}'", Toast.LENGTH_SHORT).show()
-            onDone()
         }
     }
 }

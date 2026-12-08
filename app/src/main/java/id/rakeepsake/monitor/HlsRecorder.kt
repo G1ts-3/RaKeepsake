@@ -30,6 +30,7 @@ class HlsRecorder(
     private val minFreeBytes: Long,
     private val quality: String = "ASLI", // ASLI | 1080 | 720 | 480
     private val onProgress: (bytes: Long) -> Unit = {},
+    private val freshUrlProvider: (suspend () -> String?)? = null,
 ) : LiveStreamRecorder {
     private val stopRequested = AtomicBoolean(false)
     @Volatile private var activeCall: okhttp3.Call? = null
@@ -54,7 +55,10 @@ class HlsRecorder(
         val downloadedKeys = HashSet<String>()
         val recentCrcs = LinkedHashSet<Long>()
         var lastSequenceNumber = -1L
-        var haveInit = false
+        var haveInit = outputFile.exists() && outputFile.length() > 0L
+        if (haveInit && outputFile.length() >= 188L && !isFlvFile(outputFile)) {
+            RecordingContinuity.trimTsToPacketBoundary(outputFile)
+        }
         var endConfirm = 0
         var lastGoodAt = System.currentTimeMillis()
         var noNewSegmentsSince = 0L
@@ -73,7 +77,9 @@ class HlsRecorder(
 
                 // Dapatkan atau perbarui URL stream hanya jika belum ada
                 if (streamUrl.isNullOrBlank()) {
-                    streamUrl = runCatching { kotlinx.coroutines.runBlocking { urlProvider() } }.getOrNull()
+                    streamUrl = runCatching {
+                        kotlinx.coroutines.runBlocking { (freshUrlProvider ?: urlProvider)() }
+                    }.getOrNull()
                     if (streamUrl.isNullOrBlank()) {
                         consecutiveFail++
                         if (offlineTooLong(lastGoodAt)) {
@@ -81,7 +87,7 @@ class HlsRecorder(
                             outcome = "DONE_ENDLIST"
                             break
                         }
-                        sleepMs(2_000L)
+                        sleepMs(RecordingContinuity.backoffDelayMs(consecutiveFail))
                         continue
                     }
                 }
@@ -198,9 +204,19 @@ class HlsRecorder(
     }
 
     private fun recordDirectStream(initialUrl: String) {
-        android.util.Log.i("HlsRecorder", "Merekam direct stream: $initialUrl ke ${outputFile.name}")
+        android.util.Log.i("HlsRecorder", "Merekam direct stream: $initialUrl ke ${outputFile.name} (existing=${outputFile.length()} B)")
+        if (outputFile.exists() && outputFile.length() > 0L) {
+            if (isFlvFile(outputFile)) {
+                val cleanLen = RecordingContinuity.trimFlvToLastCompleteTag(outputFile)
+                android.util.Log.i("HlsRecorder", "Pemulihan FLV: dipangkas aman ke batas tag utuh $cleanLen B")
+            } else {
+                RecordingContinuity.trimTsToPacketBoundary(outputFile)
+            }
+        }
         var currentUrl = initialUrl
         var consecutiveErrors = 0
+        var confirmedOfflineChecks = 0
+        var needFreshUrl = false
         var lastDataReceivedAt = System.currentTimeMillis()
         var isFirstConnection = (outputFile.length() == 0L)
 
@@ -218,7 +234,7 @@ class HlsRecorder(
                     .header("User-Agent", Http.UA_WEB)
                     .header("Referer", "https://www.tiktok.com/")
                     .build()
-                val call = Http.client.newCall(req)
+                val call = Http.downloadClient.newCall(req)
                 activeCall = call
                 try {
                     call.execute().use { resp ->
@@ -226,6 +242,9 @@ class HlsRecorder(
                             lastError = "HTTP ${resp.code} saat membuka stream langsung"
                             android.util.Log.w("HlsRecorder", lastError!!)
                             consecutiveErrors++
+                            if (resp.code == 403 || resp.code == 404 || resp.code == 410) {
+                                needFreshUrl = true
+                            }
                         } else {
                             val body = resp.body
                             if (body != null) {
@@ -271,6 +290,8 @@ class HlsRecorder(
                                             tracker?.consume(buffer, bytesRead)
                                             lastDataReceivedAt = System.currentTimeMillis()
                                             consecutiveErrors = 0
+                                            confirmedOfflineChecks = 0
+                                            needFreshUrl = false
                                             isFirstConnection = false
                                             val cur = outputFile.length()
                                             if (cur - lastProgress >= 128 * 1024) {
@@ -301,6 +322,9 @@ class HlsRecorder(
                 }
                 android.util.Log.w("HlsRecorder", "Direct stream koneksi terputus: ${t.message}. Memeriksa status live...")
                 consecutiveErrors++
+                if (!RecordingContinuity.isTransientNetworkThrowable(t)) {
+                    needFreshUrl = true
+                }
             }
 
             if (stopRequested.get()) {
@@ -308,24 +332,35 @@ class HlsRecorder(
                 break
             }
 
-            // Koneksi terputus: periksa apakah streamer masih live sebelum mengakhiri rekaman
-            sleepMs(2000L)
-            val freshUrl = runCatching { kotlinx.coroutines.runBlocking { urlProvider() } }.getOrNull()
+            // Koneksi terputus: tunggu backoff singkat lalu periksa apakah streamer masih live sebelum mengakhiri rekaman
+            sleepMs(RecordingContinuity.backoffDelayMs(consecutiveErrors))
+            val lookupProvider = if (needFreshUrl && freshUrlProvider != null) freshUrlProvider else urlProvider
+            val freshUrl = runCatching { kotlinx.coroutines.runBlocking { lookupProvider() } }.getOrNull()
             if (!freshUrl.isNullOrBlank()) {
                 android.util.Log.i("HlsRecorder", "Streamer masih live, menyambung ulang koneksi stream...")
                 currentUrl = freshUrl
-                lastDataReceivedAt = System.currentTimeMillis()
-                consecutiveErrors = 0
+                confirmedOfflineChecks = 0
+                needFreshUrl = false
                 continue
             }
 
-            // Jika streamer offline atau gagal fetch URL selama lebih dari grace offline:
-            if (System.currentTimeMillis() - lastDataReceivedAt > OFFLINE_GRACE_MS || consecutiveErrors >= 30) {
-                android.util.Log.i("HlsRecorder", "Stream offline atau tidak dapat disambung (>${OFFLINE_GRACE_MS / 1000}s), rekaman selesai.")
+            confirmedOfflineChecks++
+            val nowMs = System.currentTimeMillis()
+            if (RecordingContinuity.shouldEndDirectStream(
+                    nowMs = nowMs,
+                    lastDataReceivedAtMs = lastDataReceivedAt,
+                    offlineGraceMs = OFFLINE_GRACE_MS,
+                    confirmedOfflineChecks = confirmedOfflineChecks,
+                )
+            ) {
+                android.util.Log.i(
+                    "HlsRecorder",
+                    "Stream offline ($confirmedOfflineChecks cek) atau melampaui grace (${OFFLINE_GRACE_MS / 1000}s), rekaman selesai.",
+                )
                 outcome = "DONE_ENDLIST"
                 break
             }
-            sleepMs(3000L)
+            sleepMs(3_000L)
         }
 
         if (outcome == "FAILED") outcome = "DONE_ENDLIST"

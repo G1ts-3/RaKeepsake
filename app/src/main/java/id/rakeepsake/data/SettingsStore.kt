@@ -184,9 +184,9 @@ class SettingsStore(private val context: Context) {
     suspend fun setTiktokSession(v: String) = context.dataStore.edit { it[Keys.TIKTOK_SESSION] = v.trim() }
     suspend fun setTwitterSession(v: String) = context.dataStore.edit { it[Keys.TWITTER_SESSION] = v.trim() }
     suspend fun setInstagramSession(v: String) {
-        val cleaned = v.trim()
+        val cleaned = id.rakeepsake.shared.net.SharedInstagramResolver.normalizeSessionInput(v)
         context.dataStore.edit { it[Keys.INSTAGRAM_SESSION] = cleaned }
-        id.rakeepsake.shared.net.SharedInstagramResolver.clearExpiredSessionCache(cleaned)
+        id.rakeepsake.shared.net.SharedInstagramResolver.clearExpiredSessionCache(null)
         id.rakeepsake.monitor.LiveStateHolder.setIgSessionWarning(null)
     }
 

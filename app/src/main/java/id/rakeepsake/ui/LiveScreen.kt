@@ -45,6 +45,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -64,11 +65,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import id.rakeepsake.data.Account
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.data.Platform
 import id.rakeepsake.monitor.LiveMonitorService
 import id.rakeepsake.monitor.LiveStateHolder
+import id.rakeepsake.monitor.MonitorSurvivalHelper
 import id.rakeepsake.net.PlatformApi
 import id.rakeepsake.util.Humanizer
 import kotlinx.coroutines.Dispatchers
@@ -76,6 +81,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Tab Live ("Sedang Live & Pantau"):
@@ -93,7 +99,31 @@ fun LiveScreen(
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val lifecycleOwner = context as? LifecycleOwner
     val haptic = LocalHapticFeedback.current
+    val isXiaomi = remember { MonitorSurvivalHelper.isXiaomiDevice() }
+    var batteryIgnored by remember {
+        mutableStateOf(MonitorSurvivalHelper.isIgnoringBatteryOptimizations(context))
+    }
+
+    LaunchedEffect(Unit) {
+        batteryIgnored = withContext(Dispatchers.IO) {
+            MonitorSurvivalHelper.isIgnoringBatteryOptimizations(context)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch(Dispatchers.IO) {
+                    val ignored = MonitorSurvivalHelper.isIgnoringBatteryOptimizations(context)
+                    withContext(Dispatchers.Main) { batteryIgnored = ignored }
+                }
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(obs)
+        onDispose { lifecycleOwner?.lifecycle?.removeObserver(obs) }
+    }
 
     val accounts by container.accountsFlow.collectAsState()
     val settings by container.settingsFlow.collectAsState()
@@ -257,11 +287,45 @@ fun LiveScreen(
                     ) { Text("Nyalakan") }
                 }
             }
+        } else if (!batteryIgnored) {
+            Surface(
+                color = Ra.colors.sun.copy(alpha = 0.12f),
+                shape = RoundedCornerShape(16.dp),
+                border = BorderStroke(1.dp, Ra.colors.sun.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+            ) {
+                Column(
+                    Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        "Optimasi baterai masih membatasi aplikasi — sistem dapat menghentikan atau memotong rekaman saat ponsel sleep.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Ra.colors.text,
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(
+                            onClick = { MonitorSurvivalHelper.openBatteryOptimizationSettings(context) },
+                            shape = RoundedCornerShape(10.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                            modifier = Modifier.heightIn(min = 40.dp),
+                        ) { Text("Optimasi Baterai") }
+                        if (isXiaomi) {
+                            OutlinedButton(
+                                onClick = { MonitorSurvivalHelper.openMiuiBatterySaverSettings(context) },
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, Ra.colors.sun.copy(alpha = 0.6f)),
+                                modifier = Modifier.heightIn(min = 40.dp),
+                            ) { Text("Baterai MIUI", color = Ra.colors.sun) }
+                        }
+                    }
+                }
+            }
         }
 
         ScrollCollapsibleBody(
             canCollapse = { hdrPx -> filtered.isNotEmpty() && listState.hasRealOverflow(hdrPx) },
-            resetKey = listOf(platformFilter, searchQuery, liveEligibleAccounts.size, monitorWanted),
+            resetKey = listOf(platformFilter, searchQuery, liveEligibleAccounts.size, monitorWanted, batteryIgnored),
             onAutoResetScroll = {
                 if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
                     listState.animateScrollToItem(0)

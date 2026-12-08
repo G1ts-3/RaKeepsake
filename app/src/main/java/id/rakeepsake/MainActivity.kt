@@ -247,7 +247,10 @@ class MainActivity : ComponentActivity() {
             val wanted = runCatching {
                 container.settings.monitorWanted.first()
             }.getOrDefault(false)
-            if (wanted) LiveMonitorService.start(this@MainActivity)
+            if (wanted) {
+                id.rakeepsake.monitor.MonitorSurvivalHelper.scheduleWatchdog(this@MainActivity)
+                LiveMonitorService.start(this@MainActivity)
+            }
         }
     }
 

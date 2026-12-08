@@ -199,7 +199,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 }
             } catch (e: ResolveException) {
                 android.util.Log.w(LOG_TAG, "resolve gagal utk $postId: ${e.message}")
-                if (isInstagram && !instagramCookie.isNullOrBlank()) {
+                if (isInstagram && !instagramCookie.isNullOrBlank() && settings.instagramSession.first() == instagramCookie) {
                     InstagramResolver.lastSessionAuthWarning(instagramCookie)?.let { warn ->
                         LiveStateHolder.setIgSessionWarning(warn)
                     }
@@ -341,6 +341,12 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             }
         } finally {
             DownloadProgressHolder.finish(postId)
+            runCatching {
+                Storage.cleanupStaleTempDownloads(
+                    applicationContext,
+                    excludeFileNames = activeTempFileNames.toSet(),
+                )
+            }
         }
     }
 
@@ -499,6 +505,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): File {
         val target = File(tmpDir, Storage.sanitize(base) + ".part")
+        activeTempFileNames.add(target.name)
         var startFrom = if (target.exists()) target.length() else 0L
         val maxAttempts = 5
         var attempt = 0
@@ -526,75 +533,82 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         }
         val chromeAndroidUa = "Mozilla/5.0 (Linux; Android 13; Redmi 9T) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
-        while (true) {
-            attempt++
-            if (attempt > maxAttempts) {
-                target.delete()
-                throw Exception("Unduhan gagal setelah $maxAttempts percobaan: $url")
-            }
-            val ua = if (attempt % 2 == 1) Http.UA_MOBILE else chromeAndroidUa
-            val reqBuilder = Request.Builder()
-                .url(url)
-                .header("User-Agent", ua)
-                .apply {
-                    refererHeader?.let { header("Referer", it) }
-                    if (!effectiveCookies.isNullOrBlank()) {
-                        header("Cookie", effectiveCookies)
-                    }
-                    if (startFrom > 0L) {
-                        header("Range", "bytes=$startFrom-")
-                    }
+        try {
+            while (true) {
+                attempt++
+                if (attempt > maxAttempts) {
+                    target.delete()
+                    throw Exception("Unduhan gagal setelah $maxAttempts percobaan: $url")
                 }
-            val req = reqBuilder.build()
-            try {
-                Http.downloadClient.newCall(req).execute().use { resp ->
-                    if (resp.code == 416) { // sudah lengkap
-                        return target
-                    }
-                    check(resp.isSuccessful) { "HTTP ${resp.code} saat mengunduh media" }
-                    val body = resp.body ?: throw Exception("Respons kosong saat mengunduh")
-                    val appending = resp.code == 206 && startFrom > 0
-                    if (!appending) {
-                        startFrom = 0
-                        target.delete()
-                    }
-                    val total = body.contentLength()
-                    val totalExpected = if (total > 0L) startFrom + total else -1L
-                    var readTotal = startFrom
-                    var lastReportAt = 0L
-                    onProgress(readTotal, totalExpected)
-                    val out = java.io.FileOutputStream(target, appending)
-                    try {
-                        val source = body.byteStream()
-                        val buf = ByteArray(64 * 1024)
-                        while (true) {
-                            val n = source.read(buf)
-                            if (n < 0) break
-                            out.write(buf, 0, n)
-                            readTotal += n
-                            val now = System.currentTimeMillis()
-                            if (now - lastReportAt >= 80L) {
-                                lastReportAt = now
-                                onProgress(readTotal, totalExpected)
-                            }
+                val ua = if (attempt % 2 == 1) Http.UA_MOBILE else chromeAndroidUa
+                val reqBuilder = Request.Builder()
+                    .url(url)
+                    .header("User-Agent", ua)
+                    .apply {
+                        refererHeader?.let { header("Referer", it) }
+                        if (!effectiveCookies.isNullOrBlank()) {
+                            header("Cookie", effectiveCookies)
                         }
-                        out.flush()
-                        onProgress(readTotal, if (totalExpected > 0L) totalExpected else readTotal)
-                    } finally {
-                        out.close()
+                        if (startFrom > 0L) {
+                            header("Range", "bytes=$startFrom-")
+                        }
                     }
+                val req = reqBuilder.build()
+                try {
+                    Http.downloadClient.newCall(req).execute().use { resp ->
+                        if (resp.code == 416) { // sudah lengkap
+                            return target
+                        }
+                        check(resp.isSuccessful) { "HTTP ${resp.code} saat mengunduh media" }
+                        val body = resp.body ?: throw Exception("Respons kosong saat mengunduh")
+                        val appending = resp.code == 206 && startFrom > 0
+                        if (!appending) {
+                            startFrom = 0
+                            target.delete()
+                        }
+                        val total = body.contentLength()
+                        val totalExpected = if (total > 0L) startFrom + total else -1L
+                        var readTotal = startFrom
+                        var lastReportAt = 0L
+                        onProgress(readTotal, totalExpected)
+                        val out = java.io.FileOutputStream(target, appending)
+                        try {
+                            val source = body.byteStream()
+                            val buf = ByteArray(64 * 1024)
+                            while (true) {
+                                val n = source.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                                readTotal += n
+                                val now = System.currentTimeMillis()
+                                if (now - lastReportAt >= 80L) {
+                                    lastReportAt = now
+                                    onProgress(readTotal, totalExpected)
+                                }
+                            }
+                            out.flush()
+                            onProgress(readTotal, if (totalExpected > 0L) totalExpected else readTotal)
+                        } finally {
+                            out.close()
+                        }
+                    }
+                    return target
+                } catch (e: Exception) {
+                    if (e is IllegalStateException && e.message?.contains("403") == true && attempt < maxAttempts) {
+                        android.util.Log.w(LOG_TAG, "HTTP 403 untuk $url (attempt $attempt), berganti UA dan mencoba kembali...")
+                    } else if (e is java.io.IOException) {
+                        // Jaringan putus: coba resume dari panjang berkas saat ini.
+                        startFrom = target.length()
+                    }
+                    if (attempt >= maxAttempts) {
+                        target.delete()
+                        throw e
+                    }
+                    Thread.sleep(1500L * attempt)
                 }
-                return target
-            } catch (e: Exception) {
-                if (e is IllegalStateException && e.message?.contains("403") == true && attempt < maxAttempts) {
-                    android.util.Log.w(LOG_TAG, "HTTP 403 untuk $url (attempt $attempt), berganti UA dan mencoba kembali...")
-                } else if (e is java.io.IOException) {
-                    // Jaringan putus: coba resume dari panjang berkas saat ini.
-                    startFrom = target.length()
-                }
-                if (attempt == maxAttempts) throw e
-                Thread.sleep(1500L * attempt)
             }
+        } finally {
+            activeTempFileNames.remove(target.name)
         }
     }
 
@@ -613,6 +627,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         const val KEY_PLATFORM = "platform"
         const val TAG = "download"
         private const val LOG_TAG = "RaDownload"
+        internal val activeTempFileNames = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
     }
 }
 

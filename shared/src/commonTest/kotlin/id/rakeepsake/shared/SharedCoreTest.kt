@@ -6,9 +6,11 @@ import id.rakeepsake.data.SharedRosterTransfer
 import id.rakeepsake.shared.net.AppReleaseParser
 import id.rakeepsake.shared.net.CloudVerify
 import id.rakeepsake.shared.net.HlsPlaylistParser
+import id.rakeepsake.shared.net.HttpRawResponse
 import id.rakeepsake.shared.net.ReleaseFetchOutcome
 import id.rakeepsake.shared.net.ReleaseInfo
 import id.rakeepsake.shared.net.SharedInstagramResolver
+import id.rakeepsake.shared.net.SharedInstagramResolver.AuthRejectKind
 import id.rakeepsake.shared.net.SharedTiktokResolver
 import id.rakeepsake.shared.net.SharedTwitterResolver
 import id.rakeepsake.shared.net.VerifyOutcome
@@ -144,5 +146,51 @@ class SharedCoreTest {
         val members = SharedRosterTransfer.parseJson("""{"members":[{"nama_panggilan":"Christy","media_tiktok":"jkt48.christy","media_instagram":"jkt48.christy"}]}""")
         assertEquals(2, SharedRosterTransfer.toSharedAccounts(members).size)
         assertEquals("7400000000000000001", SharedTiktokResolver.videoIdFrom("https://www.tiktok.com/@a/video/7400000000000000001"))
+    }
+
+    @Test
+    fun instagramSessionNormalizationAndAuthClassifierWorkAcrossEdgeCases() {
+        val multiline = "csrftoken=realCsrf32\nsessionid=63367504599%3AtokXYZ%3A28; ds_user_id=63367504599"
+        val parsedMulti = SharedInstagramResolver.parseSession(multiline)
+        assertNotNull(parsedMulti)
+        assertEquals("63367504599%3AtokXYZ%3A28", parsedMulti.sessionId)
+        assertEquals("realCsrf32", parsedMulti.csrfToken)
+
+        val tsvDevTools = "csrftoken\tcsrfDev99\t.instagram.com\t/?a=1\nsessionid\t77123456%3AtokDev%3A12\t.instagram.com\t/?b=2"
+        val parsedTsv = SharedInstagramResolver.parseSession(tsvDevTools)
+        assertNotNull(parsedTsv)
+        assertEquals("77123456%3AtokDev%3A12", parsedTsv.sessionId)
+        assertEquals("csrfDev99", parsedTsv.csrfToken)
+
+        assertEquals(
+            "77123456%3AtokDev%3A12",
+            SharedInstagramResolver.normalizeSessionInput("  \"Cookie: sessionid=77123456%3AtokDev%3A12;\"  "),
+        )
+        assertEquals(null, SharedInstagramResolver.parseSession("V4DTou63X9qXcntHgM6awvtqAm0fcjNV"))
+
+        val cooldown401 = HttpRawResponse(
+            statusCode = 401,
+            body = """{"message":"Harap tunggu beberapa menit sebelum mencoba lagi.","require_login":true,"status":"fail"}""",
+            finalUrl = "https://www.instagram.com/api/v1/accounts/current_user/?edit=true",
+            setCookies = listOf("sessionid=\"\"; Max-Age=0"),
+        )
+        assertEquals(AuthRejectKind.RATE_LIMIT, SharedInstagramResolver.classifyAuthResponse(cooldown401))
+
+        val deleted302 = HttpRawResponse(
+            statusCode = 302,
+            body = "",
+            finalUrl = "https://www.instagram.com/accounts/edit/",
+            setCookies = listOf("sessionid=deleted; Max-Age=0"),
+            location = "https://www.instagram.com/accounts/login/?next=%2Faccounts%2Fedit%2F",
+        )
+        assertEquals(AuthRejectKind.EXPIRED, SharedInstagramResolver.classifyAuthResponse(deleted302))
+
+        val csrf403 = HttpRawResponse(
+            statusCode = 403,
+            body = """{"message":"CSRF token missing or incorrect","status":"fail"}""",
+            finalUrl = "https://www.instagram.com/api/v1/feed/reels_tray/",
+            setCookies = emptyList(),
+        )
+        assertEquals(AuthRejectKind.CSRF_ERROR, SharedInstagramResolver.classifyAuthResponse(csrf403))
     }
 }

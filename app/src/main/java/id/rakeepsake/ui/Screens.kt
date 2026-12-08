@@ -107,6 +107,22 @@ fun PostScreen(
     var showHeaderMenu by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
     var clipboardSuggestion by remember { mutableStateOf<String?>(null) }
+    var pendingPostDeleteId by remember { mutableStateOf<Long?>(null) }
+    val deletePostLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartIntentSenderForResult(),
+    ) { result ->
+        val postIdPending = pendingPostDeleteId
+        pendingPostDeleteId = null
+        if (result.resultCode == android.app.Activity.RESULT_OK && postIdPending != null) {
+            scope.launch(Dispatchers.IO) {
+                Storage.pruneRaKeepsakeEmptyDirs(context)
+                container.syncDeletedPostsWithStorage()
+                container.db.posts().markDeleted(postIdPending)
+                container.refreshLibrary()
+            }
+            Toast.makeText(context, "Berkas berhasil dihapus dari penyimpanan", Toast.LENGTH_SHORT).show()
+        }
+    }
 
     if (pendingLink != null && link.isBlank()) {
         link = pendingLink
@@ -557,19 +573,31 @@ fun PostScreen(
                         } else null,
                         onDelete = {
                             scope.launch(Dispatchers.IO) {
-                                val paths = post.filePaths.split("\n").filter { it.isNotBlank() }
-                                for (p in paths) {
-                                    runCatching {
-                                        val uri = Uri.parse(p)
-                                        if (uri.scheme == "content") {
-                                            Storage.deleteEntry(container.appContext, uri)
-                                        } else if (File(p).exists()) {
-                                            File(p).delete()
+                                val res = Storage.deletePostMediaFiles(container.appContext, post.filePaths)
+                                if (res.unownedUris.isNotEmpty() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                                    val pi = runCatching {
+                                        android.provider.MediaStore.createDeleteRequest(context.contentResolver, res.unownedUris)
+                                    }.getOrNull()
+                                    if (pi != null) {
+                                        pendingPostDeleteId = post.id
+                                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                            deletePostLauncher.launch(
+                                                androidx.activity.result.IntentSenderRequest.Builder(pi.intentSender).build(),
+                                            )
                                         }
+                                        return@launch
                                     }
                                 }
-                                container.db.posts().markDeleted(post.id)
-                                container.refreshLibrary()
+                                container.syncDeletedPostsWithStorage()
+                                if (res.remainingPaths.isEmpty()) {
+                                    container.db.posts().markDeleted(post.id)
+                                    container.refreshLibrary()
+                                } else {
+                                    container.refreshLibrary()
+                                    kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                        Toast.makeText(context, "Sebagian berkas gagal dihapus dari penyimpanan", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
                             }
                         },
                     )

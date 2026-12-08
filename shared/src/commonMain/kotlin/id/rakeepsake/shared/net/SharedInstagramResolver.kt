@@ -33,12 +33,19 @@ data class InstagramSession(
         return ("rk" + alpha).take(32).padEnd(22, '0')
     }
 
-    fun cookieHeader(): String = KtorHttp.mergeCookies(
+    fun authCookieHeader(includeSyntheticCsrf: Boolean = true): String = KtorHttp.mergeCookies(
         extraCookie,
         "sessionid=$sessionId",
-        "csrftoken=${effectiveCsrfToken()}",
+        if (includeSyntheticCsrf) "csrftoken=${effectiveCsrfToken()}" else csrfToken.takeIf { it.isNotBlank() }?.let { "csrftoken=$it" },
         dsUserId.takeIf { it.isNotBlank() }?.let { "ds_user_id=$it" },
     )
+
+    fun cookieHeader(): String = authCookieHeader(includeSyntheticCsrf = true)
+
+    fun withEncodedColons(): InstagramSession? {
+        if (!sessionId.contains(':') || sessionId.contains("%3A", ignoreCase = true)) return null
+        return copy(sessionId = sessionId.replace(":", "%3A"))
+    }
 }
 
 data class DashSegmentRef(
@@ -63,6 +70,9 @@ data class InstagramSessionStatus(
     val username: String? = null,
     val expired: Boolean = false,
     val challengeRequired: Boolean = false,
+    val rateLimited: Boolean = false,
+    val csrfError: Boolean = false,
+    val networkError: Boolean = false,
     val message: String = "",
 )
 
@@ -134,10 +144,17 @@ object SharedInstagramResolver {
     }
 
     private fun describeSession(rawCookie: String?, parsed: InstagramSession?): String {
-        val raw = rawCookie?.trim().orEmpty()
-        if (raw.isBlank()) return "sess=empty"
-        return "sess=${parsed != null} rawLen=${raw.length} sidLen=${parsed?.sessionId?.length ?: 0} " +
-            "hasCsrf=${parsed?.csrfToken?.isNotBlank() == true} dsId=${parsed?.dsUserId?.isNotBlank() == true}"
+        val raw = rawCookie.orEmpty()
+        val trimmed = raw.trim()
+        if (trimmed.isBlank()) return "sess=empty"
+        val prefix4 = trimmed.take(4).replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
+        val hasEncColon = raw.contains("%3A", ignoreCase = true)
+        val hasColon = raw.contains(':')
+        val hasSpace = raw.any { it == ' ' || it == '\t' || it == '\n' || it == '\r' }
+        val hasQuote = raw.contains('"') || raw.contains('\'')
+        return "sess=${parsed != null} rawLen=${raw.length} trimLen=${trimmed.length} pfx=$prefix4 " +
+            "pct3A=$hasEncColon colon=$hasColon space=$hasSpace quote=$hasQuote " +
+            "sidLen=${parsed?.sessionId?.length ?: 0} hasCsrf=${parsed?.csrfToken?.isNotBlank() == true} dsId=${parsed?.dsUserId?.isNotBlank() == true}"
     }
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
@@ -178,32 +195,48 @@ object SharedInstagramResolver {
         val fetchedAt: Long,
     )
 
-    private enum class AuthRejectKind { NONE, EXPIRED, CHALLENGE }
+    enum class AuthRejectKind { NONE, EXPIRED, CHALLENGE, RATE_LIMIT, CSRF_ERROR }
+
+    private data class AuthHydrationCacheEntry(
+        val session: InstagramSession,
+        val fetchedAt: Long,
+    )
 
     private val cacheMutex = Mutex()
     private val userIdCache = mutableMapOf<String, String>()
     private val expiredSessions = mutableMapOf<String, ExpiredSessionEntry>()
+    private val authHydrationCache = mutableMapOf<String, AuthHydrationCacheEntry>()
     private var anonBootstrap: AnonBootstrap? = null
     private var trayCache: TrayCacheEntry? = null
+
+    private fun canonicalSessionKey(sessionId: String): String =
+        TextCodec.decodeUrlParam(sessionId.trim())
 
     suspend fun clearExpiredSessionCache(sessionCookie: String? = null) {
         val parsed = parseSession(sessionCookie)
         cacheMutex.withLock {
+            anonBootstrap = null
             if (parsed == null) {
                 expiredSessions.clear()
+                authHydrationCache.clear()
                 trayCache = null
             } else {
+                val canon = canonicalSessionKey(parsed.sessionId)
                 expiredSessions.remove(parsed.sessionId)
-                if (trayCache?.sessionId == parsed.sessionId) trayCache = null
+                expiredSessions.remove(canon)
+                authHydrationCache.remove(canon)
+                if (trayCache != null && canonicalSessionKey(trayCache!!.sessionId) == canon) trayCache = null
             }
         }
     }
 
     suspend fun isSessionMarkedExpired(sessionCookie: String?): Boolean {
         val parsed = parseSession(sessionCookie) ?: return false
+        val canon = canonicalSessionKey(parsed.sessionId)
         return cacheMutex.withLock {
-            val entry = expiredSessions[parsed.sessionId] ?: return@withLock false
+            val entry = expiredSessions[canon] ?: expiredSessions[parsed.sessionId] ?: return@withLock false
             if (TimeUtil.currentTimeMillis() - entry.markedAt > EXPIRED_RECHECK_MS) {
+                expiredSessions.remove(canon)
                 expiredSessions.remove(parsed.sessionId)
                 false
             } else {
@@ -214,39 +247,70 @@ object SharedInstagramResolver {
 
     suspend fun lastSessionAuthWarning(sessionCookie: String?): String? {
         val parsed = parseSession(sessionCookie) ?: return null
+        val canon = canonicalSessionKey(parsed.sessionId)
         return cacheMutex.withLock {
-            val entry = expiredSessions[parsed.sessionId] ?: return@withLock null
+            val entry = expiredSessions[canon] ?: expiredSessions[parsed.sessionId] ?: return@withLock null
             if (TimeUtil.currentTimeMillis() - entry.markedAt > EXPIRED_RECHECK_MS) null else entry.reason
         }
     }
 
     private suspend fun markSessionAuthRejected(session: InstagramSession, kind: AuthRejectKind) {
-        if (kind == AuthRejectKind.NONE) return
+        if (kind != AuthRejectKind.EXPIRED && kind != AuthRejectKind.CHALLENGE) return
+        val canon = canonicalSessionKey(session.sessionId)
+        diag("markSessionAuthRejected canonPfx=${canon.take(4)} kind=$kind")
         val reason = if (kind == AuthRejectKind.CHALLENGE) {
             "Instagram meminta verifikasi keamanan (challenge) untuk akun ini. Selesaikan di instagram.com lalu login ulang."
         } else {
             "Session ID Instagram sudah kedaluwarsa atau logout. Login ulang atau perbarui Session ID di Setelan -> Lanjutan."
         }
         cacheMutex.withLock {
-            expiredSessions[session.sessionId] = ExpiredSessionEntry(
+            expiredSessions[canon] = ExpiredSessionEntry(
                 markedAt = TimeUtil.currentTimeMillis(),
                 challengeRequired = kind == AuthRejectKind.CHALLENGE,
                 reason = reason,
             )
-            if (trayCache?.sessionId == session.sessionId) trayCache = null
+            authHydrationCache.remove(canon)
+            if (trayCache != null && canonicalSessionKey(trayCache!!.sessionId) == canon) trayCache = null
         }
     }
 
-    private fun detectAuthRejection(raw: HttpRawResponse): AuthRejectKind {
+    private fun isRateLimitBody(body: String): Boolean {
+        if (body.isBlank()) return false
+        return body.contains("wait a few minutes", ignoreCase = true) ||
+            body.contains("harap tunggu beberapa menit", ignoreCase = true) ||
+            body.contains("tunggu beberapa menit", ignoreCase = true) ||
+            body.contains("too many requests", ignoreCase = true) ||
+            body.contains("rate_limit", ignoreCase = true) ||
+            body.contains("feedback_required", ignoreCase = true) ||
+            body.contains("try again later", ignoreCase = true)
+    }
+
+    fun classifyAuthResponse(raw: HttpRawResponse): AuthRejectKind {
         val loc = raw.location.lowercase()
         val hasDeletedCookie = raw.setCookies.any { sc ->
             val head = sc.substringBefore(';').trim().lowercase()
             head == "sessionid=\"\"" || head == "sessionid=deleted" || head == "sessionid="
         }
-        if (loc.contains("/challenge") || raw.body.contains("challenge_required", true) || raw.body.contains("checkpoint_required", true)) {
+        // Urutan kritis: Instagram sering mengembalikan 401 + Set-Cookie sessionid="" + require_login=true
+        // bersamaan dengan pesan cooldown "Harap tunggu beberapa menit sebelum mencoba lagi."
+        if (raw.statusCode == 429 || isRateLimitBody(raw.body)) {
+            return AuthRejectKind.RATE_LIMIT
+        }
+        if (loc.contains("/challenge") ||
+            loc.contains("/checkpoint") ||
+            loc.contains("/consent") ||
+            loc.contains("/two_factor") ||
+            raw.body.contains("challenge_required", true) ||
+            raw.body.contains("checkpoint_required", true) ||
+            raw.body.contains("consent_required", true) ||
+            raw.body.contains("two_factor_required", true)
+        ) {
             return AuthRejectKind.CHALLENGE
         }
-        if (hasDeletedCookie || loc.contains("/accounts/login") || loc == "https://www.instagram.com/" || loc == "https://www.instagram.com") {
+        if (raw.statusCode == 403 && (raw.body.contains("csrf", true) || (!raw.body.contains("login_required", true) && !raw.body.contains("\"require_login\":true", true) && !hasDeletedCookie && !loc.contains("/accounts/login")))) {
+            return AuthRejectKind.CSRF_ERROR
+        }
+        if (hasDeletedCookie || loc.contains("/accounts/login")) {
             return AuthRejectKind.EXPIRED
         }
         if (raw.statusCode == 401 && (raw.body.contains("login_required", true) || raw.body.contains("\"require_login\":true", true))) {
@@ -256,6 +320,24 @@ object SharedInstagramResolver {
             return AuthRejectKind.EXPIRED
         }
         return AuthRejectKind.NONE
+    }
+
+    private fun detectAuthRejection(raw: HttpRawResponse): AuthRejectKind = classifyAuthResponse(raw)
+
+    private fun parseSetCookiePairs(setCookies: List<String>): Map<String, String> {
+        val pairs = LinkedHashMap<String, String>()
+        for (sc in setCookies) {
+            val kv = sc.substringBefore(';').trim()
+            val eq = kv.indexOf('=')
+            if (eq > 0) {
+                val k = kv.substring(0, eq).trim().lowercase()
+                val v = kv.substring(eq + 1).trim().trim('"')
+                if (v.isNotEmpty() && v.lowercase() != "deleted") {
+                    pairs[k] = v
+                }
+            }
+        }
+        return pairs
     }
 
     private suspend fun ensureAnonBootstrap(): AnonBootstrap? {
@@ -273,12 +355,7 @@ object SharedInstagramResolver {
                 ),
                 followRedirects = false,
             )
-            val pairs = LinkedHashMap<String, String>()
-            for (sc in home.setCookies) {
-                val kv = sc.substringBefore(';').trim()
-                val eq = kv.indexOf('=')
-                if (eq > 0) pairs[kv.substring(0, eq).trim()] = kv.substring(eq + 1).trim().trim('"')
-            }
+            val pairs = parseSetCookiePairs(home.setCookies)
             val lsd = Regex(""""LSD"\s*,\s*\[\s*\]\s*,\s*\{"token"\s*:\s*"([^"]+)"""").find(home.body)?.groupValues?.getOrNull(1).orEmpty()
             val boot = AnonBootstrap(
                 csrfToken = pairs["csrftoken"].orEmpty(),
@@ -294,8 +371,62 @@ object SharedInstagramResolver {
         }.getOrNull()
     }
 
+    private fun extractViewerUsernameFromHtml(html: String): String? {
+        if (html.isBlank()) return null
+        val patterns = listOf(
+            Regex(""""viewer"\s*:\s*\{[^}]{0,400}"username"\s*:\s*"([A-Za-z0-9_.]{1,40})""""),
+            Regex(""""username"\s*:\s*"([A-Za-z0-9_.]{1,40})"[^}]{0,260}"is_supervised_user""""),
+            Regex(""""PolarisViewer"[^}]{0,500}"username"\s*:\s*"([A-Za-z0-9_.]{1,40})""""),
+        )
+        for (p in patterns) {
+            val hit = p.find(html)?.groupValues?.getOrNull(1)?.trim()
+            if (!hit.isNullOrBlank() && !hit.equals("instagram", ignoreCase = true)) return hit
+        }
+        return null
+    }
+
     internal suspend fun hydrateSession(session: InstagramSession): InstagramSession {
         if (session.csrfToken.isNotBlank() && session.extraCookie.contains("mid=", true)) return session
+        val canon = canonicalSessionKey(session.sessionId)
+        val cachedAuth = cacheMutex.withLock {
+            authHydrationCache[canon]?.takeIf { TimeUtil.currentTimeMillis() - it.fetchedAt < ANON_COOKIE_TTL_MS }
+        }
+        if (cachedAuth != null) return cachedAuth.session
+
+        // Ambil csrftoken & mid ASLI memakai cookie pengguna (bukan token anonim/sintetik "rk...").
+        val authBoot = runCatchingNonCancel {
+            KtorHttp.getRaw(
+                "https://www.instagram.com/accounts/edit/",
+                referer = "https://www.instagram.com/",
+                headers = mapOf(
+                    "User-Agent" to KtorHttp.UA_WEB,
+                    "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                    "Accept-Language" to "id-ID,id;q=0.9,en-US;q=0.8",
+                    "Cookie" to session.authCookieHeader(includeSyntheticCsrf = false),
+                ),
+                followRedirects = false,
+            )
+        }.getOrNull()
+        if (authBoot != null && classifyAuthResponse(authBoot) == AuthRejectKind.NONE) {
+            val pairs = parseSetCookiePairs(authBoot.setCookies)
+            val realCsrf = session.csrfToken.ifBlank { pairs["csrftoken"].orEmpty() }
+            val extra = KtorHttp.mergeCookies(
+                session.extraCookie,
+                pairs["mid"]?.let { "mid=$it" },
+                pairs["ig_did"]?.let { "ig_did=$it" },
+                pairs["rur"]?.let { "rur=$it" },
+            )
+            if (realCsrf.isNotBlank() || extra.isNotBlank()) {
+                val hydrated = session.copy(csrfToken = realCsrf, extraCookie = extra)
+                if (realCsrf.isNotBlank()) {
+                    cacheMutex.withLock {
+                        authHydrationCache[canon] = AuthHydrationCacheEntry(hydrated, TimeUtil.currentTimeMillis())
+                    }
+                }
+                return hydrated
+            }
+        }
+
         val boot = ensureAnonBootstrap() ?: return session
         val extra = KtorHttp.mergeCookies(
             session.extraCookie,
@@ -309,71 +440,287 @@ object SharedInstagramResolver {
     }
 
     /** Verifikasi langsung apakah Session ID Instagram masih aktif diterima instagram.com. */
-    suspend fun verifySession(sessionCookie: String?): InstagramSessionStatus {
+    suspend fun verifySession(sessionCookie: String?): InstagramSessionStatus =
+        verifySessionWithFetcher(sessionCookie) { url, referer, headers ->
+            KtorHttp.getRaw(url, referer = referer, headers = headers, followRedirects = false)
+        }
+
+    suspend fun verifySessionWithFetcher(
+        sessionCookie: String?,
+        fetcher: suspend (url: String, referer: String?, headers: Map<String, String>) -> HttpRawResponse,
+    ): InstagramSessionStatus {
+        val rawTrimmed = sessionCookie?.trim().orEmpty()
+        if (rawTrimmed.isBlank()) {
+            return InstagramSessionStatus(false, message = "Session ID Instagram belum diisi.")
+        }
         val parsed = parseSession(sessionCookie)
-            ?: return InstagramSessionStatus(false, message = "Session ID Instagram belum diisi atau formatnya tidak dikenali.")
-        clearExpiredSessionCache(sessionCookie)
-        val hydrated = hydrateSession(parsed)
-        val editCheck = runCatchingNonCancel {
-            KtorHttp.getRaw(
-                "https://www.instagram.com/api/v1/accounts/current_user/?edit=true",
-                referer = "https://www.instagram.com/accounts/edit/",
-                headers = buildApiHeaders(hydrated),
-                followRedirects = false,
-            )
-        }.getOrNull()
-        if (editCheck != null) {
-            val rej = detectAuthRejection(editCheck)
-            if (rej != AuthRejectKind.NONE) {
-                markSessionAuthRejected(parsed, rej)
-                val msg = if (rej == AuthRejectKind.CHALLENGE) {
-                    "Instagram meminta verifikasi keamanan (challenge). Masuk lewat browser lalu login ulang."
-                } else {
-                    "Session ID kedaluwarsa atau sudah logout dari Instagram. Silakan Login Instagram lagi."
-                }
-                return InstagramSessionStatus(false, expired = rej == AuthRejectKind.EXPIRED, challengeRequired = rej == AuthRejectKind.CHALLENGE, message = msg)
+        diag("verifySession START ${describeSession(sessionCookie, parsed)}")
+        if (parsed == null) {
+            val looksLikeCsrfOnly = !rawTrimmed.contains(':') &&
+                !rawTrimmed.contains("%3A", ignoreCase = true) &&
+                !rawTrimmed.contains('=') &&
+                !rawTrimmed.contains('\t') &&
+                rawTrimmed.all { it.isLetterOrDigit() || it == '-' || it == '_' } &&
+                rawTrimmed.length in 16..64
+            val msg = if (looksLikeCsrfOnly) {
+                "Format tidak valid: nilai tersebut tampak seperti csrftoken (tanpa ID & ':' / '%3A'), bukan sessionid. Salin cookie sessionid dari instagram.com atau pakai Login Instagram."
+            } else {
+                "Format Session ID Instagram tidak dikenali. Pastikan menempel cookie sessionid yang valid."
             }
-            if (editCheck.isSuccessful) {
-                val root = runCatching { json.parseToJsonElement(editCheck.body) as? JsonObject }.getOrNull()
-                val userObj = root?.get("user") as? JsonObject
-                val uname = userObj?.str("username")?.takeIf { it.isNotBlank() }
-                if (uname != null || root?.str("status") == "ok") {
+            return InstagramSessionStatus(false, message = msg)
+        }
+
+        clearExpiredSessionCache(sessionCookie)
+
+        suspend fun runProbeWithSession(baseSession: InstagramSession): InstagramSessionStatus {
+            val editPageHeaders = mapOf(
+                "User-Agent" to KtorHttp.UA_WEB,
+                "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language" to "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7",
+                "Cookie" to baseSession.authCookieHeader(includeSyntheticCsrf = false),
+            )
+            val editPageRes = runCatchingNonCancel {
+                fetcher("https://www.instagram.com/accounts/edit/", "https://www.instagram.com/", editPageHeaders)
+            }
+            var hydrated = baseSession
+            var editPageAuthenticated = false
+            var htmlUsername: String? = null
+            var lastNetworkFailure: Throwable? = editPageRes.exceptionOrNull()
+
+            val editPage = editPageRes.getOrNull()
+            if (editPage != null) {
+                val scNames = editPage.setCookies.map { it.substringBefore('=') }
+                diag(
+                    "verifySession accounts_edit -> code=${editPage.statusCode} loc=${sanitizeLoc(editPage.location)} " +
+                        "setCookies=$scNames bodyLen=${editPage.body.length}",
+                )
+                val pageKind = classifyAuthResponse(editPage)
+                when (pageKind) {
+                    AuthRejectKind.EXPIRED -> {
+                        val alt = baseSession.withEncodedColons()
+                        if (alt != null && baseSession == parsed) {
+                            diag("verifySession retrying with URL-encoded %3A colon")
+                            val altStatus = runProbeWithSession(alt)
+                            if (altStatus.valid || !altStatus.expired) return altStatus
+                        }
+                        markSessionAuthRejected(parsed, AuthRejectKind.EXPIRED)
+                        return InstagramSessionStatus(
+                            valid = false,
+                            expired = true,
+                            message = "Session ID kedaluwarsa atau sudah logout dari Instagram. Silakan Login Instagram lagi.",
+                        )
+                    }
+                    AuthRejectKind.CHALLENGE -> {
+                        markSessionAuthRejected(parsed, AuthRejectKind.CHALLENGE)
+                        return InstagramSessionStatus(
+                            valid = false,
+                            challengeRequired = true,
+                            message = "Instagram meminta verifikasi keamanan (challenge / persetujuan akun). Buka instagram.com atau Login Instagram ulang.",
+                        )
+                    }
+                    AuthRejectKind.RATE_LIMIT -> {
+                        return InstagramSessionStatus(
+                            valid = false,
+                            rateLimited = true,
+                            message = "Instagram membatasi sementara (rate limit / tunggu beberapa menit). Session belum tentu kedaluwarsa — coba tes lagi nanti.",
+                        )
+                    }
+                    else -> {
+                        val pageCookies = parseSetCookiePairs(editPage.setCookies)
+                        val realCsrf = baseSession.csrfToken.ifBlank { pageCookies["csrftoken"].orEmpty() }
+                        val extra = KtorHttp.mergeCookies(
+                            baseSession.extraCookie,
+                            pageCookies["mid"]?.let { "mid=$it" },
+                            pageCookies["ig_did"]?.let { "ig_did=$it" },
+                            pageCookies["rur"]?.let { "rur=$it" },
+                        )
+                        hydrated = baseSession.copy(csrfToken = realCsrf, extraCookie = extra)
+                        htmlUsername = extractViewerUsernameFromHtml(editPage.body)
+                        val looksLikeLoginWallHtml = editPage.body.contains("/accounts/login/", true) &&
+                            htmlUsername == null &&
+                            !editPage.body.contains("PolarisViewer", true) &&
+                            !editPage.body.contains("viewerId", true)
+                        editPageAuthenticated = editPage.isSuccessful && !looksLikeLoginWallHtml &&
+                            (htmlUsername != null || editPage.body.contains("PolarisViewer", true) || editPage.body.contains("viewerId", true) || realCsrf.isNotBlank())
+                        diag(
+                            "verifySession hydrated: csrfSrc=${if (baseSession.csrfToken.isNotBlank()) "input" else if (realCsrf.isNotBlank()) "accountsEdit" else "syntheticRk"} " +
+                                "hasMid=${hydrated.extraCookie.contains("mid=", true)} editAuth=$editPageAuthenticated htmlUser=$htmlUsername",
+                        )
+                    }
+                }
+            } else {
+                diag("verifySession accounts_edit THROW ${lastNetworkFailure?.let { "${it::class.simpleName}: ${it.message?.take(80)}" }}")
+            }
+
+            if (hydrated.csrfToken.isBlank()) {
+                hydrated = hydrateSession(hydrated)
+            }
+
+            val trayRes = runCatchingNonCancel {
+                fetcher(
+                    "https://www.instagram.com/api/v1/feed/reels_tray/",
+                    "https://www.instagram.com/",
+                    buildApiHeaders(hydrated, referer = "https://www.instagram.com/"),
+                )
+            }
+            if (trayRes.isFailure) lastNetworkFailure = trayRes.exceptionOrNull()
+            val trayRaw = trayRes.getOrNull()
+            var trayRateLimited = false
+            var trayCsrfError = false
+            if (trayRaw != null) {
+                val scNames = trayRaw.setCookies.map { it.substringBefore('=') }
+                diag(
+                    "verifySession reels_tray -> code=${trayRaw.statusCode} loc=${sanitizeLoc(trayRaw.location)} " +
+                        "setCookies=$scNames ${jsonErrorHint(trayRaw.body)}",
+                )
+                if (trayRaw.isSuccessful && trayRaw.body.contains("\"tray\"")) {
+                    cacheMutex.withLock {
+                        trayCache = TrayCacheEntry(parsed.sessionId, trayRaw.body, TimeUtil.currentTimeMillis())
+                        authHydrationCache[canonicalSessionKey(parsed.sessionId)] = AuthHydrationCacheEntry(hydrated, TimeUtil.currentTimeMillis())
+                    }
+                    // Opsional ambil username bila current_user tersedia (abaikan jika current_user kena 401/429 cooldown).
+                    val uname = htmlUsername ?: runCatchingNonCancel {
+                        val cu = fetcher(
+                            "https://www.instagram.com/api/v1/accounts/current_user/?edit=true",
+                            "https://www.instagram.com/accounts/edit/",
+                            buildApiHeaders(hydrated, referer = "https://www.instagram.com/accounts/edit/"),
+                        )
+                        if (cu.isSuccessful) {
+                            (json.parseToJsonElement(cu.body) as? JsonObject)
+                                ?.get("user")?.let { it as? JsonObject }?.str("username")?.takeIf { it.isNotBlank() }
+                        } else null
+                    }.getOrNull()
                     return InstagramSessionStatus(
                         valid = true,
                         username = uname,
-                        message = if (uname != null) "Session Instagram aktif (@$uname)." else "Session Instagram aktif.",
+                        message = if (uname != null) "Session Instagram aktif (@$uname)." else "Session Instagram aktif dan terverifikasi.",
                     )
                 }
+                when (val trayRej = classifyAuthResponse(trayRaw)) {
+                    AuthRejectKind.EXPIRED -> {
+                        markSessionAuthRejected(parsed, AuthRejectKind.EXPIRED)
+                        return InstagramSessionStatus(
+                            valid = false,
+                            expired = true,
+                            message = "Session ID kedaluwarsa atau sudah logout dari Instagram. Silakan Login Instagram lagi.",
+                        )
+                    }
+                    AuthRejectKind.CHALLENGE -> {
+                        markSessionAuthRejected(parsed, AuthRejectKind.CHALLENGE)
+                        return InstagramSessionStatus(
+                            valid = false,
+                            challengeRequired = true,
+                            message = "Instagram meminta verifikasi keamanan (challenge). Masuk lewat browser lalu login ulang.",
+                        )
+                    }
+                    AuthRejectKind.RATE_LIMIT -> trayRateLimited = true
+                    AuthRejectKind.CSRF_ERROR -> trayCsrfError = true
+                    AuthRejectKind.NONE -> Unit
+                }
+            } else {
+                diag("verifySession reels_tray THROW ${trayRes.exceptionOrNull()?.let { "${it::class.simpleName}: ${it.message?.take(80)}" }}")
             }
-        }
 
-        val trayRaw = runCatchingNonCancel {
-            KtorHttp.getRaw(
-                "https://www.instagram.com/api/v1/feed/reels_tray/",
-                referer = "https://www.instagram.com/",
-                headers = buildApiHeaders(hydrated),
-                followRedirects = false,
-            )
-        }.getOrNull()
-        if (trayRaw != null) {
-            val rej = detectAuthRejection(trayRaw)
-            if (rej != AuthRejectKind.NONE) {
-                markSessionAuthRejected(parsed, rej)
-                return InstagramSessionStatus(
-                    valid = false,
-                    expired = rej == AuthRejectKind.EXPIRED,
-                    challengeRequired = rej == AuthRejectKind.CHALLENGE,
-                    message = "Session ID Instagram ditolak / sudah kedaluwarsa. Silakan Login Instagram lagi.",
+            val cuRes = runCatchingNonCancel {
+                fetcher(
+                    "https://www.instagram.com/api/v1/accounts/current_user/?edit=true",
+                    "https://www.instagram.com/accounts/edit/",
+                    buildApiHeaders(hydrated, referer = "https://www.instagram.com/accounts/edit/"),
                 )
             }
-            if (trayRaw.isSuccessful && trayRaw.body.contains("\"tray\"")) {
-                cacheMutex.withLock {
-                    trayCache = TrayCacheEntry(parsed.sessionId, trayRaw.body, TimeUtil.currentTimeMillis())
+            if (cuRes.isFailure) lastNetworkFailure = cuRes.exceptionOrNull()
+            val editCheck = cuRes.getOrNull()
+            var cuRateLimited = false
+            var cuCsrfError = false
+            if (editCheck != null) {
+                val scNames = editCheck.setCookies.map { it.substringBefore('=') }
+                diag(
+                    "verifySession current_user -> code=${editCheck.statusCode} loc=${sanitizeLoc(editCheck.location)} " +
+                        "setCookies=$scNames ${jsonErrorHint(editCheck.body)}",
+                )
+                if (editCheck.isSuccessful) {
+                    val root = runCatching { json.parseToJsonElement(editCheck.body) as? JsonObject }.getOrNull()
+                    val userObj = root?.get("user") as? JsonObject
+                    val uname = userObj?.str("username")?.takeIf { it.isNotBlank() } ?: htmlUsername
+                    if (uname != null || root?.str("status") == "ok") {
+                        cacheMutex.withLock {
+                            authHydrationCache[canonicalSessionKey(parsed.sessionId)] = AuthHydrationCacheEntry(hydrated, TimeUtil.currentTimeMillis())
+                        }
+                        return InstagramSessionStatus(
+                            valid = true,
+                            username = uname,
+                            message = if (uname != null) "Session Instagram aktif (@$uname)." else "Session Instagram aktif.",
+                        )
+                    }
                 }
-                return InstagramSessionStatus(true, message = "Session Instagram aktif dan terverifikasi.")
+                when (classifyAuthResponse(editCheck)) {
+                    AuthRejectKind.EXPIRED -> {
+                        if (!editPageAuthenticated) {
+                            markSessionAuthRejected(parsed, AuthRejectKind.EXPIRED)
+                            return InstagramSessionStatus(
+                                valid = false,
+                                expired = true,
+                                message = "Session ID kedaluwarsa atau sudah logout dari Instagram. Silakan Login Instagram lagi.",
+                            )
+                        }
+                        diag("verifySession ignoring current_user 401 since accounts/edit authenticated user")
+                    }
+                    AuthRejectKind.CHALLENGE -> {
+                        markSessionAuthRejected(parsed, AuthRejectKind.CHALLENGE)
+                        return InstagramSessionStatus(
+                            valid = false,
+                            challengeRequired = true,
+                            message = "Instagram meminta verifikasi keamanan (challenge). Masuk lewat browser lalu login ulang.",
+                        )
+                    }
+                    AuthRejectKind.RATE_LIMIT -> cuRateLimited = true
+                    AuthRejectKind.CSRF_ERROR -> cuCsrfError = true
+                    AuthRejectKind.NONE -> Unit
+                }
+            } else {
+                diag("verifySession current_user THROW ${cuRes.exceptionOrNull()?.let { "${it::class.simpleName}: ${it.message?.take(80)}" }}")
             }
+
+            if (editPageAuthenticated) {
+                return InstagramSessionStatus(
+                    valid = true,
+                    username = htmlUsername,
+                    message = if (htmlUsername != null) {
+                        "Session Instagram aktif (@$htmlUsername)."
+                    } else {
+                        "Session Instagram aktif (halaman akun terautentikasi)."
+                    },
+                )
+            }
+            if (trayRateLimited || cuRateLimited) {
+                return InstagramSessionStatus(
+                    valid = false,
+                    rateLimited = true,
+                    message = "Instagram sedang membatasi permintaan (rate limit / tunggu beberapa menit). Status sesi belum bisa dipastikan — tidak ditandai kedaluwarsa.",
+                )
+            }
+            if (trayCsrfError || cuCsrfError) {
+                return InstagramSessionStatus(
+                    valid = false,
+                    csrfError = true,
+                    message = "Server Instagram menolak header CSRF/permintaan (HTTP 403). Gunakan Login Instagram atau tempel cookie lengkap (sessionid + csrftoken).",
+                )
+            }
+            if (editPage == null && trayRaw == null && editCheck == null) {
+                return InstagramSessionStatus(
+                    valid = false,
+                    networkError = true,
+                    message = "Gagal menghubungi Instagram (timeout atau gangguan jaringan). Session tetap disimpan — coba tes lagi nanti.",
+                )
+            }
+            return InstagramSessionStatus(
+                valid = false,
+                networkError = true,
+                message = "Respons server Instagram tidak menentu saat verifikasi. Status belum pasti — coba tes lagi beberapa saat.",
+            )
         }
-        return InstagramSessionStatus(false, message = "Gagal memverifikasi Session Instagram ke server. Coba lagi nanti.")
+
+        return runProbeWithSession(parsed)
     }
 
     private val IG_HOSTS = setOf(
@@ -497,27 +844,57 @@ object SharedInstagramResolver {
     fun parseSession(rawCookie: String?): InstagramSession? {
         var raw = rawCookie?.trim().orEmpty()
         if (raw.isBlank()) return null
+        fun unwrapOuterQuotes(s: String): String {
+            var cur = s.trim()
+            while ((cur.startsWith("\"") && cur.endsWith("\"") && cur.length >= 2) ||
+                (cur.startsWith("'") && cur.endsWith("'") && cur.length >= 2)
+            ) {
+                cur = cur.substring(1, cur.length - 1).trim()
+            }
+            return cur
+        }
+        raw = unwrapOuterQuotes(raw)
         if (raw.startsWith("cookie:", ignoreCase = true)) {
             raw = raw.substringAfter(':').trim()
         }
-        if ((raw.startsWith("\"") && raw.endsWith("\"")) || (raw.startsWith("'") && raw.endsWith("'"))) {
-            raw = raw.substring(1, raw.length - 1).trim()
-        }
-        val pairs: Map<String, String> = if (raw.contains("=") || raw.contains(";")) {
+        raw = unwrapOuterQuotes(raw).trimEnd(';').trim()
+        if (raw.isBlank()) return null
+
+        val lines = raw.lines().map { it.trim() }.filter { it.isNotBlank() }
+        val pairs: Map<String, String> = if (lines.any { it.contains('\t') }) {
+            val map = LinkedHashMap<String, String>()
+            val knownKeys = setOf("sessionid", "csrftoken", "ds_user_id", "mid", "ig_did", "rur", "datr", "ig_nrcb", "ps_l", "ps_n", "wd")
+            for (line in lines) {
+                val cols = line.split('\t').map { it.trim().trim('"', '\'') }.filter { it.isNotBlank() }
+                if (cols.isEmpty()) continue
+                val key = cols[0].lowercase()
+                if (cols.size >= 2 && key in knownKeys) {
+                    map[key] = cols[1].trimEnd(';')
+                } else if (cols.size == 1 && (cols[0].contains(':') || cols[0].contains("%3A", true))) {
+                    if (!map.containsKey("sessionid")) map["sessionid"] = cols[0].trimEnd(';')
+                } else {
+                    cols.firstOrNull { it.contains(':') || it.contains("%3A", ignoreCase = true) }?.let { cand ->
+                        if (!map.containsKey("sessionid")) map["sessionid"] = cand.trimEnd(';')
+                    }
+                }
+            }
+            if (map.isEmpty() && raw.contains("=")) {
+                KtorHttp.parseCookiePairs(raw).entries.associate { (k, v) -> k.lowercase() to v.trim().trim('"', '\'') }
+            } else {
+                map
+            }
+        } else if (raw.contains("=") || raw.contains(";") || lines.size > 1) {
             KtorHttp.parseCookiePairs(raw).entries.associate { (k, v) ->
                 k.lowercase() to v.trim().trim('"', '\'')
             }
-        } else if (raw.contains('\t')) {
-            val cols = raw.split('\t').map { it.trim().trim('"', '\'') }.filter { it.isNotBlank() }
-            if (cols.size >= 2 && cols[0].equals("sessionid", ignoreCase = true)) {
-                mapOf("sessionid" to cols[1])
-            } else {
-                mapOf("sessionid" to (cols.firstOrNull { it.contains(':') || it.contains("%3A", true) } ?: cols.last()))
-            }
         } else {
-            mapOf("sessionid" to raw.trim('"', '\''))
+            val cleanTok = raw.trim('"', '\'', ';', ' ')
+            if (!cleanTok.contains(':') && !cleanTok.contains("%3A", ignoreCase = true)) {
+                return null
+            }
+            mapOf("sessionid" to cleanTok)
         }
-        val sessionId = pairs["sessionid"]?.trim().orEmpty()
+        val sessionId = pairs["sessionid"]?.trim()?.trim('"', '\'')?.trimEnd(';')?.trim().orEmpty()
         if (sessionId.isBlank()) return null
 
         val derivedUserId = TextCodec.decodeUrlParam(sessionId)
@@ -532,6 +909,23 @@ object SharedInstagramResolver {
         }.entries.joinToString("; ") { "${it.key}=${it.value}" }
 
         return InstagramSession(sessionId, dsUserId, csrfToken, filteredExtra)
+    }
+
+    /** Menormalisasi tempelan cookie / sessionid untuk disimpan konsisten di SettingsStore. */
+    fun normalizeSessionInput(rawCookie: String?): String {
+        val trimmed = rawCookie?.trim().orEmpty()
+        if (trimmed.isBlank()) return ""
+        val parsed = parseSession(trimmed) ?: return trimmed
+        return if (parsed.csrfToken.isNotBlank() || parsed.extraCookie.isNotBlank()) {
+            KtorHttp.mergeCookies(
+                "sessionid=${parsed.sessionId}",
+                parsed.csrfToken.takeIf { it.isNotBlank() }?.let { "csrftoken=$it" },
+                parsed.dsUserId.takeIf { it.isNotBlank() }?.let { "ds_user_id=$it" },
+                parsed.extraCookie,
+            )
+        } else {
+            parsed.sessionId
+        }
     }
 
     fun buildApiHeaders(
@@ -589,6 +983,7 @@ object SharedInstagramResolver {
             val raw = KtorHttp.getRaw(url, referer = "https://www.instagram.com/$handle/", headers = buildApiHeaders(session), followRedirects = false)
             if (session != null) {
                 val rej = detectAuthRejection(raw)
+                diag("webProfReq(@$handle) ${baseUrl.substringAfter("://")} code=${raw.statusCode} rej=$rej loc=${sanitizeLoc(raw.location)} len=${raw.body.length}")
                 if (rej != AuthRejectKind.NONE) {
                     markSessionAuthRejected(session, rej)
                     return ProfileFetchOutcome(loginRequired = true)
@@ -619,8 +1014,8 @@ object SharedInstagramResolver {
         referer: String = "https://www.instagram.com/",
         friendlyName: String? = null,
     ): String? {
-        val boot = ensureAnonBootstrap()
         val hydrated = if (session != null) hydrateSession(session) else null
+        val boot = if (hydrated == null) ensureAnonBootstrap() else null
         val headers = buildMap {
             putAll(buildApiHeaders(hydrated, referer = referer))
             if (!boot?.lsd.isNullOrBlank()) put("X-FB-LSD", boot!!.lsd)
@@ -650,10 +1045,13 @@ object SharedInstagramResolver {
                 body = body,
                 headers = headers,
                 reqContentType = io.ktor.http.ContentType.Application.FormUrlEncoded,
+                followRedirects = false,
             )
         }.getOrNull() ?: return null
         if (hydrated != null) {
             val rej = detectAuthRejection(raw)
+            val snippet = raw.body.replace("\n", " ").take(120)
+            diag("gql(${friendlyName ?: docId}) code=${raw.statusCode} rej=$rej loc=${sanitizeLoc(raw.location)} len=${raw.body.length} snip=$snippet")
             if (rej != AuthRejectKind.NONE) {
                 markSessionAuthRejected(hydrated, rej)
                 return null
@@ -976,6 +1374,7 @@ object SharedInstagramResolver {
             )
         }.getOrNull() ?: return null
         val rej = detectAuthRejection(raw)
+        diag("reelsTray code=${raw.statusCode} rej=$rej loc=${sanitizeLoc(raw.location)} len=${raw.body.length}")
         if (rej != AuthRejectKind.NONE) {
             markSessionAuthRejected(session, rej)
             return null
@@ -995,31 +1394,66 @@ object SharedInstagramResolver {
         hydratedSession: InstagramSession,
         referer: String,
     ): List<PostRef> {
+        return fetchStoriesForUserWithFetcher(
+            cleanHandle = cleanHandle,
+            reelId = reelId,
+            hydratedSession = hydratedSession,
+            referer = referer,
+            checkTrayFirst = true,
+        ) { url, ref, headers ->
+            KtorHttp.getRaw(url, referer = ref, headers = headers, followRedirects = false)
+        }
+    }
+
+    suspend fun fetchStoriesForUserWithFetcher(
+        cleanHandle: String,
+        reelId: String,
+        hydratedSession: InstagramSession,
+        referer: String,
+        checkTrayFirst: Boolean = false,
+        fetcher: suspend (url: String, referer: String?, headers: Map<String, String>) -> HttpRawResponse,
+    ): List<PostRef> {
+        var trayChecked = false
+        if (checkTrayFirst) {
+            trayChecked = true
+            val trayBody = fetchReelsTrayCached(hydratedSession)
+            if (!trayBody.isNullOrBlank()) {
+                val trayStories = parseStoryItemsJson(trayBody, cleanHandle, reelId)
+                diag("storyTray(@$cleanHandle) preCheck len=${trayBody.length} parsed=${trayStories.size}")
+                if (trayStories.isNotEmpty()) return trayStories
+            }
+            if (isSessionMarkedExpired(hydratedSession.sessionId)) return emptyList()
+        }
+
         val storyEndpoints = listOf(
             "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=$reelId" to false,
-            "https://i.instagram.com/api/v1/feed/user/$reelId/story/" to true,
-            "https://i.instagram.com/api/v1/feed/user/$reelId/reel_media/" to true,
+            "https://www.instagram.com/api/v1/feed/user/$reelId/story/" to false,
+            "https://i.instagram.com/api/v1/feed/user/$reelId/story/" to false,
         )
         for ((storyUrl, useMobUa) in storyEndpoints) {
             val raw = runCatchingNonCancel {
-                KtorHttp.getRaw(
+                fetcher(
                     storyUrl,
-                    referer = referer,
-                    headers = buildApiHeaders(hydratedSession, referer = referer, useMobileAppUa = useMobUa),
-                    followRedirects = false,
+                    referer,
+                    buildApiHeaders(hydratedSession, referer = referer, useMobileAppUa = useMobUa),
                 )
             }.getOrNull() ?: continue
             val rej = detectAuthRejection(raw)
             if (rej != AuthRejectKind.NONE) {
                 markSessionAuthRejected(hydratedSession, rej)
-                diag("story(@$cleanHandle) authRejected=$rej ${sanitizeLoc(storyUrl)}")
-                return emptyList()
+                diag("story(@$cleanHandle) authRejected=$rej code=${raw.statusCode} ${storyUrl.substringBefore('?').substringAfter(".com")}")
+                if (rej == AuthRejectKind.EXPIRED || rej == AuthRejectKind.CHALLENGE) {
+                    return emptyList()
+                }
+                continue
             }
-            if (raw.isSuccessful && raw.body.isNotBlank()) {
-                val parsed = parseStoryItemsJson(raw.body, cleanHandle, reelId)
-                diag("story(@$cleanHandle) ${storyUrl.substringBefore('?').substringAfter(".com")} -> code=${raw.statusCode} parsed=${parsed.size}")
-                if (parsed.isNotEmpty()) return parsed
+            val parsed = if (raw.isSuccessful && raw.body.isNotBlank()) {
+                parseStoryItemsJson(raw.body, cleanHandle, reelId)
+            } else {
+                emptyList()
             }
+            diag("story(@$cleanHandle) ${storyUrl.substringBefore('?').substringAfter(".com")} -> code=${raw.statusCode} parsed=${parsed.size}")
+            if (parsed.isNotEmpty()) return parsed
         }
 
         // GraphQL fallback Story Instagram Web terkini
@@ -1032,15 +1466,18 @@ object SharedInstagramResolver {
         )
         if (!gqlBody.isNullOrBlank()) {
             val parsedGql = parseStoryItemsJson(gqlBody, cleanHandle, reelId)
-            diag("storyGql(@$cleanHandle) parsed=${parsedGql.size}")
+            diag("storyGql(@$cleanHandle) len=${gqlBody.length} parsed=${parsedGql.size}")
             if (parsedGql.isNotEmpty()) return parsedGql
         }
         if (isSessionMarkedExpired(hydratedSession.sessionId)) return emptyList()
 
-        val trayBody = fetchReelsTrayCached(hydratedSession)
-        if (!trayBody.isNullOrBlank()) {
-            val trayStories = parseStoryItemsJson(trayBody, cleanHandle, reelId)
-            if (trayStories.isNotEmpty()) return trayStories
+        if (!trayChecked) {
+            val trayBody = fetchReelsTrayCached(hydratedSession)
+            if (!trayBody.isNullOrBlank()) {
+                val trayStories = parseStoryItemsJson(trayBody, cleanHandle, reelId)
+                diag("storyTray(@$cleanHandle) len=${trayBody.length} parsed=${trayStories.size}")
+                if (trayStories.isNotEmpty()) return trayStories
+            }
         }
         return emptyList()
     }
@@ -1098,52 +1535,64 @@ object SharedInstagramResolver {
 
         if (activeSession != null && (collected.isEmpty() || userId.isNullOrBlank())) {
             val gqlProfile = fetchProfileViaGraphQl(clean, activeSession)
+            diag("gqlProfile(@$clean) uid=${gqlProfile?.userId} posts=${gqlProfile?.timelinePosts?.size ?: 0}")
             if (gqlProfile != null) {
                 if (!gqlProfile.userId.isNullOrBlank()) userId = gqlProfile.userId
                 for (p in gqlProfile.timelinePosts) {
                     if (!collected.containsKey(p.id)) collected[p.id] = p
                 }
             }
+            if ((collected.isEmpty() || userId.isNullOrBlank()) && !isSessionMarkedExpired(sessionCookie)) {
+                for (base in listOf("https://www.instagram.com", "https://i.instagram.com")) {
+                    val prof = fetchWebProfileInfo(clean, base, activeSession)
+                    diag("webProfile(@$clean) ${base.substringAfter("://")} uid=${prof.userId} priv=${prof.isPrivate} posts=${prof.timelinePosts.size} loginReq=${prof.loginRequired}")
+                    if (!prof.userId.isNullOrBlank()) userId = prof.userId
+                    for (p in prof.timelinePosts) {
+                        if (!collected.containsKey(p.id)) collected[p.id] = p
+                    }
+                    if (collected.isNotEmpty() && !userId.isNullOrBlank()) break
+                    if (isSessionMarkedExpired(sessionCookie)) break
+                }
+            }
         }
 
         if (userId.isNullOrBlank()) userId = resolveUserId(clean, activeSession)
+        diag("fetchRecentMedia(@$clean) resolvedUid=$userId preFeedCollected=${collected.size}")
 
         if (activeSession != null && !isSessionMarkedExpired(sessionCookie)) {
-            if (!userId.isNullOrBlank()) {
-                val feedUrl = "https://i.instagram.com/api/v1/feed/user/$userId/?count=${limit.coerceIn(5, 25)}"
-                runCatchingNonCancel {
-                    val raw = KtorHttp.getRaw(
-                        feedUrl,
-                        referer = "https://www.instagram.com/$clean/",
-                        headers = buildApiHeaders(activeSession, useMobileAppUa = true),
-                        followRedirects = false,
-                    )
-                    val rej = detectAuthRejection(raw)
-                    if (rej != AuthRejectKind.NONE) markSessionAuthRejected(activeSession, rej)
-                    else if (raw.isSuccessful && raw.body.isNotBlank()) {
-                        for (item in parseFeedItemsJson(raw.body, clean)) {
-                            if (!collected.containsKey(item.id)) collected[item.id] = item
+            if (!userId.isNullOrBlank() && collected.isEmpty()) {
+                val countParam = limit.coerceIn(5, 25)
+                for ((feedUrl, mobUa) in listOf(
+                    "https://i.instagram.com/api/v1/feed/user/$userId/?count=$countParam" to false,
+                    "https://www.instagram.com/api/v1/feed/user/$userId/?count=$countParam" to false,
+                )) {
+                    var gotFeedItems = false
+                    runCatchingNonCancel {
+                        val raw = KtorHttp.getRaw(
+                            feedUrl,
+                            referer = "https://www.instagram.com/$clean/",
+                            headers = buildApiHeaders(activeSession, useMobileAppUa = mobUa),
+                            followRedirects = false,
+                        )
+                        val rej = detectAuthRejection(raw)
+                        if (rej != AuthRejectKind.NONE) {
+                            markSessionAuthRejected(activeSession, rej)
+                            diag("userFeed(@$clean) mob=$mobUa code=${raw.statusCode} rej=$rej")
+                        } else if (raw.isSuccessful && raw.body.isNotBlank()) {
+                            val items = parseFeedItemsJson(raw.body, clean)
+                            diag("userFeed(@$clean) mob=$mobUa code=${raw.statusCode} items=${items.size}")
+                            for (item in items) {
+                                if (!collected.containsKey(item.id)) collected[item.id] = item
+                            }
+                            gotFeedItems = items.isNotEmpty()
+                        } else {
+                            diag("userFeed(@$clean) mob=$mobUa code=${raw.statusCode} bodyLen=${raw.body.length}")
                         }
                     }
+                    if (gotFeedItems || isSessionMarkedExpired(sessionCookie)) break
                 }
-            }
 
-            if (!userId.isNullOrBlank() && !isSessionMarkedExpired(sessionCookie)) {
-                runCatchingNonCancel {
-                    val clipsRaw = KtorHttp.postForm(
-                        "https://www.instagram.com/api/v1/clips/user/",
-                        params = mapOf(
-                            "target_user_id" to userId,
-                            "page_size" to limit.coerceIn(5, 15).toString(),
-                            "include_feed_video" to "true",
-                        ),
-                        headers = buildApiHeaders(activeSession, referer = "https://www.instagram.com/$clean/reels/"),
-                    )
-                    for (clip in parseFeedItemsJson(clipsRaw, clean)) {
-                        if (!collected.containsKey(clip.id)) collected[clip.id] = clip
-                    }
-                }
-                if (!isSessionMarkedExpired(sessionCookie)) {
+                if (!isSessionMarkedExpired(sessionCookie) && collected.isEmpty()) {
                     val gqlClips = queryGraphQl(
                         docId = DOC_CLIPS_PAGINATION,
                         variablesJson = """{"data":{"include_feed_video":true,"page_size":12,"target_user_id":"$userId"}}""",
@@ -1152,17 +1601,19 @@ object SharedInstagramResolver {
                         friendlyName = "PolarisClipsTabRootPaginationQuery",
                     )
                     if (!gqlClips.isNullOrBlank()) {
-                        for (clip in parseFeedItemsJson(gqlClips, clean)) {
+                        val clips = parseFeedItemsJson(gqlClips, clean)
+                        diag("clipsGql(@$clean) bodyLen=${gqlClips.length} items=${clips.size}")
+                        for (clip in clips) {
                             if (!collected.containsKey(clip.id)) collected[clip.id] = clip
                         }
                     }
                 }
+            }
 
-                if (!isSessionMarkedExpired(sessionCookie)) {
-                    val stories = fetchStoriesForUser(clean, userId, activeSession, "https://www.instagram.com/stories/$clean/")
-                    for (st in stories) {
-                        if (!collected.containsKey(st.id)) collected[st.id] = st
-                    }
+            if (!userId.isNullOrBlank() && !isSessionMarkedExpired(sessionCookie)) {
+                val stories = fetchStoriesForUser(clean, userId, activeSession, "https://www.instagram.com/stories/$clean/")
+                for (st in stories) {
+                    if (!collected.containsKey(st.id)) collected[st.id] = st
                 }
             }
         }
@@ -1280,7 +1731,7 @@ object SharedInstagramResolver {
 
         val mediaId = shortcodeToMediaId(shortcode)
         if (activeSession != null && !mediaId.isNullOrBlank()) {
-            for ((base, mobUa) in listOf("https://www.instagram.com" to false, "https://i.instagram.com" to true)) {
+            for ((base, mobUa) in listOf("https://www.instagram.com" to false, "https://i.instagram.com" to false)) {
                 val res = runCatchingNonCancel {
                     val raw = KtorHttp.getRaw(
                         "$base/api/v1/media/$mediaId/info/",
@@ -1415,7 +1866,7 @@ object SharedInstagramResolver {
         }
         val clean = normalizeHandle(handleRaw)
         if (storyPk.isNotBlank()) {
-            for ((base, mobUa) in listOf("https://www.instagram.com" to false, "https://i.instagram.com" to true)) {
+            for ((base, mobUa) in listOf("https://www.instagram.com" to false, "https://i.instagram.com" to false)) {
                 val res = runCatchingNonCancel {
                     val raw = KtorHttp.getRaw(
                         "$base/api/v1/media/$storyPk/info/",
@@ -1531,6 +1982,7 @@ object SharedInstagramResolver {
         val xdtReels = findFirstObjectWithKey(root, "xdt_api__v1__feed__reels_media")
             ?.get("xdt_api__v1__feed__reels_media") as? JsonObject
         val reelObj = (reelsMap?.get(userId) as? JsonObject)
+            ?: (root["reel"] as? JsonObject)
             ?: (root["reels_media"] as? JsonArray)?.firstOrNull { el ->
                 val obj = el as? JsonObject ?: return@firstOrNull false
                 val id = obj.str("id").ifBlank { (obj["user"] as? JsonObject)?.str("pk").orEmpty() }

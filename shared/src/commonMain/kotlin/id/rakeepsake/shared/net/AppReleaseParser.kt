@@ -216,7 +216,7 @@ object AppReleaseParser {
         val assetUrl = "https://github.com$pickedHref"
         val fileName = TextCodec.decodeUrlParam(pickedHref.substringAfterLast('/'))
         val parsedTag = parseTagVersionAndCode(tagName)
-        val rawBodyHtml = Regex("""data-test-selector="body-content"[^>]*>(.*?)</div>""", setOf(RegexOption.DOT_MATCHES_ALL))
+        val rawBodyHtml = Regex("""data-test-selector="body-content"[^>]*>([\s\S]*?)</div>""")
             .find(raw.body)?.groupValues?.getOrNull(1).orEmpty()
         val parsedChangelog = XmlParser.decodeXmlEntities(rawBodyHtml.replace(Regex("<[^>]+>"), " "))
             .replace(Regex("\\s+"), " ").trim()

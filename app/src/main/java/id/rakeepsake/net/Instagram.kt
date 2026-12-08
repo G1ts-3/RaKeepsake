@@ -53,6 +53,9 @@ object InstagramResolver {
     fun parseSession(rawCookie: String?): InstagramSession? =
         SharedInstagramResolver.parseSession(rawCookie)
 
+    fun normalizeSessionInput(rawCookie: String?): String =
+        SharedInstagramResolver.normalizeSessionInput(rawCookie)
+
     internal fun buildApiHeaders(
         session: InstagramSession? = null,
         referer: String = "https://www.instagram.com/",

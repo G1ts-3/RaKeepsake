@@ -40,8 +40,12 @@ class DashLiveRecorder(
     }
 
     override fun run() {
-        val videoState = TrackDownloadState(videoFile)
-        val audioState = TrackDownloadState(audioFile)
+        val videoState = TrackDownloadState(videoFile).apply {
+            if (videoFile.exists() && videoFile.length() > 0L) initWritten = true
+        }
+        val audioState = TrackDownloadState(audioFile).apply {
+            if (audioFile.exists() && audioFile.length() > 0L) initWritten = true
+        }
         var manifestUrl: String? = null
         var lastGoodAt = System.currentTimeMillis()
         var noNewSegmentsSince = 0L

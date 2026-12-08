@@ -384,4 +384,153 @@ class InstagramResolverTest {
         assertTrue(trayStories[0].isStory)
         assertEquals(listOf("https://cdninstagram.com/nala_story.mp4"), trayStories[0].mediaUrls)
     }
+
+    @Test
+    fun verifySessionWithFetcher_classifiesValidExpiredRateLimitCsrfChallengeAndTimeoutCorrectly() = kotlinx.coroutines.runBlocking {
+        // 1. Valid: /accounts/edit/ memberi csrftoken asli, reels_tray 200, current_user mengembalikan username
+        var capturedTrayCsrf = ""
+        val validRes = id.rakeepsake.shared.net.SharedInstagramResolver.verifySessionWithFetcher("63367504599%3AvalidTok%3A28") { url, _, headers ->
+            when {
+                url.contains("/accounts/edit/") -> id.rakeepsake.shared.net.HttpRawResponse(
+                    statusCode = 200,
+                    body = """{"viewer":{"username":"jkt48.nala"}}""",
+                    finalUrl = url,
+                    setCookies = listOf("csrftoken=realAuthCsrf777; Path=/", "mid=M999; Path=/"),
+                )
+                url.contains("reels_tray") -> {
+                    capturedTrayCsrf = headers["X-CSRFToken"].orEmpty()
+                    id.rakeepsake.shared.net.HttpRawResponse(200, """{"tray":[]}""", url, emptyList())
+                }
+                url.contains("current_user") -> id.rakeepsake.shared.net.HttpRawResponse(
+                    200,
+                    """{"user":{"username":"jkt48.nala"},"status":"ok"}""",
+                    url,
+                    emptyList(),
+                )
+                else -> error("Unexpected url $url")
+            }
+        }
+        assertTrue(validRes.valid)
+        assertEquals("jkt48.nala", validRes.username)
+        assertEquals("realAuthCsrf777", capturedTrayCsrf)
+        assertFalse(validRes.expired)
+
+        // 2. Valid walau current_user kena 401 cooldown "Harap tunggu beberapa menit..." jika reels_tray 200
+        val cooldownBypassRes = id.rakeepsake.shared.net.SharedInstagramResolver.verifySessionWithFetcher("63367504599%3AvalidTok2%3A28") { url, _, _ ->
+            when {
+                url.contains("/accounts/edit/") -> id.rakeepsake.shared.net.HttpRawResponse(
+                    200,
+                    """{"viewer":{"username":"jkt48.nala"}}""",
+                    url,
+                    listOf("csrftoken=realCsrf2"),
+                )
+                url.contains("reels_tray") -> id.rakeepsake.shared.net.HttpRawResponse(200, """{"tray":[]}""", url, emptyList())
+                else -> id.rakeepsake.shared.net.HttpRawResponse(
+                    401,
+                    """{"message":"Harap tunggu beberapa menit sebelum mencoba lagi.","require_login":true,"status":"fail"}""",
+                    url,
+                    listOf("sessionid=\"\""),
+                )
+            }
+        }
+        assertTrue(cooldownBypassRes.valid)
+        assertFalse(cooldownBypassRes.expired)
+
+        // 3. 302 deleted -> benar-benar expired
+        val expired302 = id.rakeepsake.shared.net.SharedInstagramResolver.verifySessionWithFetcher("111%3AoldTok%3A1") { url, _, _ ->
+            id.rakeepsake.shared.net.HttpRawResponse(
+                statusCode = 302,
+                body = "",
+                finalUrl = url,
+                setCookies = listOf("sessionid=deleted"),
+                location = "https://www.instagram.com/accounts/login/?next=%2Faccounts%2Fedit%2F",
+            )
+        }
+        assertFalse(expired302.valid)
+        assertTrue(expired302.expired)
+
+        // 4. 401 require_login (tanpa pesan rate limit) -> expired
+        val expired401 = id.rakeepsake.shared.net.SharedInstagramResolver.verifySessionWithFetcher("111%3AoldTok2%3A1") { url, _, _ ->
+            when {
+                url.contains("/accounts/edit/") -> id.rakeepsake.shared.net.HttpRawResponse(500, "", url, emptyList())
+                else -> id.rakeepsake.shared.net.HttpRawResponse(
+                    statusCode = 401,
+                    body = """{"message":"login_required","require_login":true,"status":"fail"}""",
+                    finalUrl = url,
+                    setCookies = emptyList(),
+                )
+            }
+        }
+        assertFalse(expired401.valid)
+        assertTrue(expired401.expired)
+
+        // 5. 403 CSRF mismatch -> csrfError=true, expired=false
+        val csrf403 = id.rakeepsake.shared.net.SharedInstagramResolver.verifySessionWithFetcher("222%3Atok%3A1") { url, _, _ ->
+            when {
+                url.contains("/accounts/edit/") -> id.rakeepsake.shared.net.HttpRawResponse(500, "", url, emptyList())
+                else -> id.rakeepsake.shared.net.HttpRawResponse(403, """{"message":"CSRF token missing or incorrect"}""", url, emptyList())
+            }
+        }
+        assertFalse(csrf403.valid)
+        assertTrue(csrf403.csrfError)
+        assertFalse(csrf403.expired)
+
+        // 6. 429 rate limit -> rateLimited=true, expired=false
+        val rate429 = id.rakeepsake.shared.net.SharedInstagramResolver.verifySessionWithFetcher("222%3Atok429%3A1") { url, _, _ ->
+            id.rakeepsake.shared.net.HttpRawResponse(429, "Too many requests", url, emptyList())
+        }
+        assertFalse(rate429.valid)
+        assertTrue(rate429.rateLimited)
+        assertFalse(rate429.expired)
+
+        // 7. Timeout / IOException -> networkError=true, expired=false
+        val timeoutRes = id.rakeepsake.shared.net.SharedInstagramResolver.verifySessionWithFetcher("222%3AtokNet%3A1") { _, _, _ ->
+            throw java.net.SocketTimeoutException("timeout")
+        }
+        assertFalse(timeoutRes.valid)
+        assertTrue(timeoutRes.networkError)
+        assertFalse(timeoutRes.expired)
+
+        // 8. Input salah tempel (csrftoken 32 char tanpa ':' / '%3A') -> format error, bukan expired
+        val wrongTok = id.rakeepsake.shared.net.SharedInstagramResolver.verifySessionWithFetcher("V4DTou63X9qXcntHgM6awvtqAm0fcjNV") { _, _, _ ->
+            error("Should not hit network")
+        }
+        assertFalse(wrongTok.valid)
+        assertFalse(wrongTok.expired)
+        assertTrue(wrongTok.message.contains("csrftoken", ignoreCase = true))
+    }
+
+    @Test
+    fun fetchStoriesForUserWithFetcher_continuesPastRateLimitToFallbackEndpoint() = kotlinx.coroutines.runBlocking {
+        val sess = id.rakeepsake.shared.net.SharedInstagramResolver.parseSession("333%3AstoriesTok%3A1")!!
+        val hitUrls = mutableListOf<String>()
+        val items = id.rakeepsake.shared.net.SharedInstagramResolver.fetchStoriesForUserWithFetcher(
+            cleanHandle = "jkt48.nala",
+            reelId = "63367504599",
+            hydratedSession = sess,
+            referer = "https://www.instagram.com/stories/jkt48.nala/",
+        ) { url, _, _ ->
+            hitUrls.add(url)
+            when {
+                url.contains("/api/v1/feed/reels_media/") -> id.rakeepsake.shared.net.HttpRawResponse(
+                    401,
+                    """{"message":"Harap tunggu beberapa menit sebelum mencoba lagi.","require_login":true,"status":"fail"}""",
+                    url,
+                    emptyList(),
+                )
+                url.contains("/api/v1/feed/user/63367504599/story/") -> id.rakeepsake.shared.net.HttpRawResponse(
+                    200,
+                    """{"reel":{"id":63367504599,"items":[{"pk":"987654321","media_type":1,"taken_at":1796290000,"image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/story1.jpg","width":1080,"height":1920}]},"user":{"username":"jkt48.nala"}}]}}""",
+                    url,
+                    emptyList(),
+                )
+                else -> id.rakeepsake.shared.net.HttpRawResponse(404, "", url, emptyList())
+            }
+        }
+        assertTrue(hitUrls.any { it.contains("/feed/reels_media/") })
+        assertTrue(hitUrls.any { it.contains("/feed/user/63367504599/story/") })
+        assertEquals(1, items.size)
+        assertEquals("story_987654321", items[0].id)
+        assertTrue(items[0].isStory)
+    }
 }

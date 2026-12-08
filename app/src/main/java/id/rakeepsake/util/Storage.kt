@@ -461,25 +461,51 @@ object Storage {
         return out.sortedByDescending { it.dateModified }
     }
 
-    /** Hapus satu berkas lewat MediaStore (agar Galeri ikut terhapus) dan bersihkan sisa disk jika ada. */
+    data class PostMediaDeleteResult(
+        val deletedCount: Int,
+        val remainingPaths: List<String>,
+        val unownedUris: List<Uri>,
+    )
+
+    data class InternalStorageBreakdown(
+        val tmpPartBytes: Long,
+        val recRawBytes: Long,
+    ) {
+        val totalBytes: Long get() = tmpPartBytes + recRawBytes
+    }
+
+    /** Hapus satu berkas lewat MediaStore (agar Galeri ikut terhapus) dan bersihkan sisa disk, duplikat, & folder kosong. */
     fun deleteEntry(context: Context, uri: Uri, name: String? = null, relativeDir: String? = null): Boolean {
         var deleted = false
         var physicalPath: String? = null
+        var queriedName: String? = null
+        var queriedRelDir: String? = null
 
-        // 1. Dapatkan path fisik berkas sebelum baris MediaStore dihapus
+        // 1. Dapatkan path fisik, nama, & relative_path berkas sebelum baris MediaStore dihapus
         runCatching {
-            val projection = arrayOf(MediaStore.MediaColumns.DATA)
+            val projection = arrayOf(
+                MediaStore.MediaColumns.DATA,
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.RELATIVE_PATH,
+            )
             context.contentResolver.query(uri, projection, null, null, null)?.use { c ->
                 if (c.moveToFirst()) {
-                    physicalPath = c.getString(c.getColumnIndexOrThrow(MediaStore.MediaColumns.DATA))
+                    val dataIdx = c.getColumnIndex(MediaStore.MediaColumns.DATA)
+                    val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                    val relIdx = c.getColumnIndex(MediaStore.MediaColumns.RELATIVE_PATH)
+                    if (dataIdx >= 0 && !c.isNull(dataIdx)) physicalPath = c.getString(dataIdx)
+                    if (nameIdx >= 0 && !c.isNull(nameIdx)) queriedName = c.getString(nameIdx)
+                    if (relIdx >= 0 && !c.isNull(relIdx)) queriedRelDir = c.getString(relIdx)
                 }
             }
         }
 
-        val pathToDelete = physicalPath ?: run {
-            if (name != null && relativeDir != null) {
-                val cleanDir = if (relativeDir.endsWith("/")) relativeDir else "$relativeDir/"
-                File(Environment.getExternalStorageDirectory(), "$cleanDir$name").absolutePath
+        val resolvedName = name?.takeIf { it.isNotBlank() } ?: queriedName
+        val resolvedRel = relativeDir?.takeIf { it.isNotBlank() } ?: queriedRelDir
+        val pathToDelete = physicalPath?.takeIf { it.isNotBlank() } ?: run {
+            if (resolvedName != null && resolvedRel != null) {
+                val cleanDir = if (resolvedRel.endsWith("/")) resolvedRel else "$resolvedRel/"
+                File(Environment.getExternalStorageDirectory(), "$cleanDir$resolvedName").absolutePath
             } else null
         }
 
@@ -493,14 +519,24 @@ object Storage {
             mediaStoreException = e
         }
 
-        // 3. Pastikan berkas fisik juga terhapus (mis. jika izin MANAGE_EXTERNAL_STORAGE tersedia atau MediaStore belum menghapus file fisik)
+        // 3. Pastikan berkas fisik, sisa .trashed-*, dan entri MediaStore duplikat untuk path yang sama ikut terhapus
         if (pathToDelete != null) {
             runCatching {
                 val f = File(pathToDelete)
                 if (f.exists() && f.delete()) {
                     deleted = true
                 }
+                val parent = f.parentFile
+                val base = f.name
+                if (parent != null && parent.isDirectory && base.isNotBlank()) {
+                    parent.listFiles()?.forEach { child ->
+                        if (child.isFile && child.name.startsWith(".trashed-") && child.name.endsWith("-$base")) {
+                            child.delete()
+                        }
+                    }
+                }
             }
+            deleteDuplicateMediaStoreRows(context, pathToDelete)
         }
 
         // Jika MediaStore menolak dan berkas fisik masih ada di disk, lemparkan agar Activity memunculkan dialog sistem createDeleteRequest
@@ -513,6 +549,12 @@ object Storage {
         }
         if (mediaStoreException != null && !deleted && pathToDelete == null) {
             throw mediaStoreException
+        }
+        if (!deleted && mediaStoreException == null && pathToDelete != null && !stillOnDisk) {
+            val uriUnreadable = runCatching {
+                context.contentResolver.openFileDescriptor(uri, "r")?.use { false } ?: true
+            }.getOrDefault(true)
+            if (uriUnreadable) deleted = true
         }
 
         if (pathToDelete != null) {
@@ -536,6 +578,77 @@ object Storage {
         return deleted
     }
 
+    private fun deleteDuplicateMediaStoreRows(context: Context, filePath: String) {
+        val resolver = context.contentResolver
+        val where = "${MediaStore.MediaColumns.DATA} = ?"
+        val args = arrayOf(filePath)
+        for (collection in listOf(
+            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
+            MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+        )) {
+            runCatching { resolver.delete(collection, where, args) }
+        }
+    }
+
+    /** Menghapus semua berkas media terkait sebuah Post (baik URI `content://`, path absolut, maupun nama berkas). */
+    fun deletePostMediaFiles(context: Context, filePathsRaw: String): PostMediaDeleteResult {
+        val tokens = filePathsRaw.split("\n").map { it.trim() }.filter { it.isNotBlank() }
+        if (tokens.isEmpty()) return PostMediaDeleteResult(0, emptyList(), emptyList())
+
+        var deletedCount = 0
+        val remaining = mutableListOf<String>()
+        val unowned = mutableListOf<Uri>()
+        val cachedLibrary by lazy { runCatching { queryLibrary(context) }.getOrDefault(emptyList()) }
+
+        for (token in tokens) {
+            val uri = runCatching { Uri.parse(token) }.getOrNull()
+            if (uri != null && uri.scheme == "content") {
+                try {
+                    if (deleteEntry(context, uri)) deletedCount++
+                } catch (_: SecurityException) {
+                    unowned.add(uri)
+                    remaining.add(token)
+                } catch (_: Exception) {
+                    remaining.add(token)
+                }
+                continue
+            }
+
+            val asFile = File(token)
+            if (asFile.isAbsolute) {
+                if (asFile.exists()) {
+                    val removed = runCatching { asFile.delete() }.getOrDefault(false)
+                    deleteDuplicateMediaStoreRows(context, asFile.absolutePath)
+                    if (removed || !asFile.exists()) {
+                        deletedCount++
+                        pruneEmptyCreatorDirs(asFile.parentFile)
+                    } else {
+                        remaining.add(token)
+                    }
+                }
+                continue
+            }
+
+            // Token berupa nama berkas (mis. disimpan bersama URI oleh DownloadWorker) -> cari bila masih tertinggal
+            val matchingEntries = cachedLibrary.filter { it.name.equals(token, ignoreCase = true) }
+            for (entry in matchingEntries) {
+                try {
+                    if (deleteEntry(context, entry.uri, entry.name, entry.relativeDir)) {
+                        deletedCount++
+                    }
+                } catch (_: SecurityException) {
+                    unowned.add(entry.uri)
+                    remaining.add(entry.uri.toString())
+                } catch (_: Exception) {
+                    remaining.add(entry.uri.toString())
+                }
+            }
+        }
+        pruneRaKeepsakeEmptyDirs(context)
+        return PostMediaDeleteResult(deletedCount, remaining.distinct(), unowned.distinct())
+    }
+
     /** Menghapus folder kreator kosong di bawah RaKeepsake setelah berkas terakhirnya terhapus. */
     internal fun pruneEmptyCreatorDirs(startDir: File?) {
         var dir = startDir
@@ -548,6 +661,34 @@ object Storage {
             val parent = dir.parentFile
             if (!dir.delete()) break
             dir = parent
+        }
+    }
+
+    /** Membersihkan seluruh sub-folder kosong di bawah Movies/Pictures/Music RaKeepsake. */
+    fun pruneRaKeepsakeEmptyDirs(context: Context) {
+        val protectedRootNames = setOf(APP_DIR, POST_DIR, STORY_DIR, REC_DIR)
+        for (publicType in listOf(
+            Environment.DIRECTORY_MOVIES,
+            Environment.DIRECTORY_PICTURES,
+            Environment.DIRECTORY_MUSIC,
+        )) {
+            val root = File(Environment.getExternalStoragePublicDirectory(publicType), APP_DIR)
+            if (!root.exists() || !root.isDirectory) continue
+            runCatching {
+                root.walkBottomUp().forEach { f ->
+                    if (f != root && f.isDirectory && f.name !in protectedRootNames) {
+                        val kids = f.listFiles()
+                        if (kids != null && kids.isEmpty()) {
+                            f.delete()
+                        }
+                    }
+                }
+            }
+        }
+        runCatching {
+            context.contentResolver.notifyChange(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, null)
+            context.contentResolver.notifyChange(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, null)
+            context.contentResolver.notifyChange(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, null)
         }
     }
 
@@ -618,30 +759,70 @@ object Storage {
             val isTooOld = maxDays > 0 && entry.dateModified in 1 until minTimestampSec
             val isOverQuota = maxGb > 0 && totalSize > maxBytes
             if (isTooOld || isOverQuota) {
-                if (deleteEntry(context, entry.uri)) {
+                if (deleteEntry(context, entry.uri, entry.name, entry.relativeDir)) {
                     deletedCount++
                     freedBytes += entry.size
                     totalSize -= entry.size
                 }
             }
         }
+        if (deletedCount > 0) pruneRaKeepsakeEmptyDirs(context)
         return Pair(deletedCount, freedBytes)
     }
 
-    /**
-     * Membersihkan berkas mentah sementara di app-private storage (berkas kosong atau kedaluwarsa > 3 hari),
-     * sambil selalu melindungi berkas yang masih aktif direkam di [excludeFileNames].
-     */
-    fun cleanupTempRaw(context: Context, excludeFileNames: Set<String> = emptySet()) {
-        val recDir = File(context.getExternalFilesDir(null), "rec")
-        if (!recDir.exists()) return
-        val threshold = System.currentTimeMillis() - (3L * 86400L * 1000L)
-        recDir.listFiles()?.forEach { file ->
+    internal fun pruneDirectoryFiles(
+        dir: File?,
+        excludeFileNames: Set<String> = emptySet(),
+        maxAgeMs: Long,
+        nowMs: Long = System.currentTimeMillis(),
+    ): Pair<Int, Long> {
+        if (dir == null || !dir.exists() || !dir.isDirectory) return 0 to 0L
+        var removed = 0
+        var freed = 0L
+        dir.listFiles()?.forEach { file ->
             if (!file.isFile || file.name in excludeFileNames) return@forEach
-            if (file.length() == 0L || file.lastModified() < threshold) {
-                file.delete()
+            val ageMs = nowMs - file.lastModified()
+            if (file.length() == 0L || maxAgeMs <= 0L || ageMs >= maxAgeMs) {
+                val len = file.length()
+                if (runCatching { file.delete() }.getOrDefault(false)) {
+                    removed++
+                    freed += len
+                }
             }
         }
+        return removed to freed
+    }
+
+    /** Mengukur ukuran berkas sementara internal di direktori `files/tmp` dan `files/rec`. */
+    fun measureInternalTempBytes(context: Context): InternalStorageBreakdown {
+        val base = context.getExternalFilesDir(null) ?: return InternalStorageBreakdown(0L, 0L)
+        val tmpBytes = File(base, "tmp").listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        val recBytes = File(base, "rec").listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        return InternalStorageBreakdown(tmpPartBytes = tmpBytes, recRawBytes = recBytes)
+    }
+
+    /** Bersihkan sisa berkas `.part` di `files/tmp/` (default kedaluwarsa > 6 jam) yang tidak sedang diunduh. */
+    fun cleanupStaleTempDownloads(
+        context: Context,
+        excludeFileNames: Set<String> = emptySet(),
+        maxAgeMs: Long = 6L * 3600L * 1000L,
+    ): Pair<Int, Long> {
+        val tmpDir = File(context.getExternalFilesDir(null), "tmp")
+        return pruneDirectoryFiles(tmpDir, excludeFileNames = excludeFileNames, maxAgeMs = maxAgeMs)
+    }
+
+    /**
+     * Membersihkan berkas mentah sementara di app-private storage (`files/rec` > 3 hari dan `files/tmp` > 6 jam),
+     * sambil selalu melindungi berkas yang masih aktif direkam/diunduh.
+     */
+    fun cleanupTempRaw(
+        context: Context,
+        excludeFileNames: Set<String> = emptySet(),
+        excludeDownloadNames: Set<String> = emptySet(),
+    ) {
+        val recDir = File(context.getExternalFilesDir(null), "rec")
+        pruneDirectoryFiles(recDir, excludeFileNames = excludeFileNames, maxAgeMs = 3L * 86400L * 1000L)
+        cleanupStaleTempDownloads(context, excludeFileNames = excludeDownloadNames)
     }
 
     /** Share intent kompatibel untuk file provider-free (video via MediaStore uri langsung). */

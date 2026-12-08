@@ -211,7 +211,8 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
                 Result.failure()
             }
             is NeedsReconnectException -> {
-                dao.markUnfinishedAs(UploadState.NEEDS_RECONNECT, MSG_RECONNECT)
+                val reason = err.message?.takeIf { it.isNotBlank() } ?: MSG_RECONNECT
+                dao.markUnfinishedAs(UploadState.NEEDS_RECONNECT, reason)
                 Result.failure()
             }
             is QuotaFullException -> {

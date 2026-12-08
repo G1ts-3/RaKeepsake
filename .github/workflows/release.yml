@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: 'Label versi build manual (mis. v0.3.2)'
+        description: 'Label versi build manual (mis. v0.3.2.1)'
         required: false
-        default: 'v0.3.2'
+        default: 'v0.3.2.1'
 
 permissions:
   contents: write
@@ -18,6 +18,9 @@ jobs:
   build-android:
     name: Build Android APK & Shared Tests
     runs-on: ubuntu-latest
+    outputs:
+      apk_signed: ${{ steps.signing.outputs.signed }}
+      apk_sha1: ${{ steps.build_apk.outputs.apk_sha1 }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -38,11 +41,12 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
           else
             TAG="${{ github.event.inputs.version_tag }}"
-            [ -z "$TAG" ] && TAG="v0.3.2"
+            [ -z "$TAG" ] && TAG="v0.3.2.1"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Configure release keystore (if secrets available)
+        id: signing
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -50,18 +54,27 @@ jobs:
           KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           chmod +x ./gradlew
-          if [ -n "$KEYSTORE_B64" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > keystore.jks
+          CLEAN_B64=$(printf '%s' "$KEYSTORE_B64" | tr -d '\r\n ')
+          if [ -n "$CLEAN_B64" ]; then
+            printf '%s' "$CLEAN_B64" | base64 -d > keystore.jks
+            if [ ! -s keystore.jks ]; then
+              echo "::error::ANDROID_KEYSTORE_BASE64 gagal didekode menjadi keystore.jks"
+              exit 1
+            fi
             printf 'storeFile=keystore.jks\nstorePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$KS_PASS" "$KEY_ALIAS" "$KEY_PASS" > keystore.properties
             echo "signed=true" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
           else
+            echo "::warning::Secrets ANDROID_KEYSTORE_* belum disetel! Build jatuh ke debug keystore acak (Google Drive OAuth akan gagal)."
             echo "signed=false" >> "$GITHUB_ENV"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Run unit tests & lint
         run: ./gradlew :shared:testDebugUnitTest :app:testReleaseUnitTest :app:lintVitalFast --no-daemon
 
       - name: Build APK
+        id: build_apk
         run: |
           mkdir -p dist-android
           if [ "${signed}" = "true" ]; then
@@ -74,6 +87,21 @@ jobs:
             APK_NAME="RaKeepsake-${{ steps.ver.outputs.tag }}-android.apk"
           fi
           cp "$APK_SRC" "dist-android/$APK_NAME"
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            APK_SHA1=$("$APKSIGNER" verify --print-certs "dist-android/$APK_NAME" 2>/dev/null | awk -F': ' '/SHA-1 digest:/ {print toupper($2); exit}')
+          else
+            APK_SHA1=$(keytool -printcert -jarfile "dist-android/$APK_NAME" 2>/dev/null | awk '/SHA1:/ {print $2; exit}')
+          fi
+          echo "Built $APK_NAME (signed=${signed}, SHA-1=$APK_SHA1)"
+          echo "apk_sha1=$APK_SHA1" >> "$GITHUB_OUTPUT"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Android APK"
+            echo "- File: \`$APK_NAME\`"
+            echo "- Signed release keystore: \`${signed}\`"
+            echo "- Certificate SHA-1: \`$APK_SHA1\`"
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload Android artifact
         uses: actions/upload-artifact@v4
@@ -104,7 +132,7 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
           else
             TAG="${{ github.event.inputs.version_tag }}"
-            [ -z "$TAG" ] && TAG="v0.3.2"
+            [ -z "$TAG" ] && TAG="v0.3.2.1"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -164,6 +192,8 @@ jobs:
 
             ### Cara Pasang di Android
             - Unduh berkas `*.apk`, lalu pasang langsung di perangkat Android.
+            - Signed release keystore: `${{ needs.build-android.outputs.apk_signed }}` (SHA-1: `${{ needs.build-android.outputs.apk_sha1 }}`).
+            > **Catatan Google Drive:** OAuth Android hanya berfungsi bila SHA-1 sertifikat APK terdaftar di Google Cloud Console (setel secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` untuk menghasilkan `*-release.apk` yang konsisten).
 
             ### Cara Pasang di iPhone / iPad (Tanpa Akun Developer Berbayar)
             1. Unduh berkas `*-ios-unsigned.ipa` di bagian Assets.

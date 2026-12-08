@@ -11,6 +11,8 @@ import id.rakeepsake.cloud.data.CloudUploadDao
 import id.rakeepsake.net.Http
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -79,6 +81,9 @@ class DriveStorageProvider(
         .writeTimeout(120, TimeUnit.SECONDS)
         .build()
 
+    private val folderMutex = Mutex()
+    private val subfolderCache = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     override suspend fun isConnected(): Boolean {
         val snap = cloudSettings.snapshot()
         if (!snap.cloudEnabled) return false
@@ -98,21 +103,23 @@ class DriveStorageProvider(
             throw LocalFileMissingException("File lokal tidak ditemukan.")
         }
 
-        // 1. Dapatkan access token (di memori saja); null berarti hasResolution / izin hilang.
-        var token = authManager.getAccessTokenOrNull(appContext) ?: throw NeedsReconnectException()
+        // 1. Dapatkan access token (di memori saja); null/gagal berarti hasResolution / izin hilang / OAuth ditolak.
+        var token = authManager.acquireAccessTokenOrThrow(appContext)
 
         suspend fun <T> withAuthRetry(call: suspend (String) -> Pair<Int, T>): T {
             val (code1, res1) = call(token)
             if (code1 != 401) return res1
             authManager.invalidateAccessToken(appContext, token)
-            token = authManager.getAccessTokenOrNull(appContext) ?: throw NeedsReconnectException()
+            token = authManager.acquireAccessTokenOrThrow(appContext)
             val (code2, res2) = call(token)
             if (code2 == 401) throw NeedsReconnectException()
             return res2
         }
 
-        // 2. Pastikan folder "RaKeepsake" tersedia di Drive.
-        val folderId = ensureRaKeepsakeFolder(::withAuthRetry)
+        // 2. Pastikan folder "RaKeepsake" dan subfoldernya (<akun>/<platform>/<foto|video|live|audio>) tersedia di Drive.
+        val rootFolderId = ensureRaKeepsakeFolder(::withAuthRetry)
+        val subSegments = id.rakeepsake.shared.net.CloudVerify.resolveDriveFolderSegments(remoteName, mimeType)
+        val folderId = ensureNestedFolders(rootFolderId, subSegments, ::withAuthRetry)
 
         var sessionUri = cloudUploadDao.byLocalPath(localKey)?.sessionUri?.takeIf { it.isNotBlank() }
         var offset = 0L
@@ -267,7 +274,13 @@ class DriveStorageProvider(
     private suspend fun ensureRaKeepsakeFolder(
         withAuthRetry: suspend (suspend (String) -> Pair<Int, String?>) -> String?,
     ): String {
-        val folderId = withAuthRetry { t -> queryOrCreateFolderWithToken(t) }
+        val savedId = cloudSettings.snapshot().driveFolderId
+        if (!savedId.isNullOrBlank()) {
+            val validId = withAuthRetry { t -> verifyFolderNotTrashed(t, savedId) }
+            if (!validId.isNullOrBlank()) return validId
+            cloudSettings.setDriveFolderId(null)
+        }
+        val folderId = withAuthRetry { t -> findOrCreateFolderWithToken(t, parentId = null, folderName = FOLDER_NAME) }
         if (!folderId.isNullOrBlank()) {
             cloudSettings.setDriveFolderId(folderId)
             return folderId
@@ -275,35 +288,69 @@ class DriveStorageProvider(
         throw TransientCloudException("Gagal menyiapkan folder RaKeepsake di Drive.")
     }
 
-    private suspend fun queryOrCreateFolderWithToken(token: String): Pair<Int, String?> {
-        val savedId = cloudSettings.snapshot().driveFolderId
-        if (!savedId.isNullOrBlank()) {
-            val req = Request.Builder()
-                .url("$DRIVE_FILES_ENDPOINT/${Uri.encode(savedId)}?fields=id,trashed")
-                .header("Authorization", "Bearer $token")
-                .get()
-                .build()
-            val (code, body) = executeText(req)
-            if (code == 401) return 401 to null
-            if (code == 200) {
-                val obj = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
-                val trashed = obj?.get("trashed")?.jsonPrimitive?.booleanOrNull == true
-                if (!trashed) return 200 to savedId
-                cloudSettings.setDriveFolderId(null)
-            } else if (code == 404) {
-                cloudSettings.setDriveFolderId(null)
-            } else {
-                throw toCloudException(mapDriveHttpError(code, body))
+    private suspend fun ensureNestedFolders(
+        rootFolderId: String,
+        segments: List<String>,
+        withAuthRetry: suspend (suspend (String) -> Pair<Int, String?>) -> String?,
+    ): String {
+        var currentParent = rootFolderId
+        val keyBuilder = StringBuilder(rootFolderId)
+        for (rawSegment in segments) {
+            val segment = rawSegment.trim()
+            if (segment.isBlank()) continue
+            keyBuilder.append('/').append(segment.lowercase())
+            val cacheKey = keyBuilder.toString()
+            val cached = subfolderCache[cacheKey]
+            if (!cached.isNullOrBlank()) {
+                currentParent = cached
+                continue
             }
+            val resolvedId = folderMutex.withLock {
+                subfolderCache[cacheKey]?.takeIf { it.isNotBlank() } ?: run {
+                    val id = withAuthRetry { t ->
+                        findOrCreateFolderWithToken(t, parentId = currentParent, folderName = segment)
+                    } ?: throw TransientCloudException("Gagal menyiapkan folder '$segment' di Drive.")
+                    subfolderCache[cacheKey] = id
+                    id
+                }
+            }
+            currentParent = resolvedId
         }
+        return currentParent
+    }
 
-        // Cari folder "RaKeepsake" (6.1)
+    private fun verifyFolderNotTrashed(token: String, savedId: String): Pair<Int, String?> {
+        val req = Request.Builder()
+            .url("$DRIVE_FILES_ENDPOINT/${Uri.encode(savedId)}?fields=id,trashed")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        val (code, body) = executeText(req)
+        if (code == 401) return 401 to null
+        if (code == 200) {
+            val obj = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+            val trashed = obj?.get("trashed")?.jsonPrimitive?.booleanOrNull == true
+            return 200 to (if (!trashed) savedId else null)
+        }
+        if (code == 404) return 404 to null
+        throw toCloudException(mapDriveHttpError(code, body))
+    }
+
+    private fun findOrCreateFolderWithToken(
+        token: String,
+        parentId: String?,
+        folderName: String,
+    ): Pair<Int, String?> {
+        val escapedName = folderName.replace("\\", "\\\\").replace("'", "\\'")
+        val qParts = buildString {
+            append("name='").append(escapedName).append("' and ")
+            if (!parentId.isNullOrBlank()) {
+                append("'").append(parentId).append("' in parents and ")
+            }
+            append("mimeType='").append(FOLDER_MIME).append("' and trashed=false")
+        }
         val searchReq = Request.Builder()
-            .url(
-                "$DRIVE_FILES_ENDPOINT" +
-                    "?q=name%3D'RaKeepsake'+and+mimeType%3D'application%2Fvnd.google-apps.folder'+and+trashed%3Dfalse" +
-                    "&fields=files(id,name)&spaces=drive",
-            )
+            .url("$DRIVE_FILES_ENDPOINT?q=${Uri.encode(qParts)}&fields=files(id,name)&spaces=drive")
             .header("Authorization", "Bearer $token")
             .get()
             .build()
@@ -318,10 +365,12 @@ class DriveStorageProvider(
             ?.get("id")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
         if (existingId != null) return 200 to existingId
 
-        // Buat folder "RaKeepsake" baru jika belum ada (6.1)
         val createJson = buildJsonObject {
-            put("name", FOLDER_NAME)
+            put("name", folderName)
             put("mimeType", FOLDER_MIME)
+            if (!parentId.isNullOrBlank()) {
+                put("parents", buildJsonArray { add(kotlinx.serialization.json.JsonPrimitive(parentId)) })
+            }
         }.toString()
         val createReq = Request.Builder()
             .url(DRIVE_FILES_ENDPOINT)
@@ -661,5 +710,8 @@ class DriveStorageProvider(
 
         internal fun extractDriveErrorReason(errorBody: String): String? =
             id.rakeepsake.shared.net.CloudVerify.extractDriveErrorReason(errorBody)
+
+        internal fun resolveDriveFolderSegments(remoteName: String, mimeType: String = ""): List<String> =
+            id.rakeepsake.shared.net.CloudVerify.resolveDriveFolderSegments(remoteName, mimeType)
     }
 }

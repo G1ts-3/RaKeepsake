@@ -41,11 +41,13 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import com.google.android.gms.common.api.ApiException
-import com.google.android.gms.common.api.CommonStatusCodes
 import id.rakeepsake.cloud.data.UploadState
+import id.rakeepsake.cloud.drive.GoogleAuthManager
 import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.ui.Ra
@@ -61,6 +63,7 @@ import kotlinx.coroutines.launch
 @Composable
 fun CloudSettingsSection(container: AppContainer) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
     val cloud by container.cloudSettingsFlow.collectAsState()
@@ -69,7 +72,12 @@ fun CloudSettingsSection(container: AppContainer) {
     var connecting by remember { mutableStateOf(false) }
     var disconnecting by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var unregisteredSha1Dialog by remember { mutableStateOf<String?>(null) }
 
+    val signingSha1 = remember { container.googleAuthManager.getSigningSha1() }
+    val needsReconnectReason = remember(cloudUploads) {
+        cloudUploads.firstOrNull { it.state == UploadState.NEEDS_RECONNECT }?.lastError
+    }
     val hasNeedsReconnect = remember(cloudUploads) {
         cloudUploads.any { it.state == UploadState.NEEDS_RECONNECT }
     }
@@ -77,23 +85,8 @@ fun CloudSettingsSection(container: AppContainer) {
         cloudUploads.any { it.state == UploadState.QUOTA_FULL }
     }
 
-    fun formatAuthApiError(e: ApiException): String {
-        val rawMsg = (e.message ?: e.status.statusMessage).orEmpty()
-        return when {
-            e.statusCode == CommonStatusCodes.CANCELED ->
-                "Otorisasi Google Drive dibatalkan."
-            e.statusCode == CommonStatusCodes.DEVELOPER_ERROR ||
-                rawMsg.contains("UNREGISTERED_ON_API_CONSOLE", ignoreCase = true) ->
-                "Aplikasi belum terdaftar di Google Cloud Console (OAuth Android & SHA-1)."
-            e.statusCode == CommonStatusCodes.NETWORK_ERROR ||
-                e.statusCode == CommonStatusCodes.TIMEOUT ->
-                "Koneksi ke layanan Google gagal (kode ${e.statusCode}). Periksa internet dan coba lagi."
-            else -> {
-                val detail = e.status.statusMessage?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
-                "Gagal menghubungkan Google Drive (kode ${e.statusCode}$detail)."
-            }
-        }
-    }
+    fun formatAuthApiError(e: ApiException): GoogleAuthManager.AuthFailureInfo =
+        GoogleAuthManager.classifyAuthorizationError(e, signingSha1)
 
     val authLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult(),
@@ -120,8 +113,12 @@ fun CloudSettingsSection(container: AppContainer) {
                     Toast.LENGTH_SHORT,
                 ).show()
             } catch (e: ApiException) {
-                Log.w("CloudSettings", "authLauncher ApiException statusCode=${e.statusCode}")
-                Toast.makeText(context, formatAuthApiError(e), Toast.LENGTH_LONG).show()
+                val info = formatAuthApiError(e)
+                Log.w("CloudSettings", "authLauncher ApiException statusCode=${e.statusCode} kind=${info.kind} sha1=${info.signingSha1}")
+                if (info.kind == GoogleAuthManager.AuthFailureKind.UNREGISTERED_APP) {
+                    unregisteredSha1Dialog = info.signingSha1 ?: signingSha1 ?: "Tidak terbaca"
+                }
+                Toast.makeText(context, info.userMessage, Toast.LENGTH_LONG).show()
             } catch (t: Throwable) {
                 Log.w("CloudSettings", "authLauncher error: ${t.javaClass.simpleName}")
                 Toast.makeText(context, "Gagal menghubungkan: ${t.message}", Toast.LENGTH_SHORT).show()
@@ -151,8 +148,12 @@ fun CloudSettingsSection(container: AppContainer) {
                 }
             } catch (e: ApiException) {
                 connecting = false
-                Log.w("CloudSettings", "startConnectFlow ApiException statusCode=${e.statusCode}")
-                Toast.makeText(context, formatAuthApiError(e), Toast.LENGTH_LONG).show()
+                val info = formatAuthApiError(e)
+                Log.w("CloudSettings", "startConnectFlow ApiException statusCode=${e.statusCode} kind=${info.kind} sha1=${info.signingSha1}")
+                if (info.kind == GoogleAuthManager.AuthFailureKind.UNREGISTERED_APP) {
+                    unregisteredSha1Dialog = info.signingSha1 ?: signingSha1 ?: "Tidak terbaca"
+                }
+                Toast.makeText(context, info.userMessage, Toast.LENGTH_LONG).show()
             } catch (t: Throwable) {
                 connecting = false
                 Log.w("CloudSettings", "startConnectFlow error: ${t.javaClass.simpleName}")
@@ -202,7 +203,8 @@ fun CloudSettingsSection(container: AppContainer) {
                     )
                     if (cloud.cloudEnabled && hasNeedsReconnect) {
                         Text(
-                            text = "Izin Google Drive hilang. Hubungkan ulang.",
+                            text = needsReconnectReason?.takeIf { it.isNotBlank() }
+                                ?: "Izin Google Drive hilang. Hubungkan ulang.",
                             style = MaterialTheme.typography.bodySmall,
                             color = Ra.colors.danger,
                         )
@@ -378,6 +380,53 @@ fun CloudSettingsSection(container: AppContainer) {
                     modifier = Modifier.heightIn(min = 44.dp),
                 ) {
                     Text("Batal", color = Ra.colors.textMuted)
+                }
+            },
+        )
+    }
+
+    unregisteredSha1Dialog?.let { sha1 ->
+        AlertDialog(
+            onDismissRequest = { unregisteredSha1Dialog = null },
+            containerColor = Ra.colors.surfaceAlt,
+            shape = RoundedCornerShape(22.dp),
+            title = {
+                Text(
+                    "SHA-1 APK Belum Terdaftar",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = Ra.colors.text,
+                )
+            },
+            text = {
+                Text(
+                    "Google Play Services menolak koneksi Drive karena sertifikat penandatanganan APK ini " +
+                        "belum terdaftar di Google Cloud Console (OAuth 2.0 Android untuk id.rakeepsake).\n\n" +
+                        "SHA-1 APK terpasang:\n$sha1\n\n" +
+                        "Daftarkan SHA-1 di Google Cloud Console, atau pasang APK rilis bertanda tangan resmi.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Ra.colors.textSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        clipboard.setText(AnnotatedString(sha1))
+                        Toast.makeText(context, "SHA-1 disalin ke clipboard.", Toast.LENGTH_SHORT).show()
+                        unregisteredSha1Dialog = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                    shape = RoundedCornerShape(10.dp),
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text("Salin SHA-1")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { unregisteredSha1Dialog = null },
+                    modifier = Modifier.heightIn(min = 44.dp),
+                ) {
+                    Text("Tutup", color = Ra.colors.textMuted)
                 }
             },
         )

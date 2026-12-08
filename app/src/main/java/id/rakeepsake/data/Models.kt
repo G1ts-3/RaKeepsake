@@ -1,8 +1,10 @@
 package id.rakeepsake.data
 
 import android.content.Context
+import android.content.IntentSender
 import android.database.ContentObserver
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
@@ -32,11 +34,15 @@ import id.rakeepsake.cloud.drive.GoogleAuthManager
 import id.rakeepsake.net.AppUpdater
 import id.rakeepsake.net.PlatformApi
 import id.rakeepsake.util.Storage
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -314,6 +320,14 @@ class AppContainer(context: Context) {
     private val _totalBytes = MutableStateFlow(0L)
     val totalBytes: StateFlow<Long> = _totalBytes.asStateFlow()
 
+    private val _internalTempBytes = MutableStateFlow(Storage.InternalStorageBreakdown(0L, 0L))
+    val internalTempBytes: StateFlow<Storage.InternalStorageBreakdown> = _internalTempBytes.asStateFlow()
+
+    private val _pendingDeleteUris = MutableStateFlow<Set<String>>(emptySet())
+    val pendingDeleteUris: StateFlow<Set<String>> = _pendingDeleteUris.asStateFlow()
+
+    private val undoSignals = ConcurrentHashMap<String, CompletableDeferred<Boolean>>()
+
     private data class AvatarSyncAttempt(val atMs: Long, val succeeded: Boolean)
 
     private val refreshRequests = MutableSharedFlow<Unit>(extraBufferCapacity = 1)
@@ -323,6 +337,12 @@ class AppContainer(context: Context) {
     init {
         ioScope.launch {
             kotlinx.coroutines.delay(250L)
+            runCatching {
+                Storage.cleanupStaleTempDownloads(
+                    appContext,
+                    excludeFileNames = id.rakeepsake.work.DownloadWorker.activeTempFileNames.toSet(),
+                )
+            }
             reloadLibraryNow()
         }
         ioScope.launch {
@@ -409,6 +429,149 @@ class AppContainer(context: Context) {
             _totalBytes.value = Storage.totalBytes()
             _freeBytes.value = Storage.freeBytes()
             _libraryEntries.value = Storage.queryLibrary(appContext)
+            _internalTempBytes.value = Storage.measureInternalTempBytes(appContext)
         }
+    }
+
+    /** Jadwalkan hapus berkas di ioScope aplikasi agar tidak pernah batal saat tab/layar ditutup sebelum undo selesai. */
+    fun scheduleLibraryDeleteWithUndo(
+        entry: Storage.LibEntry,
+        undoTimeoutMs: Long = 4_500L,
+        onNeedsSystemConsent: (IntentSender) -> Unit = {},
+        onDeleted: () -> Unit = {},
+        onError: (String) -> Unit = {},
+    ) {
+        val uriKey = entry.uri.toString()
+        undoSignals.remove(uriKey)?.complete(true)
+        val signal = CompletableDeferred<Boolean>()
+        undoSignals[uriKey] = signal
+        _pendingDeleteUris.value = _pendingDeleteUris.value + uriKey
+
+        ioScope.launch {
+            var undone = false
+            try {
+                undone = withTimeoutOrNull(undoTimeoutMs) { signal.await() } == true
+            } finally {
+                undoSignals.remove(uriKey, signal)
+            }
+            if (undone) {
+                _pendingDeleteUris.value = _pendingDeleteUris.value - uriKey
+                return@launch
+            }
+            withContext(NonCancellable) {
+                var consentRequested = false
+                try {
+                    val removed = Storage.deleteEntry(appContext, entry.uri, entry.name, entry.relativeDir)
+                    if (removed) {
+                        finalizeDeletedLibraryEntries(listOf(entry))
+                        withContext(Dispatchers.Main) { onDeleted() }
+                    } else {
+                        withContext(Dispatchers.Main) { onError("Gagal menghapus '${entry.name}'") }
+                    }
+                } catch (sec: SecurityException) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val pi = runCatching {
+                            MediaStore.createDeleteRequest(appContext.contentResolver, listOf(entry.uri))
+                        }.getOrNull()
+                        if (pi != null) {
+                            consentRequested = true
+                            withContext(Dispatchers.Main) { onNeedsSystemConsent(pi.intentSender) }
+                        }
+                    }
+                    if (!consentRequested && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && sec is android.app.RecoverableSecurityException) {
+                        consentRequested = true
+                        withContext(Dispatchers.Main) { onNeedsSystemConsent(sec.userAction.actionIntent.intentSender) }
+                    }
+                    if (!consentRequested) {
+                        withContext(Dispatchers.Main) { onError("Izin hapus ditolak sistem untuk '${entry.name}'") }
+                    }
+                } catch (_: Exception) {
+                    withContext(Dispatchers.Main) { onError("Gagal menghapus '${entry.name}'") }
+                } finally {
+                    _pendingDeleteUris.value = _pendingDeleteUris.value - uriKey
+                    if (!consentRequested) reloadLibraryNow()
+                }
+            }
+        }
+    }
+
+    fun cancelPendingDelete(uriKey: String) {
+        undoSignals.remove(uriKey)?.complete(true)
+        _pendingDeleteUris.value = _pendingDeleteUris.value - uriKey
+    }
+
+    /** Segera eksekusi hapus tertunda (mis. saat meninggalkan aplikasi) agar berkas tidak tertahan di disk. */
+    fun flushPendingDeletesNow() {
+        for ((_, deferred) in undoSignals) {
+            deferred.complete(false)
+        }
+    }
+
+    fun clearPendingDeleteUiState() {
+        _pendingDeleteUris.value = emptySet()
+    }
+
+    suspend fun finalizeDeletedLibraryEntries(entries: List<Storage.LibEntry>) {
+        if (entries.isEmpty()) return
+        runCatching {
+            val cloudDao = db.cloudUploads()
+            val posts = db.posts().allOnce()
+            for (entry in entries) {
+                val uriStr = entry.uri.toString()
+                cloudDao.deleteByLocalPath(uriStr)
+                for (p in posts) {
+                    if (p.status == "DELETED") continue
+                    val rawId = p.postId.removePrefix("tt_${p.author}_").removePrefix("manual_")
+                    val match = entry.name.contains(p.postId) ||
+                        (rawId.length >= 8 && entry.name.contains(rawId)) ||
+                        (p.filePaths.isNotBlank() && (p.filePaths.contains(entry.name) || p.filePaths.contains(uriStr)))
+                    if (match) db.posts().markDeleted(p.id)
+                }
+            }
+        }
+        Storage.pruneRaKeepsakeEmptyDirs(appContext)
+        reloadLibraryNow()
+    }
+
+    suspend fun syncDeletedPostsWithStorage() {
+        runCatching {
+            val entriesRemaining = Storage.queryLibrary(appContext)
+            val remainingNames = entriesRemaining.map { it.name }.toSet()
+            val remainingUris = entriesRemaining.map { it.uri.toString() }.toSet()
+            val posts = db.posts().allOnce()
+            for (p in posts) {
+                if (p.status == "DELETED") continue
+                val rawId = p.postId.removePrefix("tt_${p.author}_").removePrefix("manual_")
+                val stillThere = remainingNames.any { it.contains(p.postId) || (rawId.length >= 8 && it.contains(rawId)) } ||
+                    remainingUris.any { p.filePaths.contains(it) } ||
+                    remainingNames.any { p.filePaths.isNotBlank() && p.filePaths.contains(it) }
+                if (!stillThere) {
+                    db.posts().markDeleted(p.id)
+                }
+            }
+            val cloudDao = db.cloudUploads()
+            for (row in cloudDao.allOnce()) {
+                if (row.localPath !in remainingUris) {
+                    val stillExists = runCatching {
+                        appContext.contentResolver.openFileDescriptor(Uri.parse(row.localPath), "r")?.use { true } ?: false
+                    }.getOrDefault(false)
+                    if (!stillExists) {
+                        cloudDao.deleteByLocalPath(row.localPath)
+                    }
+                }
+            }
+        }
+    }
+
+    suspend fun cleanupInternalTempFilesNow(): Pair<Int, Long> = withContext(Dispatchers.IO) {
+        val activeNames = id.rakeepsake.work.DownloadWorker.activeTempFileNames.toSet()
+        val res = Storage.cleanupStaleTempDownloads(
+            appContext,
+            excludeFileNames = activeNames,
+            maxAgeMs = 0L,
+        )
+        Storage.pruneRaKeepsakeEmptyDirs(appContext)
+        reloadLibraryNow()
+        res
     }
 }

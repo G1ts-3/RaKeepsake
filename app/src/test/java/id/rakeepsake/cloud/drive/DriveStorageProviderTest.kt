@@ -89,4 +89,92 @@ class DriveStorageProviderTest {
         assertEquals(VerifyOutcome.TRANSIENT_ERROR, DriveStorageProvider.classifyVerifyResponse(503, "{}", 2048L))
         assertEquals(VerifyOutcome.TRANSIENT_ERROR, DriveStorageProvider.classifyVerifyResponse(401, "{}", 2048L))
     }
+
+    @Test
+    fun resolveDriveFolderSegments_mapsAccountsPlatformsAndMediaTypesCorrectly() {
+        assertEquals(
+            listOf("abyvree", "tt", "foto"),
+            DriveStorageProvider.resolveDriveFolderSegments("tt_post_abyvree_sabtu_28-11-2026_01.jpg", "image/jpeg"),
+        )
+        assertEquals(
+            listOf("abyvree", "tt", "video"),
+            DriveStorageProvider.resolveDriveFolderSegments("tt_story_abyvree_sabtu_28-11-2026_02.mp4", "video/mp4"),
+        )
+        assertEquals(
+            listOf("abyvree", "tt", "live"),
+            DriveStorageProvider.resolveDriveFolderSegments("tt_live_abyvree_sabtu_28-11-2026.mp4", "video/mp4"),
+        )
+        assertEquals(
+            listOf("abyvree", "tt", "audio"),
+            DriveStorageProvider.resolveDriveFolderSegments("tt_story_abyvree_senin_30-11-2026_audio.m4a", "audio/mp4"),
+        )
+        assertEquals(
+            listOf("enchrypte", "x", "video"),
+            DriveStorageProvider.resolveDriveFolderSegments("tw_post_enchrypte_senin_07-12-2026_1796646991650.mp4", "video/mp4"),
+        )
+        assertEquals(
+            listOf("pitshot_jkt48", "x", "foto"),
+            DriveStorageProvider.resolveDriveFolderSegments("tw_post_pitshot_jkt48_rabu_02-12-2026_02 (1).jpg", "image/jpeg"),
+        )
+        assertEquals(
+            listOf("jkt48.nala", "ig", "foto"),
+            DriveStorageProvider.resolveDriveFolderSegments("ig_post_jkt48.nala_rabu_02-12-2026_01.webp", "image/webp"),
+        )
+        assertEquals(
+            listOf("jkt48_ella", "live idn"),
+            DriveStorageProvider.resolveDriveFolderSegments("idn_live_jkt48_ella_minggu_06-12-2026.mp4", "video/mp4"),
+        )
+        assertEquals(
+            listOf("mura_aozura", "tt", "live"),
+            DriveStorageProvider.resolveDriveFolderSegments("tt_live_mura_minggu_06-12-2026.mp4", "video/mp4"),
+        )
+        assertEquals(
+            listOf("yoonieeroll_", "tt", "live"),
+            DriveStorageProvider.resolveDriveFolderSegments("tt_live_yoonieeroll_minggu_29-11-2026.mp4", "video/mp4"),
+        )
+    }
+
+    @Test
+    fun classifyAuthorizationError_distinguishesCanceledUnregisteredNetworkAndOther() {
+        val sampleSha1 = "5D:DA:B6:D1:27:A5:BD:D2:AD:F2:8F:D5:0A:4B:DB:CE:20:A3:81:06"
+
+        val devErr = GoogleAuthManager.classifyAuthorizationError(
+            statusCode = com.google.android.gms.common.api.CommonStatusCodes.DEVELOPER_ERROR,
+            rawMessage = "10: DEVELOPER_ERROR",
+            signingSha1 = sampleSha1,
+        )
+        assertEquals(GoogleAuthManager.AuthFailureKind.UNREGISTERED_APP, devErr.kind)
+        assertEquals(sampleSha1, devErr.signingSha1)
+        assertTrue(devErr.userMessage.contains("Google Cloud Console"))
+        assertTrue(devErr.userMessage.contains(sampleSha1))
+
+        val unregisteredMsg = GoogleAuthManager.classifyAuthorizationError(
+            statusCode = com.google.android.gms.common.api.CommonStatusCodes.ERROR,
+            rawMessage = "13: UNREGISTERED_ON_API_CONSOLE",
+            signingSha1 = null,
+        )
+        assertEquals(GoogleAuthManager.AuthFailureKind.UNREGISTERED_APP, unregisteredMsg.kind)
+
+        val canceled = GoogleAuthManager.classifyAuthorizationError(
+            statusCode = com.google.android.gms.common.api.CommonStatusCodes.CANCELED,
+            rawMessage = "16: ",
+            signingSha1 = sampleSha1,
+        )
+        assertEquals(GoogleAuthManager.AuthFailureKind.CANCELED, canceled.kind)
+
+        val net = GoogleAuthManager.classifyAuthorizationError(
+            statusCode = com.google.android.gms.common.api.CommonStatusCodes.NETWORK_ERROR,
+            rawMessage = "7: NETWORK_ERROR",
+            signingSha1 = sampleSha1,
+        )
+        assertEquals(GoogleAuthManager.AuthFailureKind.NETWORK_OR_TIMEOUT, net.kind)
+
+        val other = GoogleAuthManager.classifyAuthorizationError(
+            statusCode = 8,
+            rawMessage = "8: INTERNAL_ERROR",
+            signingSha1 = sampleSha1,
+        )
+        assertEquals(GoogleAuthManager.AuthFailureKind.OTHER, other.kind)
+        assertTrue(other.userMessage.contains("INTERNAL_ERROR"))
+    }
 }
