@@ -1,8 +1,7 @@
 package id.rakeepsake.shared.ui
 
 import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
@@ -10,14 +9,12 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
@@ -28,7 +25,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -46,21 +42,24 @@ import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -237,6 +236,9 @@ fun rememberRaNavScrollState(): RaNavScrollState {
     }
 }
 
+private val NavPillSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 420f)
+private val NavInactiveColor = Color.White.copy(alpha = 0.70f)
+
 private val GlassSurfaceBrush = Brush.verticalGradient(
     colors = listOf(
         Color(0xFF28201C).copy(alpha = 0.88f),
@@ -313,23 +315,22 @@ fun SharedXStyleNavBar(
                         Box(
                             modifier = Modifier
                                 .size(54.dp)
-                                .shadow(
-                                    elevation = 10.dp,
-                                    shape = CircleShape,
-                                    ambientColor = Color.Black.copy(alpha = 0.45f),
-                                    spotColor = Color.Black.copy(alpha = 0.45f),
-                                )
-                                .clip(CircleShape)
-                                .background(accentColor)
+                                .background(accentColor, CircleShape)
                                 .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
-                                .clickable(onClick = primaryAction.onClick),
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = primaryAction.onClick,
+                                ),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Icon(
-                                imageVector = primaryAction.icon,
-                                contentDescription = primaryAction.contentDescription,
+                            NavIconWithDot(
+                                icon = primaryAction.icon,
                                 tint = onAccentColor,
-                                modifier = Modifier.size(24.dp),
+                                showDot = false,
+                                liveDotColor = liveDotColor,
+                                navBgColor = navBgColor,
+                                contentDescription = primaryAction.contentDescription,
                             )
                         }
                     }
@@ -361,16 +362,13 @@ private fun GlassCircleNavButton(
     Box(
         modifier = Modifier
             .size(54.dp)
-            .shadow(
-                elevation = 10.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.45f),
-                spotColor = Color.Black.copy(alpha = 0.45f),
-            )
-            .clip(CircleShape)
-            .background(GlassSurfaceBrush)
-            .border(BorderStroke(1.dp, GlassBorderBrush), CircleShape)
-            .clickable(onClick = onClick),
+            .background(GlassSurfaceBrush, CircleShape)
+            .border(1.dp, GlassBorderBrush, CircleShape)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         NavIconWithDot(
@@ -393,85 +391,75 @@ private fun ExpandedGlassCapsuleNav(
     liveDotColor: Color,
     navBgColor: Color,
 ) {
+    val density = LocalDensity.current
+    val pillAnim = remember { Animatable(selectedIndex.toFloat()) }
+    LaunchedEffect(selectedIndex) {
+        val target = selectedIndex.toFloat()
+        if (pillAnim.targetValue != target) {
+            pillAnim.animateTo(target, animationSpec = NavPillSpring)
+        }
+    }
+    var innerWidthPx by remember { mutableIntStateOf(0) }
+    val tabCount = tabs.size.coerceAtLeast(1)
+    val slotWidthPx = innerWidthPx.toFloat() / tabCount
+    val slotWidthDp = with(density) { slotWidthPx.toDp() }
+    val pillColor = remember(accentColor) { accentColor.copy(alpha = 0.17f) }
+
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .height(62.dp)
-            .shadow(
-                elevation = 10.dp,
-                shape = CircleShape,
-                ambientColor = Color.Black.copy(alpha = 0.45f),
-                spotColor = Color.Black.copy(alpha = 0.45f),
-            )
-            .clip(CircleShape)
-            .background(GlassSurfaceBrush)
-            .border(BorderStroke(1.dp, GlassBorderBrush), CircleShape),
+            .background(GlassSurfaceBrush, CircleShape)
+            .border(1.dp, GlassBorderBrush, CircleShape)
+            .padding(horizontal = 6.dp)
+            .onSizeChanged { if (innerWidthPx != it.width) innerWidthPx = it.width },
     ) {
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 6.dp),
-        ) {
-            val slotWidth = maxWidth / tabs.size
-            val pillOffsetX by animateDpAsState(
-                targetValue = slotWidth * selectedIndex,
-                animationSpec = spring(dampingRatio = 0.84f, stiffness = 420f),
-                label = "nav_pill_slide",
-            )
-
+        if (slotWidthPx > 0f) {
             Box(
                 modifier = Modifier
-                    .offset(x = pillOffsetX)
-                    .size(width = slotWidth, height = 62.dp)
-                    .padding(horizontal = 4.dp, vertical = 8.dp),
-            ) {
+                    .fillMaxHeight()
+                    .graphicsLayer {
+                        translationX = pillAnim.value.coerceIn(0f, (tabCount - 1).toFloat()) * slotWidthPx
+                    }
+                    .padding(horizontal = 4.dp, vertical = 8.dp)
+                    .size(width = (slotWidthDp - 8.dp).coerceAtLeast(0.dp), height = 46.dp)
+                    .background(pillColor, CircleShape),
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxSize(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            tabs.forEachIndexed { idx, tab ->
+                val active = idx == selectedIndex
+                val interactionSource = remember { MutableInteractionSource() }
                 Box(
                     modifier = Modifier
-                        .fillMaxSize()
-                        .clip(CircleShape)
-                        .background(accentColor.copy(alpha = 0.17f)),
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxSize(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                tabs.forEachIndexed { idx, tab ->
-                    val active = idx == selectedIndex
-                    val iconTint by animateColorAsState(
-                        targetValue = if (active) accentColor else Color.White.copy(alpha = 0.70f),
-                        animationSpec = tween(durationMillis = 220),
-                        label = "nav_icon_tint",
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics {
+                            role = Role.Tab
+                            selected = active
+                            contentDescription = tab.label
+                        }
+                        .clickable(
+                            interactionSource = interactionSource,
+                            indication = null,
+                        ) {
+                            onSelect(tab.id)
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    NavIconWithDot(
+                        icon = if (active) tab.activeIcon else tab.inactiveIcon,
+                        tint = if (active) accentColor else NavInactiveColor,
+                        showDot = tab.showDot,
+                        liveDotColor = liveDotColor,
+                        navBgColor = navBgColor,
+                        contentDescription = null,
                     )
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                            .clip(CircleShape)
-                            .semantics {
-                                role = Role.Tab
-                                selected = active
-                                contentDescription = tab.label
-                            }
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) {
-                                onSelect(tab.id)
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        NavIconWithDot(
-                            icon = if (active) tab.activeIcon else tab.inactiveIcon,
-                            tint = iconTint,
-                            showDot = tab.showDot,
-                            liveDotColor = liveDotColor,
-                            navBgColor = navBgColor,
-                            contentDescription = null,
-                        )
-                    }
                 }
             }
         }
@@ -487,23 +475,28 @@ private fun NavIconWithDot(
     navBgColor: Color,
     contentDescription: String?,
 ) {
-    Box(contentAlignment = Alignment.Center) {
+    Box(
+        modifier = if (showDot) {
+            Modifier
+                .size(28.dp)
+                .drawWithContent {
+                    drawContent()
+                    val dotRadius = 4.dp.toPx()
+                    val ringStroke = 1.dp.toPx()
+                    val center = Offset(size.width - 2.dp.toPx(), 4.dp.toPx())
+                    drawCircle(color = navBgColor, radius = dotRadius + ringStroke, center = center)
+                    drawCircle(color = liveDotColor, radius = dotRadius, center = center)
+                }
+        } else {
+            Modifier.size(24.dp)
+        },
+        contentAlignment = Alignment.Center,
+    ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = tint,
             modifier = Modifier.size(24.dp),
         )
-        if (showDot) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .offset(x = 3.dp, y = (-2).dp)
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(liveDotColor)
-                    .border(1.dp, navBgColor, CircleShape),
-            )
-        }
     }
 }

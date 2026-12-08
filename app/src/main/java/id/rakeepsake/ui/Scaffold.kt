@@ -1,10 +1,5 @@
 package id.rakeepsake.ui
 
-import android.content.Context
-import android.view.View
-import android.view.ViewGroup
-import android.view.inputmethod.InputMethodManager
-import android.widget.FrameLayout
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -39,24 +34,30 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCompositionContext
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.platform.ComposeView
-import androidx.compose.ui.platform.ViewCompositionStrategy
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.monitor.LiveStateHolder
@@ -73,11 +74,10 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * Scaffold utama RaKeepsake:
- * - Tiap tab dibungkus ComposeView malas (lazy) di dalam FrameLayout agar perpindahan antar tab cukup
- *   mengubah visibilitas Android View (`View.VISIBLE` / `View.GONE`) tanpa membangun ulang semantik,
- *   display-list gambar, atau SlotTable layar lain.
- * - State hangat (akun, pustaka, postingan, pengaturan) di-cache di `AppContainer` + `ComposeView` terpisah.
- * - Lencana & animasi navbar terisolasi agar tidak memicu rekomposisi layar konten maupun jank animasi frame.
+ * - Tiap tab dikomposisi malas (lazy) saat pertama dibuka dan dipertahankan di memori (`SlotTable` &
+ *   `RenderNode` tetap hangat dengan `graphicsLayer { alpha }` + penempatan `zIndex` di fase draw/place)
+ *   tanpa overdraw background ganda maupun `AndroidView.requestLayout()`, sehingga perpindahan antar tab
+ *   tidak membongkar komposisi atau merekam ulang display-list tab lain.
  */
 @Composable
 fun RaScaffold(
@@ -121,19 +121,31 @@ fun RaScaffold(
         }
     }
 
-    val parentCtx = rememberCompositionContext()
-    val tabViews = remember { arrayOfNulls<ComposeView>(5) }
-    val lastTabRef = remember { intArrayOf(-1) }
-    val currentTab = tab
+    val focusManager = LocalFocusManager.current
+    val currentTabState = remember { mutableIntStateOf(tab) }
+    currentTabState.intValue = tab
+    val openedTabs = remember {
+        mutableStateListOf(false, false, false, false, false).also {
+            it[tab] = true
+        }
+    }
+    if (!openedTabs[tab]) {
+        openedTabs[tab] = true
+    }
 
     val navScrollState = rememberRaNavScrollState()
     LaunchedEffect(tab) {
+        focusManager.clearFocus(force = true)
         navScrollState.expand()
     }
     val bottomNavPadding = rememberRaNavBarBottomPadding()
-    val bottomNavPaddingState = remember { mutableStateOf(bottomNavPadding) }
-    bottomNavPaddingState.value = bottomNavPadding
     val accountsAddTriggerState = remember { mutableIntStateOf(0) }
+    val onLinkConsumedCallback = remember {
+        { latestOnLinkConsumed.value() }
+    }
+    val onOpenMediaCallback = remember {
+        { entry: Storage.LibEntry, title: String -> mediaViewerPayload = entry to title }
+    }
 
     Box(Modifier.fillMaxSize().background(Ra.colors.bg)) {
         Box(
@@ -143,96 +155,65 @@ fun RaScaffold(
                     WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 ),
         ) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { ctx ->
-                    FrameLayout(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                        )
-                    }
-                },
-                update = { containerView ->
-                    val prev = lastTabRef[0]
-                    if (prev in 0..4 && prev != currentTab) {
-                        tabViews[prev]?.let { oldView ->
-                            if (oldView.hasFocus()) {
-                                oldView.clearFocus()
-                                val imm = oldView.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                                imm?.hideSoftInputFromWindow(oldView.windowToken, 0)
-                            }
-                            if (oldView.visibility != View.GONE) {
-                                oldView.visibility = View.GONE
-                            }
-                        }
-                    }
-                    var cv = tabViews[currentTab]
-                    if (cv == null) {
-                        val targetTab = currentTab
-                        cv = ComposeView(containerView.context).apply {
-                            layoutParams = FrameLayout.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                            )
-                            setParentCompositionContext(parentCtx)
-                            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
-                            setContent {
-                                Box(Modifier.fillMaxSize().nestedScroll(navScrollState.nestedScrollConnection)) {
-                                    when (targetTab) {
-                                        0 -> PostScreen(
-                                            container = container,
-                                            modifier = Modifier.fillMaxSize(),
-                                            pendingLink = pendingLinkState.value,
-                                            onLinkConsumed = { latestOnLinkConsumed.value() },
-                                            snackbarHostState = snackbarHostState,
-                                            bottomNavPadding = bottomNavPaddingState.value,
-                                        )
-                                        1 -> LibraryScreen(
-                                            container = container,
-                                            modifier = Modifier.fillMaxSize(),
-                                            snackbarHostState = snackbarHostState,
-                                            isActiveTab = true,
-                                            isActiveFlow = libraryActiveFlow,
-                                            onOpenMedia = { entry, title -> mediaViewerPayload = entry to title },
-                                            bottomNavPadding = bottomNavPaddingState.value,
-                                        )
-                                        2 -> LiveScreen(
-                                            container = container,
-                                            modifier = Modifier.fillMaxSize(),
-                                            isActiveTab = true,
-                                            isActiveFlow = liveActiveFlow,
-                                            onNavigateToAccounts = onNavigateToAccounts,
-                                            bottomNavPadding = bottomNavPaddingState.value,
-                                        )
-                                        3 -> AccountsScreen(
-                                            container = container,
-                                            modifier = Modifier.fillMaxSize(),
-                                            isActiveTab = true,
-                                            isActiveFlow = accountsActiveFlow,
-                                            bottomNavPadding = bottomNavPaddingState.value,
-                                            openAddTrigger = accountsAddTriggerState.intValue,
-                                        )
-                                        else -> SettingsScreen(
-                                            container = container,
-                                            modifier = Modifier.fillMaxSize(),
-                                            onRequestNotif = onRequestNotif,
-                                            isActiveTab = true,
-                                            isActiveFlow = settingsActiveFlow,
-                                            bottomNavPadding = bottomNavPaddingState.value,
-                                        )
-                                    }
-                                }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .nestedScroll(navScrollState.nestedScrollConnection),
+            ) {
+                for (tabIndex in 0..4) {
+                    if (!openedTabs[tabIndex]) continue
+                    key(tabIndex) {
+                        RetainedTabSlot(
+                            tabIndex = tabIndex,
+                            currentTabState = currentTabState,
+                        ) {
+                            when (tabIndex) {
+                                0 -> PostScreen(
+                                    container = container,
+                                    modifier = Modifier.fillMaxSize(),
+                                    pendingLink = pendingLinkState.value,
+                                    onLinkConsumed = onLinkConsumedCallback,
+                                    snackbarHostState = snackbarHostState,
+                                    bottomNavPadding = bottomNavPadding,
+                                )
+                                1 -> LibraryScreen(
+                                    container = container,
+                                    modifier = Modifier.fillMaxSize(),
+                                    snackbarHostState = snackbarHostState,
+                                    isActiveTab = true,
+                                    isActiveFlow = libraryActiveFlow,
+                                    onOpenMedia = onOpenMediaCallback,
+                                    bottomNavPadding = bottomNavPadding,
+                                )
+                                2 -> LiveScreen(
+                                    container = container,
+                                    modifier = Modifier.fillMaxSize(),
+                                    isActiveTab = true,
+                                    isActiveFlow = liveActiveFlow,
+                                    onNavigateToAccounts = onNavigateToAccounts,
+                                    bottomNavPadding = bottomNavPadding,
+                                )
+                                3 -> AccountsScreen(
+                                    container = container,
+                                    modifier = Modifier.fillMaxSize(),
+                                    isActiveTab = true,
+                                    isActiveFlow = accountsActiveFlow,
+                                    bottomNavPadding = bottomNavPadding,
+                                    openAddTrigger = accountsAddTriggerState.intValue,
+                                )
+                                else -> SettingsScreen(
+                                    container = container,
+                                    modifier = Modifier.fillMaxSize(),
+                                    onRequestNotif = onRequestNotif,
+                                    isActiveTab = true,
+                                    isActiveFlow = settingsActiveFlow,
+                                    bottomNavPadding = bottomNavPadding,
+                                )
                             }
                         }
-                        tabViews[targetTab] = cv
-                        containerView.addView(cv)
-                    } else if (cv.visibility != View.VISIBLE) {
-                        cv.visibility = View.VISIBLE
                     }
-                    lastTabRef[0] = currentTab
-                },
-            )
+                }
+            }
 
             Column(
                 modifier = Modifier
@@ -280,6 +261,44 @@ fun RaScaffold(
                 modifier = Modifier.fillMaxSize().zIndex(50f),
             )
         }
+    }
+}
+
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+private fun RetainedTabSlot(
+    tabIndex: Int,
+    currentTabState: State<Int>,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                layout(placeable.width, placeable.height) {
+                    val active = currentTabState.value == tabIndex
+                    placeable.placeRelative(0, 0, zIndex = if (active) 1f else 0f)
+                }
+            }
+            .graphicsLayer {
+                alpha = if (currentTabState.value == tabIndex) 1f else 0f
+            }
+            .focusProperties {
+                canFocus = currentTabState.value == tabIndex
+            }
+            .pointerInput(tabIndex) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (currentTabState.value != tabIndex) {
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                }
+            },
+    ) {
+        content()
     }
 }
 

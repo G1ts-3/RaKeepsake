@@ -151,7 +151,18 @@ fun PostScreen(
 
     val posts by container.recentPostsFlow.collectAsState()
     val accounts by container.accountsFlow.collectAsState()
-    val accountByHandle = remember(accounts) { accounts.associateBy { it.handle.lowercase() } }
+    val (accountById, accountByPlatformHandle, accountByHandle) = remember(accounts) {
+        val byId = HashMap<Long, Account>(accounts.size)
+        val byPlatHandle = HashMap<String, Account>(accounts.size)
+        val byHandle = HashMap<String, Account>(accounts.size)
+        for (a in accounts) {
+            if (a.id > 0L) byId[a.id] = a
+            val h = a.handle.lowercase()
+            byPlatHandle.putIfAbsent("${a.platform}_$h", a)
+            byHandle.putIfAbsent(h, a)
+        }
+        Triple(byId, byPlatHandle, byHandle)
+    }
     val progressMap by DownloadProgressHolder.progress.collectAsState()
     val batchProgress by DownloadProgressHolder.batch.collectAsState()
     val activePosts = remember(posts) { posts.filter { it.status == "DOWNLOADING" || it.status == "QUEUED" } }
@@ -518,8 +529,8 @@ fun PostScreen(
                         isInstagramPost -> Platform.INSTAGRAM.name
                         else -> Platform.TIKTOK.name
                     }
-                    val matchedAccount = accounts.firstOrNull { it.id == post.accountId && post.accountId > 0L }
-                        ?: accounts.firstOrNull { it.platform == postPlatform && it.handle.equals(post.author, ignoreCase = true) }
+                    val matchedAccount = (if (post.accountId > 0L) accountById[post.accountId] else null)
+                        ?: accountByPlatformHandle["${postPlatform}_${post.author.lowercase()}"]
                         ?: accountByHandle[post.author.lowercase()]
                     PostCard(
                         post = post,

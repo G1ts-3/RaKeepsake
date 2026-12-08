@@ -162,12 +162,20 @@ fun AccountsScreen(
 
     val listState = rememberLazyListState()
 
-    val favCount = remember(accounts) { accounts.count { it.isFavorite } }
-    val tiktokCount = remember(accounts) { accounts.count { it.platform == Platform.TIKTOK.name } }
-    val twitterCount = remember(accounts) { accounts.count { it.platform == Platform.TWITTER.name } }
-    val instagramCount = remember(accounts) { accounts.count { it.platform == Platform.INSTAGRAM.name } }
-    val srCount = remember(accounts) { accounts.count { it.platform == Platform.SHOWROOM.name } }
-    val idnCount = remember(accounts) { accounts.count { it.platform == Platform.IDN.name } }
+    val (favCount, tiktokCount, twitterCount, instagramCount, srCount, idnCount) = remember(accounts) {
+        var fav = 0; var tt = 0; var tw = 0; var ig = 0; var sr = 0; var idn = 0
+        for (a in accounts) {
+            if (a.isFavorite) fav++
+            when (a.platform) {
+                Platform.TIKTOK.name -> tt++
+                Platform.TWITTER.name -> tw++
+                Platform.INSTAGRAM.name -> ig++
+                Platform.SHOWROOM.name -> sr++
+                Platform.IDN.name -> idn++
+            }
+        }
+        AccountPlatformCounts(fav, tt, tw, ig, sr, idn)
+    }
 
     val filteredAccounts = remember(accounts, platformFilter, searchQuery) {
         accounts.filter { account ->
@@ -400,6 +408,9 @@ fun AccountsScreen(
                     )
                 }
             } else {
+                val groupedList = remember(filteredAccounts, groupByMember) {
+                    if (groupByMember) buildOshiGroups(filteredAccounts) else emptyList()
+                }
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
@@ -407,7 +418,7 @@ fun AccountsScreen(
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + bottomNavPadding + 12.dp),
                 ) {
                 if (groupByMember) {
-                    val grouped = buildOshiGroups(filteredAccounts)
+                    val grouped = groupedList
                     val favGroups = grouped.filter { it.hasFavorite }
                     val otherGroups = grouped.filterNot { it.hasFavorite }
 
@@ -503,6 +514,16 @@ fun AccountsScreen(
         RosterTransferDialog(container, onDismiss = { showRosterTransfer = false })
     }
 }
+
+@androidx.compose.runtime.Immutable
+private data class AccountPlatformCounts(
+    val fav: Int,
+    val tiktok: Int,
+    val twitter: Int,
+    val instagram: Int,
+    val sr: Int,
+    val idn: Int,
+)
 
 private data class OshiGroup(
     val key: String,

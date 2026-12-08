@@ -20,15 +20,24 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
 import id.rakeepsake.shared.SharedAppController
 import id.rakeepsake.shared.SharedUpdateState
@@ -43,9 +52,21 @@ fun RaSharedApp(controller: SharedAppController) {
         val pendingUrl by controller.pendingIncomingUrl.collectAsState()
         val updateState by controller.updateState.collectAsState()
 
+        val focusManager = LocalFocusManager.current
+        val currentTabState = remember { mutableIntStateOf(tabIdx) }
+        currentTabState.intValue = tabIdx
+        val openedTabs = remember {
+            mutableStateListOf(false, false, false, false, false).also {
+                it[tabIdx] = true
+            }
+        }
+        if (!openedTabs[tabIdx]) {
+            openedTabs[tabIdx] = true
+        }
         val navScrollState = rememberRaNavScrollState()
         val bottomNavPadding = rememberRaNavBarBottomPadding()
         LaunchedEffect(tabIdx) {
+            focusManager.clearFocus(force = true)
             navScrollState.expand()
         }
 
@@ -69,17 +90,27 @@ fun RaSharedApp(controller: SharedAppController) {
                     .statusBarsPadding()
                     .nestedScroll(navScrollState.nestedScrollConnection),
             ) {
-                when (tabIdx) {
-                    0 -> SharedLiveTab(controller, onGoAccounts = { tabIdx = 3 }, bottomNavPadding = bottomNavPadding)
-                    1 -> SharedPostsTab(controller, bottomNavPadding = bottomNavPadding)
-                    2 -> SharedLibraryTab(controller, bottomNavPadding = bottomNavPadding)
-                    3 -> SharedAccountsTab(
-                        controller = controller,
-                        bottomNavPadding = bottomNavPadding,
-                        openAddTrigger = accountsAddTrigger,
-                        hideFab = navScrollState.isCollapsed,
-                    )
-                    4 -> SharedSettingsTab(controller, bottomNavPadding = bottomNavPadding)
+                for (i in 0..4) {
+                    if (!openedTabs[i]) continue
+                    key(i) {
+                        RetainedSharedTabSlot(
+                            tabIndex = i,
+                            currentTabState = currentTabState,
+                        ) {
+                            when (i) {
+                                0 -> SharedLiveTab(controller, onGoAccounts = { tabIdx = 3 }, bottomNavPadding = bottomNavPadding)
+                                1 -> SharedPostsTab(controller, bottomNavPadding = bottomNavPadding)
+                                2 -> SharedLibraryTab(controller, bottomNavPadding = bottomNavPadding)
+                                3 -> SharedAccountsTab(
+                                    controller = controller,
+                                    bottomNavPadding = bottomNavPadding,
+                                    openAddTrigger = accountsAddTrigger,
+                                    hideFab = navScrollState.isCollapsed,
+                                )
+                                4 -> SharedSettingsTab(controller, bottomNavPadding = bottomNavPadding)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -143,6 +174,43 @@ fun RaSharedApp(controller: SharedAppController) {
                 },
             )
         }
+    }
+}
+
+@Composable
+private fun RetainedSharedTabSlot(
+    tabIndex: Int,
+    currentTabState: State<Int>,
+    content: @Composable () -> Unit,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                layout(placeable.width, placeable.height) {
+                    val active = currentTabState.value == tabIndex
+                    placeable.placeRelative(0, 0, zIndex = if (active) 1f else 0f)
+                }
+            }
+            .graphicsLayer {
+                alpha = if (currentTabState.value == tabIndex) 1f else 0f
+            }
+            .focusProperties {
+                canFocus = currentTabState.value == tabIndex
+            }
+            .pointerInput(tabIndex) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                        if (currentTabState.value != tabIndex) {
+                            event.changes.forEach { it.consume() }
+                        }
+                    }
+                }
+            },
+    ) {
+        content()
     }
 }
 

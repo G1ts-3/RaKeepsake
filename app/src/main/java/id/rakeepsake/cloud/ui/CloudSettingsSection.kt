@@ -74,15 +74,28 @@ fun CloudSettingsSection(container: AppContainer) {
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var unregisteredSha1Dialog by remember { mutableStateOf<String?>(null) }
 
-    val signingSha1 = remember { container.googleAuthManager.getSigningSha1() }
-    val needsReconnectReason = remember(cloudUploads) {
-        cloudUploads.firstOrNull { it.state == UploadState.NEEDS_RECONNECT }?.lastError
+    var signingSha1 by remember { mutableStateOf<String?>(null) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        signingSha1 = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            container.googleAuthManager.getSigningSha1()
+        }
     }
-    val hasNeedsReconnect = remember(cloudUploads) {
-        cloudUploads.any { it.state == UploadState.NEEDS_RECONNECT }
-    }
-    val hasQuotaFull = remember(cloudUploads) {
-        cloudUploads.any { it.state == UploadState.QUOTA_FULL }
+    val (needsReconnectReason, hasNeedsReconnect, hasQuotaFull) = remember(cloudUploads) {
+        var reason: String? = null
+        var reconnect = false
+        var quota = false
+        for (item in cloudUploads) {
+            when (item.state) {
+                UploadState.NEEDS_RECONNECT -> {
+                    if (!reconnect) reason = item.lastError
+                    reconnect = true
+                }
+                UploadState.QUOTA_FULL -> quota = true
+                else -> {}
+            }
+            if (reconnect && quota) break
+        }
+        Triple(reason, reconnect, quota)
     }
 
     fun formatAuthApiError(e: ApiException): GoogleAuthManager.AuthFailureInfo =

@@ -103,9 +103,7 @@ fun LiveScreen(
     val lifecycleOwner = context as? LifecycleOwner
     val haptic = LocalHapticFeedback.current
     val isXiaomi = remember { MonitorSurvivalHelper.isXiaomiDevice() }
-    var batteryIgnored by remember {
-        mutableStateOf(MonitorSurvivalHelper.isIgnoringBatteryOptimizations(context))
-    }
+    var batteryIgnored by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
         batteryIgnored = withContext(Dispatchers.IO) {
@@ -188,10 +186,18 @@ fun LiveScreen(
     val liveEligibleAccounts = remember(accounts) {
         accounts.filter { it.platform != Platform.TWITTER.name }
     }
-    val tiktokCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.TIKTOK.name } }
-    val igCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.INSTAGRAM.name } }
-    val srCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.SHOWROOM.name } }
-    val idnCount = remember(liveEligibleAccounts) { liveEligibleAccounts.count { it.platform == Platform.IDN.name } }
+    val (tiktokCount, igCount, srCount, idnCount) = remember(liveEligibleAccounts) {
+        var tt = 0; var ig = 0; var sr = 0; var idn = 0
+        for (a in liveEligibleAccounts) {
+            when (a.platform) {
+                Platform.TIKTOK.name -> tt++
+                Platform.INSTAGRAM.name -> ig++
+                Platform.SHOWROOM.name -> sr++
+                Platform.IDN.name -> idn++
+            }
+        }
+        listOf(tt, ig, sr, idn)
+    }
 
     val filtered = remember(liveEligibleAccounts, platformFilter, searchQuery) {
         liveEligibleAccounts.filter { account ->
@@ -392,6 +398,7 @@ fun LiveScreen(
                     }
                 }
             } else {
+                val activeForPulse by if (isActiveFlow != null) isActiveFlow.collectAsState() else androidx.compose.runtime.rememberUpdatedState(isActiveTab)
                 LazyColumn(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
@@ -403,7 +410,7 @@ fun LiveScreen(
                             SectionLabel("SEDANG LIVE (${liveOrRecList.size})", Modifier.padding(horizontal = 0.dp, vertical = 2.dp))
                         }
                         items(liveOrRecList, key = { "live_${it.id}" }, contentType = { "hero" }) { account ->
-                            LiveHeroCard(account, tick, settings.autoRecord) { container.syncAvatarsAsync(setOf(account.id)) }
+                            LiveHeroCard(account, tick, settings.autoRecord, animatePulse = activeForPulse) { container.syncAvatarsAsync(setOf(account.id)) }
                         }
                     }
 
@@ -429,6 +436,7 @@ private fun LiveHeroCard(
     account: Account,
     tick: Long,
     globalAutoRecord: Boolean = true,
+    animatePulse: Boolean = true,
     onAvatarError: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -447,7 +455,7 @@ private fun LiveHeroCard(
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                LiveRingAvatar(account = account, size = 56.dp, isLive = true, onAvatarError = onAvatarError)
+                LiveRingAvatar(account = account, size = 56.dp, isLive = true, animatePulse = animatePulse, onAvatarError = onAvatarError)
                 Spacer(Modifier.width(12.dp))
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Row(

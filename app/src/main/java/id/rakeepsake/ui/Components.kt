@@ -362,10 +362,11 @@ fun LiveRingAvatar(
     account: Account,
     size: Dp = 56.dp,
     isLive: Boolean = true,
+    animatePulse: Boolean = isLive,
     modifier: Modifier = Modifier,
     onAvatarError: (() -> Unit)? = null,
 ) {
-    val ringAlphaState: State<Float>? = if (isLive && RaAnimatorsEnabled) {
+    val ringAlphaState: State<Float>? = if (isLive && animatePulse && RaAnimatorsEnabled) {
         val t = rememberInfiniteTransition(label = "live_ring")
         t.animateFloat(
             initialValue = 0.35f,
@@ -394,11 +395,11 @@ fun LiveRingAvatar(
             Box(
                 Modifier
                     .size(size + 10.dp)
+                    .graphicsLayer { alpha = ringAlphaState?.value ?: 0.9f }
                     .drawBehind {
                         val strokePx = 2.5.dp.toPx()
-                        val a = ringAlphaState?.value ?: 0.9f
                         drawCircle(
-                            color = sunColor.copy(alpha = a),
+                            color = sunColor,
                             radius = (this.size.minDimension - strokePx) * 0.5f,
                             style = Stroke(width = strokePx),
                         )

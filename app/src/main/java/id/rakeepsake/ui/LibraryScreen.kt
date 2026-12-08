@@ -494,10 +494,28 @@ fun LibraryScreen(
         val favCount = remember(visibleList, favoriteMedia) {
             visibleList?.count { favoriteMedia.contains(it.uri.toString()) } ?: 0
         }
-        val enriched = remember(visibleList, accountByHandle, searchQuery, selectedFilter, favoriteMedia) {
-            visibleList?.map { entry ->
-                entry to Humanizer.humanizeEntry(entry, accountByHandle)
-            }?.filter { (entry, info) ->
+        val displayNameByHandle = remember(accounts) { Humanizer.buildDisplayNameMap(accounts) }
+        val inlineHumanized = remember(visibleList, displayNameByHandle) {
+            if (visibleList != null && visibleList.size <= 24) {
+                visibleList.map { it to Humanizer.humanizeEntryWithDisplayNames(it, displayNameByHandle) }
+            } else null
+        }
+        val asyncHumanized by androidx.compose.runtime.produceState<List<Pair<Storage.LibEntry, id.rakeepsake.util.HumanMediaInfo>>?>(
+            initialValue = inlineHumanized,
+            visibleList,
+            displayNameByHandle,
+        ) {
+            value = when {
+                visibleList == null -> null
+                visibleList.size <= 24 -> inlineHumanized
+                else -> withContext(Dispatchers.Default) {
+                    visibleList.map { it to Humanizer.humanizeEntryWithDisplayNames(it, displayNameByHandle) }
+                }
+            }
+        }
+        val baseHumanized = inlineHumanized ?: asyncHumanized
+        val enriched = remember(baseHumanized, searchQuery, selectedFilter, favoriteMedia) {
+            baseHumanized?.filter { (entry, info) ->
                 val matchQuery = searchQuery.isBlank() ||
                     info.title.contains(searchQuery, ignoreCase = true) ||
                     info.creatorLabel.contains(searchQuery, ignoreCase = true) ||
@@ -635,15 +653,37 @@ fun LibraryScreen(
                     }
                 }
             } else {
-                val grouped = remember(enriched, groupMode) {
-                    if (groupMode == "CREATOR") {
-                        enriched.groupBy { (_, info) -> info.creatorLabel }
-                            .entries.sortedByDescending { it.value.maxOfOrNull { p -> p.first.dateModified } ?: 0L }
+                val inlineGrouped = remember(enriched, groupMode) {
+                    if (enriched.size <= 24) {
+                        if (groupMode == "CREATOR") {
+                            enriched.groupBy { (_, info) -> info.creatorLabel }
+                                .entries.sortedByDescending { it.value.maxOfOrNull { p -> p.first.dateModified } ?: 0L }
+                        } else {
+                            enriched.groupBy { (entry, _) -> Humanizer.formatDateSectionHeader(entry.dateModified) }
+                                .entries.toList()
+                        }
+                    } else emptyList()
+                }
+                val groupedAsync by androidx.compose.runtime.produceState(
+                    initialValue = inlineGrouped,
+                    enriched,
+                    groupMode,
+                ) {
+                    value = if (enriched.size <= 24) {
+                        inlineGrouped
                     } else {
-                        enriched.groupBy { (entry, _) -> Humanizer.formatDateSectionHeader(entry.dateModified) }
-                            .entries.toList()
+                        withContext(Dispatchers.Default) {
+                            if (groupMode == "CREATOR") {
+                                enriched.groupBy { (_, info) -> info.creatorLabel }
+                                    .entries.sortedByDescending { it.value.maxOfOrNull { p -> p.first.dateModified } ?: 0L }
+                            } else {
+                                enriched.groupBy { (entry, _) -> Humanizer.formatDateSectionHeader(entry.dateModified) }
+                                    .entries.toList()
+                            }
+                        }
                     }
                 }
+                val grouped = if (enriched.size <= 24) inlineGrouped else groupedAsync
 
                 if (useGrid) {
                     LazyVerticalGrid(

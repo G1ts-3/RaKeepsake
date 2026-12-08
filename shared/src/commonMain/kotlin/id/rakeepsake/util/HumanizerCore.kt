@@ -95,6 +95,8 @@ object HumanizerCore {
         RegexOption.IGNORE_CASE,
     )
     private val DUP_PAREN_REGEX = Regex("\\((\\d+)\\)$")
+    private val TAIL_NUM_REGEX = Regex("(?:^|_)(\\d{2})$")
+    private val MULTI_SPACE_REGEX = Regex("\\s+")
 
     fun mediaTypeOfRaw(mime: String, kind: String): MediaType = when {
         mime.startsWith("audio/") -> MediaType.AUDIO
@@ -144,7 +146,7 @@ object HumanizerCore {
             val isAudio = mime.startsWith("audio/") || extra.contains("audio", ignoreCase = true)
             val isPhoto = mime.startsWith("image/")
 
-            val tailNum = Regex("(?:^|_)(\\d{2})$").find(extra)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val tailNum = TAIL_NUM_REGEX.find(extra)?.groupValues?.getOrNull(1)?.toIntOrNull()
             if (versionTag == null && tailNum != null) {
                 versionTag = if (isPhoto) "Foto #$tailNum" else "Bagian #$tailNum"
             }
@@ -196,7 +198,7 @@ object HumanizerCore {
 
         val title = cleanStem
             .replace('_', ' ')
-            .replace(Regex("\\s+"), " ")
+            .replace(MULTI_SPACE_REGEX, " ")
             .trim()
             .ifBlank { name }
 

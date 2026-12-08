@@ -7,6 +7,9 @@ object Humanizer {
     fun mediaTypeOf(entry: Storage.LibEntry): MediaType =
         HumanizerCore.mediaTypeOfRaw(entry.mime, entry.kind)
 
+    fun buildDisplayNameMap(accounts: List<Account>): Map<String, String> =
+        accounts.associate { it.handle.lowercase() to it.displayName }
+
     fun humanizeEntry(entry: Storage.LibEntry, accountByHandle: Map<String, Account>): HumanMediaInfo =
         humanizeRaw(
             name = entry.name,
@@ -16,6 +19,18 @@ object Humanizer {
             kind = entry.kind,
             accountByHandle = accountByHandle,
         )
+
+    fun humanizeEntryWithDisplayNames(
+        entry: Storage.LibEntry,
+        displayNameByHandle: Map<String, String>,
+    ): HumanMediaInfo = HumanizerCore.humanizeRaw(
+        name = entry.name,
+        relativeDir = entry.relativeDir,
+        dateModified = entry.dateModified,
+        mime = entry.mime,
+        kind = entry.kind,
+        displayNameByHandle = displayNameByHandle,
+    )
 
     fun humanizeRaw(
         name: String,
