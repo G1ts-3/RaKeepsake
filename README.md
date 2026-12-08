@@ -39,7 +39,7 @@ Tambahkan akun sekali (atau pilih cepat dari roster **member JKT48**), lalu biar
 
 <div align="center">
 
-<a href="https://github.com/G1ts-3/RaKeepsake/releases/latest"><img src="assets/download.svg" alt="Unduh Rilis RaKeepsake" width="420"></a>
+<a href="https://github.com/G1ts-3/RaKeepsake/releases/latest"><img src="assets/download.gif" alt="Unduh Rilis RaKeepsake" width="420"></a>
 
 </div>
 
