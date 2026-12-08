@@ -111,6 +111,7 @@ fun SettingsScreen(
     onRequestNotif: () -> Unit,
     isActiveTab: Boolean = true,
     isActiveFlow: StateFlow<Boolean>? = null,
+    bottomNavPadding: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -302,7 +303,7 @@ fun SettingsScreen(
 
     LazyColumn(
         modifier = modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 12.dp),
+        contentPadding = PaddingValues(bottom = bottomNavPadding + 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item(key = "hdr") {

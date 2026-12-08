@@ -51,6 +51,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +63,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import id.rakeepsake.data.Platform
 import id.rakeepsake.data.SharedAccount
@@ -72,7 +74,12 @@ import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SharedAccountsTab(controller: SharedAppController) {
+fun SharedAccountsTab(
+    controller: SharedAppController,
+    bottomNavPadding: Dp = 92.dp,
+    openAddTrigger: Int = 0,
+    hideFab: Boolean = false,
+) {
     val scope = rememberCoroutineScope()
     val accounts by controller.accounts.collectAsState()
     val members by controller.jktMembers.collectAsState()
@@ -83,6 +90,10 @@ fun SharedAccountsTab(controller: SharedAppController) {
     var showAddDialog by remember { mutableStateOf(false) }
     var detailAccount by remember { mutableStateOf<SharedAccount?>(null) }
     var showJsonDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(openAddTrigger) {
+        if (openAddTrigger > 0) showAddDialog = true
+    }
 
     val filters = listOf("Semua", "Favorit", "TikTok", "Twitter / X", "Instagram", "SHOWROOM", "IDN Live")
 
@@ -109,7 +120,7 @@ fun SharedAccountsTab(controller: SharedAppController) {
     Box(modifier = Modifier.fillMaxSize()) {
         LazyColumn(
             modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 92.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = bottomNavPadding + 16.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             item {
@@ -256,13 +267,17 @@ fun SharedAccountsTab(controller: SharedAppController) {
             }
         }
 
-        FloatingActionButton(
-            onClick = { showAddDialog = true },
-            containerColor = Ra.colors.sun,
-            contentColor = Ra.colors.onSun,
-            modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp),
-        ) {
-            Icon(Icons.Rounded.Add, contentDescription = "Tambah Akun")
+        if (!hideFab) {
+            FloatingActionButton(
+                onClick = { showAddDialog = true },
+                containerColor = Ra.colors.sun,
+                contentColor = Ra.colors.onSun,
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = bottomNavPadding + 12.dp),
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = "Tambah Akun")
+            }
         }
     }
 

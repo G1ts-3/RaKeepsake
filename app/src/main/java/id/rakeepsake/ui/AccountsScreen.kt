@@ -123,12 +123,17 @@ fun AccountsScreen(
     modifier: Modifier,
     isActiveTab: Boolean = true,
     isActiveFlow: StateFlow<Boolean>? = null,
+    bottomNavPadding: androidx.compose.ui.unit.Dp = 0.dp,
+    openAddTrigger: Int = 0,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val accounts by container.accountsFlow.collectAsState()
 
     var showAdd by remember { mutableStateOf(false) }
+    LaunchedEffect(openAddTrigger) {
+        if (openAddTrigger > 0) showAdd = true
+    }
     var showRosterTransfer by remember { mutableStateOf(false) }
     var showHeaderMenu by remember { mutableStateOf(false) }
     var detailAccount by remember { mutableStateOf<Account?>(null) }
@@ -323,8 +328,9 @@ fun AccountsScreen(
             }
         }
 
+        val extraNavPx = with(androidx.compose.ui.platform.LocalDensity.current) { bottomNavPadding.roundToPx() }
         ScrollCollapsibleBody(
-            canCollapse = { hdrPx -> filteredAccounts.isNotEmpty() && listState.hasRealOverflow(hdrPx) },
+            canCollapse = { hdrPx -> filteredAccounts.isNotEmpty() && listState.hasRealOverflow(hdrPx, extraNavPx) },
             resetKey = listOf(platformFilter, searchQuery, bulkMode.value, groupByMember, filteredAccounts.size),
             onAutoResetScroll = {
                 if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
@@ -382,7 +388,7 @@ fun AccountsScreen(
             },
         ) { bottomPadding ->
             if (filteredAccounts.isEmpty()) {
-                Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxSize().padding(bottom = bottomPadding + bottomNavPadding), contentAlignment = Alignment.Center) {
                     EmptyState(
                         message = if (searchQuery.isNotBlank() || platformFilter != "Semua") {
                             "Tidak ada akun yang cocok dengan pencarian."
@@ -398,7 +404,7 @@ fun AccountsScreen(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + 12.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + bottomNavPadding + 12.dp),
                 ) {
                 if (groupByMember) {
                     val grouped = buildOshiGroups(filteredAccounts)

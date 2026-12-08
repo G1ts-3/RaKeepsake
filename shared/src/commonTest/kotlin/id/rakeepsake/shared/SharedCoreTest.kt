@@ -14,6 +14,8 @@ import id.rakeepsake.shared.net.SharedInstagramResolver.AuthRejectKind
 import id.rakeepsake.shared.net.SharedTiktokResolver
 import id.rakeepsake.shared.net.SharedTwitterResolver
 import id.rakeepsake.shared.net.VerifyOutcome
+import id.rakeepsake.shared.ui.RaNavScrollState
+import id.rakeepsake.shared.ui.defaultRaNavTabs
 import id.rakeepsake.util.HumanizerCore
 import id.rakeepsake.util.MediaType
 import id.rakeepsake.util.StorageNaming
@@ -192,5 +194,46 @@ class SharedCoreTest {
             setCookies = emptyList(),
         )
         assertEquals(AuthRejectKind.CSRF_ERROR, SharedInstagramResolver.classifyAuthResponse(csrf403))
+    }
+
+    @Test
+    fun navScrollStateAndDefaultTabs_followCollapseExpandHysteresis() {
+        val state = RaNavScrollState(collapseThresholdPx = 40f, expandThresholdPx = 20f)
+        assertFalse(state.isCollapsed)
+
+        // Gerakan kecil di bawah ambang atau overscroll tanpa konsumsi tidak menyusutkan bar
+        state.onScrollDelta(consumedY = 0f, availableY = -60f)
+        assertFalse(state.isCollapsed)
+        state.onScrollDelta(consumedY = -20f, availableY = 0f)
+        assertFalse(state.isCollapsed)
+
+        // Melewati ambang gulir turun -> menyusut
+        state.onScrollDelta(consumedY = -25f, availableY = 0f)
+        assertTrue(state.isCollapsed)
+
+        // Gulir naik kecil di bawah ambang tidak membuat berkedip
+        state.onScrollDelta(consumedY = 8f, availableY = 0f)
+        assertTrue(state.isCollapsed)
+
+        // Gulir naik melewati ambang (atau tarik di paling atas) -> melebar lagi
+        state.onScrollDelta(consumedY = 14f, availableY = 0f)
+        assertFalse(state.isCollapsed)
+
+        // Fling cepat ke atas membuka bar penuh kembali
+        state.onScrollDelta(consumedY = -50f, availableY = 0f)
+        assertTrue(state.isCollapsed)
+        state.onFlingEnd(velocityY = 500f)
+        assertFalse(state.isCollapsed)
+
+        // Expand eksplisit
+        state.onScrollDelta(consumedY = -50f, availableY = 0f)
+        assertTrue(state.isCollapsed)
+        state.expand()
+        assertFalse(state.isCollapsed)
+
+        val tabsLive = defaultRaNavTabs(hasActiveLive = true)
+        assertEquals(5, tabsLive.size)
+        assertTrue(tabsLive.first { it.label == "Live" }.showDot)
+        assertFalse(tabsLive.first { it.label == "Setelan" }.showDot)
     }
 }

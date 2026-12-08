@@ -94,6 +94,7 @@ fun PostScreen(
     pendingLink: String?,
     onLinkConsumed: () -> Unit,
     snackbarHostState: SnackbarHostState? = null,
+    bottomNavPadding: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -424,6 +425,7 @@ fun PostScreen(
         }
 
         val postListState = rememberLazyListState()
+        val extraNavPx = with(androidx.compose.ui.platform.LocalDensity.current) { bottomNavPadding.roundToPx() }
         val topPostId = filteredPosts.firstOrNull()?.id
         var lastTopPostId by remember { mutableStateOf<Long?>(null) }
         LaunchedEffect(topPostId) {
@@ -433,7 +435,9 @@ fun PostScreen(
             lastTopPostId = topPostId
         }
         ScrollCollapsibleBody(
-            canCollapse = { hdrPx -> (filteredPosts.isNotEmpty() || showDownloadBanner) && postListState.hasRealOverflow(hdrPx) },
+            canCollapse = { hdrPx ->
+                (filteredPosts.isNotEmpty() || showDownloadBanner) && postListState.hasRealOverflow(hdrPx, extraNavPx)
+            },
             resetKey = listOf(postFilter, posts.size),
             onAutoResetScroll = {
                 if (postListState.firstVisibleItemIndex > 0 || postListState.firstVisibleItemScrollOffset > 0) {
@@ -479,7 +483,7 @@ fun PostScreen(
             },
         ) { bottomPadding ->
             if (filteredPosts.isEmpty() && !showDownloadBanner) {
-                Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxSize().padding(bottom = bottomPadding + bottomNavPadding), contentAlignment = Alignment.Center) {
                     EmptyState(
                         if (postFilter != "Semua") "Tidak ada item untuk filter ini."
                         else "Belum ada unduhan.\nTempel tautan TikTok, X/Twitter, atau Instagram di atas untuk mulai menyimpan.",
@@ -490,7 +494,7 @@ fun PostScreen(
                     state = postListState,
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + 12.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + bottomNavPadding + 12.dp),
                 ) {
                     if (showDownloadBanner) {
                         item(key = "dl_batch_banner", contentType = "dl_banner") {

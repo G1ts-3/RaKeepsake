@@ -1,44 +1,30 @@
 package id.rakeepsake.ui
 
-import android.animation.ValueAnimator
 import android.content.Context
 import android.view.View
 import android.view.ViewGroup
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
-import androidx.compose.foundation.layout.asPaddingValues
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.navigationBars
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.SystemUpdate
 import androidx.compose.material3.Button
@@ -53,7 +39,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -65,22 +50,23 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.zIndex
-import id.rakeepsake.R
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.monitor.LiveStateHolder
 import id.rakeepsake.net.AppUpdater
+import id.rakeepsake.shared.ui.RaNavPrimaryAction
+import id.rakeepsake.shared.ui.RaNavScrollState
+import id.rakeepsake.shared.ui.SharedXStyleNavBar
+import id.rakeepsake.shared.ui.defaultRaNavTabs
+import id.rakeepsake.shared.ui.rememberRaNavBarBottomPadding
+import id.rakeepsake.shared.ui.rememberRaNavScrollState
 import id.rakeepsake.util.Storage
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -140,50 +126,59 @@ fun RaScaffold(
     val lastTabRef = remember { intArrayOf(-1) }
     val currentTab = tab
 
+    val navScrollState = rememberRaNavScrollState()
+    LaunchedEffect(tab) {
+        navScrollState.expand()
+    }
+    val bottomNavPadding = rememberRaNavBarBottomPadding()
+    val bottomNavPaddingState = remember { mutableStateOf(bottomNavPadding) }
+    bottomNavPaddingState.value = bottomNavPadding
+    val accountsAddTriggerState = remember { mutableIntStateOf(0) }
+
     Box(Modifier.fillMaxSize().background(Ra.colors.bg)) {
-        Column(
+        Box(
             Modifier
                 .fillMaxSize()
                 .windowInsetsPadding(
                     WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 ),
         ) {
-            Box(Modifier.weight(1f)) {
-                AndroidView(
-                    modifier = Modifier.fillMaxSize(),
-                    factory = { ctx ->
-                        FrameLayout(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
+            AndroidView(
+                modifier = Modifier.fillMaxSize(),
+                factory = { ctx ->
+                    FrameLayout(ctx).apply {
+                        layoutParams = ViewGroup.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                        )
+                    }
+                },
+                update = { containerView ->
+                    val prev = lastTabRef[0]
+                    if (prev in 0..4 && prev != currentTab) {
+                        tabViews[prev]?.let { oldView ->
+                            if (oldView.hasFocus()) {
+                                oldView.clearFocus()
+                                val imm = oldView.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                                imm?.hideSoftInputFromWindow(oldView.windowToken, 0)
+                            }
+                            if (oldView.visibility != View.GONE) {
+                                oldView.visibility = View.GONE
+                            }
+                        }
+                    }
+                    var cv = tabViews[currentTab]
+                    if (cv == null) {
+                        val targetTab = currentTab
+                        cv = ComposeView(containerView.context).apply {
+                            layoutParams = FrameLayout.LayoutParams(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                             )
-                        }
-                    },
-                    update = { containerView ->
-                        val prev = lastTabRef[0]
-                        if (prev in 0..4 && prev != currentTab) {
-                            tabViews[prev]?.let { oldView ->
-                                if (oldView.hasFocus()) {
-                                    oldView.clearFocus()
-                                    val imm = oldView.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-                                    imm?.hideSoftInputFromWindow(oldView.windowToken, 0)
-                                }
-                                if (oldView.visibility != View.GONE) {
-                                    oldView.visibility = View.GONE
-                                }
-                            }
-                        }
-                        var cv = tabViews[currentTab]
-                        if (cv == null) {
-                            val targetTab = currentTab
-                            cv = ComposeView(containerView.context).apply {
-                                layoutParams = FrameLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                )
-                                setParentCompositionContext(parentCtx)
-                                setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
-                                setContent {
+                            setParentCompositionContext(parentCtx)
+                            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnDetachedFromWindow)
+                            setContent {
+                                Box(Modifier.fillMaxSize().nestedScroll(navScrollState.nestedScrollConnection)) {
                                     when (targetTab) {
                                         0 -> PostScreen(
                                             container = container,
@@ -191,6 +186,7 @@ fun RaScaffold(
                                             pendingLink = pendingLinkState.value,
                                             onLinkConsumed = { latestOnLinkConsumed.value() },
                                             snackbarHostState = snackbarHostState,
+                                            bottomNavPadding = bottomNavPaddingState.value,
                                         )
                                         1 -> LibraryScreen(
                                             container = container,
@@ -199,6 +195,7 @@ fun RaScaffold(
                                             isActiveTab = true,
                                             isActiveFlow = libraryActiveFlow,
                                             onOpenMedia = { entry, title -> mediaViewerPayload = entry to title },
+                                            bottomNavPadding = bottomNavPaddingState.value,
                                         )
                                         2 -> LiveScreen(
                                             container = container,
@@ -206,12 +203,15 @@ fun RaScaffold(
                                             isActiveTab = true,
                                             isActiveFlow = liveActiveFlow,
                                             onNavigateToAccounts = onNavigateToAccounts,
+                                            bottomNavPadding = bottomNavPaddingState.value,
                                         )
                                         3 -> AccountsScreen(
                                             container = container,
                                             modifier = Modifier.fillMaxSize(),
                                             isActiveTab = true,
                                             isActiveFlow = accountsActiveFlow,
+                                            bottomNavPadding = bottomNavPaddingState.value,
+                                            openAddTrigger = accountsAddTriggerState.intValue,
                                         )
                                         else -> SettingsScreen(
                                             container = container,
@@ -219,24 +219,30 @@ fun RaScaffold(
                                             onRequestNotif = onRequestNotif,
                                             isActiveTab = true,
                                             isActiveFlow = settingsActiveFlow,
+                                            bottomNavPadding = bottomNavPaddingState.value,
                                         )
                                     }
                                 }
                             }
-                            tabViews[targetTab] = cv
-                            containerView.addView(cv)
-                        } else if (cv.visibility != View.VISIBLE) {
-                            cv.visibility = View.VISIBLE
                         }
-                        lastTabRef[0] = currentTab
-                    },
-                )
+                        tabViews[targetTab] = cv
+                        containerView.addView(cv)
+                    } else if (cv.visibility != View.VISIBLE) {
+                        cv.visibility = View.VISIBLE
+                    }
+                    lastTabRef[0] = currentTab
+                },
+            )
 
+            Column(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(),
+                horizontalAlignment = Alignment.CenterHorizontally,
+            ) {
                 SnackbarHost(
                     hostState = snackbarHostState,
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
                 ) { data ->
                     Snackbar(
                         snackbarData = data,
@@ -246,22 +252,23 @@ fun RaScaffold(
                         shape = RoundedCornerShape(14.dp),
                     )
                 }
+
+                RaUpdateBannerContainer(
+                    container = container,
+                    currentTab = tab,
+                    onOpenSettingsUpdate = {
+                        container.updater.requestOpenDialog()
+                        onSelectTab(4)
+                    },
+                )
+
+                RaNavBarContainer(
+                    current = tab,
+                    navScrollState = navScrollState,
+                    onSelect = onSelectTab,
+                    onAddAccount = { accountsAddTriggerState.intValue++ },
+                )
             }
-
-            RaUpdateBannerContainer(
-                container = container,
-                currentTab = tab,
-                onOpenSettingsUpdate = {
-                    container.updater.requestOpenDialog()
-                    onSelectTab(4)
-                },
-            )
-
-            RaNavBarContainer(
-                container = container,
-                current = tab,
-                onSelect = onSelectTab,
-            )
         }
 
         mediaViewerPayload?.let { (entry, title) ->
@@ -352,37 +359,14 @@ private fun countLiveActive(): Int {
     return count
 }
 
-private val NavTabSpecs = listOf(
-    TabSpec("Live", R.drawable.ic_nav_live),
-    TabSpec("Postingan", R.drawable.ic_nav_postingan),
-    TabSpec("Pustaka", R.drawable.ic_nav_pustaka),
-    TabSpec("Akun", R.drawable.ic_nav_akun),
-    TabSpec("Setelan", R.drawable.ic_nav_setelan),
-)
-private val NavScreenIndices = intArrayOf(2, 0, 1, 3, 4)
-private val NavInactiveColor = Color(0xFFEDE0DA)
-private val NavSurfaceBorder = BorderStroke(1.dp, Color(0xFF322822))
-private val NavAnimatorsEnabled by lazy(LazyThreadSafetyMode.NONE) {
-    runCatching { ValueAnimator.areAnimatorsEnabled() }.getOrDefault(true)
-}
-
-/** Kontainer terisolasi untuk lencana navbar agar pembaruan status live/unduh tidak memicu rekomposisi layar konten. */
+/** Kontainer terisolasi untuk status titik Live & gulir navbar agar tidak memicu rekomposisi layar konten. */
 @Composable
 private fun RaNavBarContainer(
-    container: AppContainer,
     current: Int,
+    navScrollState: RaNavScrollState,
     onSelect: (Int) -> Unit,
+    onAddAccount: () -> Unit,
 ) {
-    val recentPosts by container.recentPostsFlow.collectAsState()
-    val updateState by container.updater.state.collectAsState()
-    val activeDownloadCount = remember(recentPosts) {
-        recentPosts.count { it.status == "DOWNLOADING" || it.status == "QUEUED" }
-    }
-    val hasUpdateBadge = remember(updateState) {
-        updateState is AppUpdater.UpdateState.Available ||
-            updateState is AppUpdater.UpdateState.ReadyToInstall ||
-            updateState is AppUpdater.UpdateState.Downloading
-    }
     val liveActiveCount by produceState(initialValue = countLiveActive()) {
         while (true) {
             delay(2500L)
@@ -390,20 +374,23 @@ private fun RaNavBarContainer(
             if (value != next) value = next
         }
     }
+    val addAccountAction = remember(onAddAccount) {
+        RaNavPrimaryAction(
+            icon = Icons.Filled.Add,
+            contentDescription = "Tambah akun",
+            onClick = onAddAccount,
+        )
+    }
 
     RaNavBar(
         current = current,
         liveBadge = liveActiveCount,
-        downloadBadge = activeDownloadCount,
-        updateBadge = hasUpdateBadge,
         onSelect = onSelect,
+        isCollapsed = navScrollState.isCollapsed,
+        onExpand = { navScrollState.expand() },
+        primaryAction = if (current == 3) addAccountAction else null,
     )
 }
-
-private data class TabSpec(
-    val label: String,
-    val iconRes: Int,
-)
 
 @Composable
 fun RaNavBar(
@@ -412,136 +399,30 @@ fun RaNavBar(
     downloadBadge: Int = 0,
     updateBadge: Boolean = false,
     onSelect: (Int) -> Unit,
+    isCollapsed: Boolean = false,
+    onExpand: () -> Unit = {},
+    primaryAction: RaNavPrimaryAction? = null,
 ) {
-    val pulseAlphaState: State<Float>? = if (liveBadge > 0 && NavAnimatorsEnabled) {
-        val t = rememberInfiniteTransition(label = "nav_live_pulse")
-        t.animateFloat(
-            initialValue = 0.45f,
-            targetValue = 1f,
-            animationSpec = infiniteRepeatable(tween(900), RepeatMode.Reverse),
-            label = "nav_pulse_alpha",
+    val tabs = remember(liveBadge > 0) {
+        defaultRaNavTabs(
+            liveId = 2,
+            postsId = 0,
+            libraryId = 1,
+            accountsId = 3,
+            settingsId = 4,
+            hasActiveLive = liveBadge > 0,
         )
-    } else null
-
-    val activeLabelStyle = MaterialTheme.typography.labelMedium.let { base ->
-        remember(base) { base.copy(fontSize = 12.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.1.sp) }
     }
-    val inactiveLabelStyle = MaterialTheme.typography.labelMedium.let { base ->
-        remember(base) { base.copy(fontSize = 12.sp, fontWeight = FontWeight.Medium, letterSpacing = 0.1.sp) }
-    }
-    val badgeTextStyle = MaterialTheme.typography.labelMedium.let { base ->
-        remember(base) { base.copy(fontSize = 12.sp, fontWeight = FontWeight.Bold) }
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 16.dp)
-            .padding(bottom = 12.dp)
-            .padding(WindowInsets.navigationBars.asPaddingValues()),
-        contentAlignment = Alignment.Center,
-    ) {
-        Surface(
-            color = Ra.colors.navBg,
-            shape = CircleShape,
-            border = NavSurfaceBorder,
-            shadowElevation = 2.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(64.dp),
-        ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(horizontal = 6.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                NavTabSpecs.forEachIndexed { i, spec ->
-                    val targetIdx = NavScreenIndices[i]
-                    val active = current == targetIdx
-                    val itemColor = if (active) Ra.colors.sun else NavInactiveColor
-
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.Center,
-                        modifier = Modifier
-                            .weight(1f)
-                            .fillMaxHeight()
-                            .clip(CircleShape)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                            ) {
-                                onSelect(targetIdx)
-                            },
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                painter = painterResource(spec.iconRes),
-                                contentDescription = spec.label,
-                                tint = itemColor,
-                                modifier = Modifier.size(22.dp),
-                            )
-                            if (i == 0 && liveBadge > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = 9.dp, y = (-4).dp)
-                                        .graphicsLayer { alpha = pulseAlphaState?.value ?: 1f }
-                                        .background(Ra.colors.live, CircleShape)
-                                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                                ) {
-                                    Text(
-                                        text = "$liveBadge",
-                                        color = Color.White,
-                                        style = badgeTextStyle,
-                                    )
-                                }
-                            } else if (i == 1 && downloadBadge > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = 9.dp, y = (-4).dp)
-                                        .background(Ra.colors.sun, CircleShape)
-                                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                                ) {
-                                    Text(
-                                        text = "$downloadBadge",
-                                        color = Ra.colors.onSun,
-                                        style = badgeTextStyle,
-                                    )
-                                }
-                            } else if (i == 4 && updateBadge) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .offset(x = 3.dp, y = (-2).dp)
-                                        .size(8.dp)
-                                        .background(Ra.colors.sun, CircleShape),
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            text = spec.label,
-                            style = if (active) activeLabelStyle else inactiveLabelStyle,
-                            color = itemColor,
-                            maxLines = 1,
-                            softWrap = false,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Box(
-                            modifier = Modifier
-                                .size(4.dp)
-                                .background(
-                                    color = if (active) Ra.colors.sun else Color.Transparent,
-                                    shape = CircleShape,
-                                ),
-                        )
-                    }
-                }
-            }
-        }
-    }
+    SharedXStyleNavBar(
+        tabs = tabs,
+        selectedId = current,
+        onSelect = onSelect,
+        isCollapsed = isCollapsed,
+        onExpand = onExpand,
+        primaryAction = primaryAction,
+        accentColor = Ra.colors.sun,
+        onAccentColor = Ra.colors.onSun,
+        liveDotColor = Ra.colors.live,
+        navBgColor = Ra.colors.navBg,
+    )
 }

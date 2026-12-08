@@ -175,6 +175,7 @@ fun LibraryScreen(
     isActiveTab: Boolean = true,
     isActiveFlow: StateFlow<Boolean>? = null,
     onOpenMedia: ((Storage.LibEntry, String) -> Unit)? = null,
+    bottomNavPadding: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -517,12 +518,13 @@ fun LibraryScreen(
 
         val gridState = androidx.compose.foundation.lazy.grid.rememberLazyGridState()
         val listState = androidx.compose.foundation.lazy.rememberLazyListState()
+        val extraNavPx = with(androidx.compose.ui.platform.LocalDensity.current) { bottomNavPadding.roundToPx() }
         ScrollCollapsibleBody(
             canCollapse = { hdrPx ->
                 (activeRecordings.isNotEmpty() || !enriched.isNullOrEmpty()) && if (useGrid) {
-                    gridState.hasRealOverflow(hdrPx)
+                    gridState.hasRealOverflow(hdrPx, extraNavPx)
                 } else {
-                    listState.hasRealOverflow(hdrPx)
+                    listState.hasRealOverflow(hdrPx, extraNavPx)
                 }
             },
             resetKey = listOf(selectedFilter, searchQuery, multiSelectActive, useGrid, groupMode, visibleList?.size ?: 0),
@@ -605,7 +607,7 @@ fun LibraryScreen(
             },
         ) { bottomPadding ->
             if (enriched == null) {
-                Column(Modifier.fillMaxSize().padding(bottom = bottomPadding)) {
+                Column(Modifier.fillMaxSize().padding(bottom = bottomPadding + bottomNavPadding)) {
                     if (activeRecordings.isNotEmpty()) {
                         Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                             ActiveRecordingSection(activeRecordings, accounts, recTick)
@@ -616,7 +618,7 @@ fun LibraryScreen(
                     }
                 }
             } else if (enriched.isEmpty()) {
-                Column(Modifier.fillMaxSize().padding(bottom = bottomPadding)) {
+                Column(Modifier.fillMaxSize().padding(bottom = bottomPadding + bottomNavPadding)) {
                     if (activeRecordings.isNotEmpty()) {
                         Box(Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
                             ActiveRecordingSection(activeRecordings, accounts, recTick)
@@ -648,7 +650,7 @@ fun LibraryScreen(
                         state = gridState,
                         columns = GridCells.Fixed(3),
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + 12.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + bottomNavPadding + 12.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -693,7 +695,7 @@ fun LibraryScreen(
                         state = listState,
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
-                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + 12.dp),
+                        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + bottomNavPadding + 12.dp),
                     ) {
                         if (activeRecordings.isNotEmpty()) {
                             item(key = "active_rec_banner", contentType = "rec_banner") {

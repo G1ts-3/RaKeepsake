@@ -60,6 +60,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
@@ -73,7 +74,10 @@ import id.rakeepsake.util.MediaType
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SharedLibraryTab(controller: SharedAppController) {
+fun SharedLibraryTab(
+    controller: SharedAppController,
+    bottomNavPadding: Dp = 16.dp,
+) {
     val files by controller.libraryFiles.collectAsState()
     val accounts by controller.accounts.collectAsState()
 
@@ -124,7 +128,7 @@ fun SharedLibraryTab(controller: SharedAppController) {
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = bottomNavPadding + 16.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item {
@@ -377,14 +381,17 @@ fun SharedLibraryTab(controller: SharedAppController) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SharedSettingsTab(controller: SharedAppController) {
+fun SharedSettingsTab(
+    controller: SharedAppController,
+    bottomNavPadding: Dp = 16.dp,
+) {
     val settings by controller.settings.collectAsState()
     val updateState by controller.updateState.collectAsState()
     var showAdvanced by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = bottomNavPadding + 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {

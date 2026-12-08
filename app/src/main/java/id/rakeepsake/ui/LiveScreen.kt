@@ -96,6 +96,7 @@ fun LiveScreen(
     isActiveTab: Boolean = true,
     isActiveFlow: StateFlow<Boolean>? = null,
     onNavigateToAccounts: (() -> Unit)? = null,
+    bottomNavPadding: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -323,8 +324,9 @@ fun LiveScreen(
             }
         }
 
+        val extraNavPx = with(androidx.compose.ui.platform.LocalDensity.current) { bottomNavPadding.roundToPx() }
         ScrollCollapsibleBody(
-            canCollapse = { hdrPx -> filtered.isNotEmpty() && listState.hasRealOverflow(hdrPx) },
+            canCollapse = { hdrPx -> filtered.isNotEmpty() && listState.hasRealOverflow(hdrPx, extraNavPx) },
             resetKey = listOf(platformFilter, searchQuery, liveEligibleAccounts.size, monitorWanted, batteryIgnored),
             onAutoResetScroll = {
                 if (listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 0) {
@@ -378,7 +380,7 @@ fun LiveScreen(
             },
         ) { bottomPadding ->
             if (filtered.isEmpty()) {
-                Box(Modifier.fillMaxSize().padding(bottom = bottomPadding), contentAlignment = Alignment.Center) {
+                Box(Modifier.fillMaxSize().padding(bottom = bottomPadding + bottomNavPadding), contentAlignment = Alignment.Center) {
                     if (liveEligibleAccounts.isEmpty()) {
                         EmptyState(
                             message = "Belum ada akun yang dipantau.\nTambahkan kreator favoritmu untuk rekam live otomatis.",
@@ -394,7 +396,7 @@ fun LiveScreen(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + 12.dp),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + bottomNavPadding + 12.dp),
                 ) {
                     if (liveOrRecList.isNotEmpty()) {
                         item(key = "hdr_live", contentType = "hdr") {

@@ -42,6 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import id.rakeepsake.data.SharedAccount
 import id.rakeepsake.shared.SharedAppController
@@ -56,6 +57,7 @@ import kotlinx.coroutines.launch
 fun SharedLiveTab(
     controller: SharedAppController,
     onGoAccounts: () -> Unit,
+    bottomNavPadding: Dp = 16.dp,
 ) {
     val scope = rememberCoroutineScope()
     val running by controller.monitorRunning.collectAsState()
@@ -71,7 +73,7 @@ fun SharedLiveTab(
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = bottomNavPadding + 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
@@ -257,14 +259,17 @@ private fun LiveAccountCard(
 }
 
 @Composable
-fun SharedPostsTab(controller: SharedAppController) {
+fun SharedPostsTab(
+    controller: SharedAppController,
+    bottomNavPadding: Dp = 16.dp,
+) {
     val scope = rememberCoroutineScope()
     val posts by controller.posts.collectAsState()
     var inputUrl by remember { mutableStateOf("") }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(16.dp),
+        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = bottomNavPadding + 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
