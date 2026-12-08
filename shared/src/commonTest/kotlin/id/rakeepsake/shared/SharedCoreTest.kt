@@ -225,6 +225,24 @@ class SharedCoreTest {
         state.onFlingEnd(velocityY = 500f)
         assertFalse(state.isCollapsed)
 
+        // Daftar pendek tanpa konsumsi (velocity sepenuhnya tersisa di available, consumed == 0) tidak boleh menyusut
+        state.onFlingEnd(velocityY = -2000f, consumedVelocityY = 0f)
+        assertFalse(state.isCollapsed)
+
+        // Fling SideEffect / parent-consumed scroll saat header collapsible turun melewati threshold
+        state.onScrollConsumedByParent(-45f)
+        assertTrue(state.isCollapsed)
+        state.onScrollConsumedByParent(25f)
+        assertFalse(state.isCollapsed)
+
+        // Fling cepat turun yang benar-benar dikonsumsi daftar menyusutkan navbar
+        state.onFlingEnd(velocityY = -900f, consumedVelocityY = -900f)
+        assertTrue(state.isCollapsed)
+
+        // Tarik ke atas menyentuh puncak (kombinasi consumed + available) membuka navbar
+        state.onScrollDelta(consumedY = 8f, availableY = 14f)
+        assertFalse(state.isCollapsed)
+
         // Expand eksplisit
         state.onScrollDelta(consumedY = -50f, availableY = 0f)
         assertTrue(state.isCollapsed)

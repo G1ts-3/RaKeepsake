@@ -19,6 +19,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
@@ -84,30 +85,32 @@ fun RaSharedApp(controller: SharedAppController) {
         }
 
         Box(modifier = Modifier.fillMaxSize().background(Ra.colors.bg)) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .statusBarsPadding()
-                    .nestedScroll(navScrollState.nestedScrollConnection),
-            ) {
-                for (i in 0..4) {
-                    if (!openedTabs[i]) continue
-                    key(i) {
-                        RetainedSharedTabSlot(
-                            tabIndex = i,
-                            currentTabState = currentTabState,
-                        ) {
-                            when (i) {
-                                0 -> SharedLiveTab(controller, onGoAccounts = { tabIdx = 3 }, bottomNavPadding = bottomNavPadding)
-                                1 -> SharedPostsTab(controller, bottomNavPadding = bottomNavPadding)
-                                2 -> SharedLibraryTab(controller, bottomNavPadding = bottomNavPadding)
-                                3 -> SharedAccountsTab(
-                                    controller = controller,
-                                    bottomNavPadding = bottomNavPadding,
-                                    openAddTrigger = accountsAddTrigger,
-                                    hideFab = navScrollState.isCollapsed,
-                                )
-                                4 -> SharedSettingsTab(controller, bottomNavPadding = bottomNavPadding)
+            CompositionLocalProvider(LocalRaNavScrollState provides navScrollState) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .nestedScroll(navScrollState.nestedScrollConnection),
+                ) {
+                    for (i in 0..4) {
+                        if (!openedTabs[i]) continue
+                        key(i) {
+                            RetainedSharedTabSlot(
+                                tabIndex = i,
+                                currentTabState = currentTabState,
+                            ) {
+                                when (i) {
+                                    0 -> SharedLiveTab(controller, onGoAccounts = { tabIdx = 3 }, bottomNavPadding = bottomNavPadding)
+                                    1 -> SharedPostsTab(controller, bottomNavPadding = bottomNavPadding)
+                                    2 -> SharedLibraryTab(controller, bottomNavPadding = bottomNavPadding)
+                                    3 -> SharedAccountsTab(
+                                        controller = controller,
+                                        bottomNavPadding = bottomNavPadding,
+                                        openAddTrigger = accountsAddTrigger,
+                                        hideFab = navScrollState.isCollapsed,
+                                    )
+                                    4 -> SharedSettingsTab(controller, bottomNavPadding = bottomNavPadding)
+                                }
                             }
                         }
                     }

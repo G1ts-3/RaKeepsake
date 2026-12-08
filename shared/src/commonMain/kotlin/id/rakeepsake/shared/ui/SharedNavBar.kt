@@ -1,19 +1,13 @@
 package id.rakeepsake.shared.ui
 
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -23,7 +17,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -44,6 +37,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -55,6 +50,7 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -137,6 +133,9 @@ fun rememberRaNavBarBottomPadding(extraMargin: Dp = 14.dp): Dp {
     return 62.dp + 12.dp + extraMargin + navInset
 }
 
+/** Ekspos [RaNavScrollState] agar header collapsible di anak dapat melaporkan delta scroll yang dikonsumsinya. */
+val LocalRaNavScrollState = compositionLocalOf<RaNavScrollState?> { null }
+
 /**
  * Pengontrol status menyusut/melebar navbar berbasis `NestedScrollConnection` dengan hysteresis.
  * `isCollapsed` hanya dibaca oleh komponen navbar agar daftar di balik layar tidak ter-recompose saat scroll.
@@ -158,6 +157,13 @@ class RaNavScrollState(
         upAccumPx = 0f
     }
 
+    /** Dipanggil oleh header collapsible yang mengonsumsi pre-scroll saat konten benar-benar overflow. */
+    fun onScrollConsumedByParent(deltaY: Float) {
+        if (deltaY != 0f) {
+            onScrollDelta(consumedY = deltaY, availableY = 0f)
+        }
+    }
+
     internal fun onScrollDelta(consumedY: Float, availableY: Float) {
         if (!isCollapsed) {
             when {
@@ -174,11 +180,7 @@ class RaNavScrollState(
                 }
             }
         } else {
-            val upwardSignal = when {
-                consumedY > 0f -> consumedY
-                availableY > 0f -> availableY
-                else -> 0f
-            }
+            val upwardSignal = consumedY.coerceAtLeast(0f) + availableY.coerceAtLeast(0f)
             when {
                 upwardSignal > 0f -> {
                     downAccumPx = 0f
@@ -195,10 +197,13 @@ class RaNavScrollState(
         }
     }
 
-    internal fun onFlingEnd(velocityY: Float) {
-        if (isCollapsed && velocityY > 360f) {
+    internal fun onFlingEnd(velocityY: Float, consumedVelocityY: Float = velocityY) {
+        if (isCollapsed && velocityY > 240f) {
             expand()
             return
+        }
+        if (!isCollapsed && consumedVelocityY < -480f) {
+            isCollapsed = true
         }
         downAccumPx = 0f
         upAccumPx = 0f
@@ -210,14 +215,12 @@ class RaNavScrollState(
             available: Offset,
             source: NestedScrollSource,
         ): Offset {
-            if (source == NestedScrollSource.UserInput) {
-                onScrollDelta(consumed.y, available.y)
-            }
+            onScrollDelta(consumed.y, available.y)
             return Offset.Zero
         }
 
         override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-            onFlingEnd(consumed.y + available.y)
+            onFlingEnd(velocityY = consumed.y + available.y, consumedVelocityY = consumed.y)
             return Velocity.Zero
         }
     }
@@ -237,6 +240,8 @@ fun rememberRaNavScrollState(): RaNavScrollState {
 }
 
 private val NavPillSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 420f)
+private val NavCollapseTween = tween<Float>(durationMillis = 220, easing = FastOutSlowInEasing)
+private val NavCollapseOrigin = TransformOrigin(0.08f, 0.5f)
 private val NavInactiveColor = Color.White.copy(alpha = 0.70f)
 
 private val GlassSurfaceBrush = Brush.verticalGradient(
@@ -255,7 +260,8 @@ private val GlassBorderBrush = Brush.verticalGradient(
 
 /**
  * Navbar bawah kapsul kaca semi-transparan gaya X (berisi ikon saja tanpa label)
- * yang otomatis menyusut menjadi tombol bulat saat konten digulir ke bawah.
+ * yang otomatis menyusut mulus (interpolasi progres `0f..1f` di fase draw/graphicsLayer)
+ * menjadi tombol bulat saat konten digulir ke bawah.
  */
 @Composable
 fun SharedXStyleNavBar(
@@ -277,73 +283,106 @@ fun SharedXStyleNavBar(
     }
     val activeTab = tabs[activeTabIndex]
 
+    val collapseProgress = remember { Animatable(if (isCollapsed) 1f else 0f) }
+    LaunchedEffect(isCollapsed) {
+        val target = if (isCollapsed) 1f else 0f
+        if (collapseProgress.targetValue != target) {
+            collapseProgress.animateTo(target, animationSpec = NavCollapseTween)
+        }
+    }
+    val expandedHitEnabled by remember { derivedStateOf { collapseProgress.value < 0.6f } }
+    val collapsedHitEnabled by remember { derivedStateOf { collapseProgress.value > 0.4f } }
+
     Box(
         modifier = modifier
             .fillMaxWidth()
             .padding(WindowInsets.navigationBars.asPaddingValues())
             .padding(horizontal = 18.dp)
             .padding(bottom = 12.dp)
-            .heightIn(min = 62.dp),
+            .height(62.dp),
         contentAlignment = Alignment.Center,
     ) {
-        AnimatedContent(
-            targetState = isCollapsed,
-            transitionSpec = {
-                (fadeIn(tween(200)) + scaleIn(initialScale = 0.94f, animationSpec = tween(220)))
-                    .togetherWith(fadeOut(tween(150)) + scaleOut(targetScale = 0.94f, animationSpec = tween(180)))
-            },
-            label = "x_style_nav_collapse",
-        ) { collapsed ->
-            if (collapsed) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(62.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    GlassCircleNavButton(
-                        icon = activeTab.activeIcon,
-                        iconTint = accentColor,
-                        showDot = activeTab.showDot,
-                        liveDotColor = liveDotColor,
-                        navBgColor = navBgColor,
-                        contentDescription = "Buka navigasi (${activeTab.label})",
-                        onClick = onExpand,
-                    )
-                    if (primaryAction != null) {
-                        Box(
-                            modifier = Modifier
-                                .size(54.dp)
-                                .background(accentColor, CircleShape)
-                                .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
-                                .clickable(
-                                    interactionSource = remember { MutableInteractionSource() },
-                                    indication = null,
-                                    onClick = primaryAction.onClick,
-                                ),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            NavIconWithDot(
-                                icon = primaryAction.icon,
-                                tint = onAccentColor,
-                                showDot = false,
-                                liveDotColor = liveDotColor,
-                                navBgColor = navBgColor,
-                                contentDescription = primaryAction.contentDescription,
-                            )
-                        }
-                    }
-                }
-            } else {
-                ExpandedGlassCapsuleNav(
-                    tabs = tabs,
-                    selectedIndex = activeTabIndex,
-                    onSelect = onSelect,
-                    accentColor = accentColor,
+        ExpandedGlassCapsuleNav(
+            tabs = tabs,
+            selectedIndex = activeTabIndex,
+            onSelect = onSelect,
+            accentColor = accentColor,
+            liveDotColor = liveDotColor,
+            navBgColor = navBgColor,
+            progressProvider = { collapseProgress.value },
+            hitEnabled = expandedHitEnabled,
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxSize(),
+        ) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .graphicsLayer {
+                        val p = collapseProgress.value
+                        val c = ((p - 0.15f) / 0.85f).coerceIn(0f, 1f)
+                        alpha = c
+                        val s = 0.78f + 0.22f * c
+                        scaleX = s
+                        scaleY = s
+                    },
+            ) {
+                GlassCircleNavButton(
+                    icon = activeTab.activeIcon,
+                    iconTint = accentColor,
+                    showDot = activeTab.showDot,
                     liveDotColor = liveDotColor,
                     navBgColor = navBgColor,
+                    contentDescription = "Buka navigasi (${activeTab.label})",
+                    hitEnabled = collapsedHitEnabled,
+                    onClick = onExpand,
                 )
+            }
+
+            if (primaryAction != null) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.CenterEnd)
+                        .graphicsLayer {
+                            val p = collapseProgress.value
+                            val c = ((p - 0.15f) / 0.85f).coerceIn(0f, 1f)
+                            alpha = c
+                            val s = 0.72f + 0.28f * c
+                            scaleX = s
+                            scaleY = s
+                            translationX = (1f - p) * 20.dp.toPx()
+                        }
+                        .size(54.dp)
+                        .background(accentColor, CircleShape)
+                        .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
+                        .then(
+                            if (collapsedHitEnabled) {
+                                Modifier
+                                    .semantics {
+                                        contentDescription = primaryAction.contentDescription
+                                    }
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                        onClick = primaryAction.onClick,
+                                    )
+                            } else {
+                                Modifier
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    NavIconWithDot(
+                        icon = primaryAction.icon,
+                        tint = onAccentColor,
+                        showDot = false,
+                        liveDotColor = liveDotColor,
+                        navBgColor = navBgColor,
+                        contentDescription = null,
+                    )
+                }
             }
         }
     }
@@ -357,6 +396,7 @@ private fun GlassCircleNavButton(
     liveDotColor: Color,
     navBgColor: Color,
     contentDescription: String,
+    hitEnabled: Boolean,
     onClick: () -> Unit,
 ) {
     Box(
@@ -364,10 +404,20 @@ private fun GlassCircleNavButton(
             .size(54.dp)
             .background(GlassSurfaceBrush, CircleShape)
             .border(1.dp, GlassBorderBrush, CircleShape)
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = onClick,
+            .then(
+                if (hitEnabled) {
+                    Modifier
+                        .semantics {
+                            this.contentDescription = contentDescription
+                        }
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onClick,
+                        )
+                } else {
+                    Modifier
+                },
             ),
         contentAlignment = Alignment.Center,
     ) {
@@ -377,7 +427,7 @@ private fun GlassCircleNavButton(
             showDot = showDot,
             liveDotColor = liveDotColor,
             navBgColor = navBgColor,
-            contentDescription = contentDescription,
+            contentDescription = null,
         )
     }
 }
@@ -390,6 +440,8 @@ private fun ExpandedGlassCapsuleNav(
     accentColor: Color,
     liveDotColor: Color,
     navBgColor: Color,
+    progressProvider: () -> Float,
+    hitEnabled: Boolean,
 ) {
     val density = LocalDensity.current
     val pillAnim = remember { Animatable(selectedIndex.toFloat()) }
@@ -409,6 +461,13 @@ private fun ExpandedGlassCapsuleNav(
         modifier = Modifier
             .fillMaxWidth()
             .height(62.dp)
+            .graphicsLayer {
+                val p = progressProvider()
+                transformOrigin = NavCollapseOrigin
+                scaleX = 1f - 0.85f * p
+                scaleY = 1f - 0.13f * p
+                alpha = (1f - p * 1.35f).coerceIn(0f, 1f)
+            }
             .background(GlassSurfaceBrush, CircleShape)
             .border(1.dp, GlassBorderBrush, CircleShape)
             .padding(horizontal = 6.dp)
@@ -439,17 +498,24 @@ private fun ExpandedGlassCapsuleNav(
                         .weight(1f)
                         .fillMaxHeight()
                         .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
-                        .semantics {
-                            role = Role.Tab
-                            selected = active
-                            contentDescription = tab.label
-                        }
-                        .clickable(
-                            interactionSource = interactionSource,
-                            indication = null,
-                        ) {
-                            onSelect(tab.id)
-                        },
+                        .then(
+                            if (hitEnabled) {
+                                Modifier
+                                    .semantics {
+                                        role = Role.Tab
+                                        selected = active
+                                        contentDescription = tab.label
+                                    }
+                                    .clickable(
+                                        interactionSource = interactionSource,
+                                        indication = null,
+                                    ) {
+                                        onSelect(tab.id)
+                                    }
+                            } else {
+                                Modifier
+                            },
+                        ),
                     contentAlignment = Alignment.Center,
                 ) {
                     NavIconWithDot(

@@ -33,6 +33,7 @@ import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
@@ -62,6 +63,7 @@ import androidx.compose.ui.zIndex
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.monitor.LiveStateHolder
 import id.rakeepsake.net.AppUpdater
+import id.rakeepsake.shared.ui.LocalRaNavScrollState
 import id.rakeepsake.shared.ui.RaNavPrimaryAction
 import id.rakeepsake.shared.ui.RaNavScrollState
 import id.rakeepsake.shared.ui.SharedXStyleNavBar
@@ -155,60 +157,62 @@ fun RaScaffold(
                     WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal),
                 ),
         ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .nestedScroll(navScrollState.nestedScrollConnection),
-            ) {
-                for (tabIndex in 0..4) {
-                    if (!openedTabs[tabIndex]) continue
-                    key(tabIndex) {
-                        RetainedTabSlot(
-                            tabIndex = tabIndex,
-                            currentTabState = currentTabState,
-                        ) {
-                            when (tabIndex) {
-                                0 -> PostScreen(
-                                    container = container,
-                                    modifier = Modifier.fillMaxSize(),
-                                    pendingLink = pendingLinkState.value,
-                                    onLinkConsumed = onLinkConsumedCallback,
-                                    snackbarHostState = snackbarHostState,
-                                    bottomNavPadding = bottomNavPadding,
-                                )
-                                1 -> LibraryScreen(
-                                    container = container,
-                                    modifier = Modifier.fillMaxSize(),
-                                    snackbarHostState = snackbarHostState,
-                                    isActiveTab = true,
-                                    isActiveFlow = libraryActiveFlow,
-                                    onOpenMedia = onOpenMediaCallback,
-                                    bottomNavPadding = bottomNavPadding,
-                                )
-                                2 -> LiveScreen(
-                                    container = container,
-                                    modifier = Modifier.fillMaxSize(),
-                                    isActiveTab = true,
-                                    isActiveFlow = liveActiveFlow,
-                                    onNavigateToAccounts = onNavigateToAccounts,
-                                    bottomNavPadding = bottomNavPadding,
-                                )
-                                3 -> AccountsScreen(
-                                    container = container,
-                                    modifier = Modifier.fillMaxSize(),
-                                    isActiveTab = true,
-                                    isActiveFlow = accountsActiveFlow,
-                                    bottomNavPadding = bottomNavPadding,
-                                    openAddTrigger = accountsAddTriggerState.intValue,
-                                )
-                                else -> SettingsScreen(
-                                    container = container,
-                                    modifier = Modifier.fillMaxSize(),
-                                    onRequestNotif = onRequestNotif,
-                                    isActiveTab = true,
-                                    isActiveFlow = settingsActiveFlow,
-                                    bottomNavPadding = bottomNavPadding,
-                                )
+            CompositionLocalProvider(LocalRaNavScrollState provides navScrollState) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .nestedScroll(navScrollState.nestedScrollConnection),
+                ) {
+                    for (tabIndex in 0..4) {
+                        if (!openedTabs[tabIndex]) continue
+                        key(tabIndex) {
+                            RetainedTabSlot(
+                                tabIndex = tabIndex,
+                                currentTabState = currentTabState,
+                            ) {
+                                when (tabIndex) {
+                                    0 -> PostScreen(
+                                        container = container,
+                                        modifier = Modifier.fillMaxSize(),
+                                        pendingLink = pendingLinkState.value,
+                                        onLinkConsumed = onLinkConsumedCallback,
+                                        snackbarHostState = snackbarHostState,
+                                        bottomNavPadding = bottomNavPadding,
+                                    )
+                                    1 -> LibraryScreen(
+                                        container = container,
+                                        modifier = Modifier.fillMaxSize(),
+                                        snackbarHostState = snackbarHostState,
+                                        isActiveTab = true,
+                                        isActiveFlow = libraryActiveFlow,
+                                        onOpenMedia = onOpenMediaCallback,
+                                        bottomNavPadding = bottomNavPadding,
+                                    )
+                                    2 -> LiveScreen(
+                                        container = container,
+                                        modifier = Modifier.fillMaxSize(),
+                                        isActiveTab = true,
+                                        isActiveFlow = liveActiveFlow,
+                                        onNavigateToAccounts = onNavigateToAccounts,
+                                        bottomNavPadding = bottomNavPadding,
+                                    )
+                                    3 -> AccountsScreen(
+                                        container = container,
+                                        modifier = Modifier.fillMaxSize(),
+                                        isActiveTab = true,
+                                        isActiveFlow = accountsActiveFlow,
+                                        bottomNavPadding = bottomNavPadding,
+                                        openAddTrigger = accountsAddTriggerState.intValue,
+                                    )
+                                    else -> SettingsScreen(
+                                        container = container,
+                                        modifier = Modifier.fillMaxSize(),
+                                        onRequestNotif = onRequestNotif,
+                                        isActiveTab = true,
+                                        isActiveFlow = settingsActiveFlow,
+                                        bottomNavPadding = bottomNavPadding,
+                                    )
+                                }
                             }
                         }
                     }

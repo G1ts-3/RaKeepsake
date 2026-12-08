@@ -120,6 +120,7 @@ import coil.request.ImageRequest
 import id.rakeepsake.R
 import id.rakeepsake.data.Account
 import id.rakeepsake.data.Platform
+import id.rakeepsake.shared.ui.LocalRaNavScrollState
 import id.rakeepsake.util.MediaType
 import id.rakeepsake.util.ThumbCache
 
@@ -965,6 +966,7 @@ fun ScrollCollapsibleBody(
         }
     }
 
+    val navScrollStateRef = rememberUpdatedState(LocalRaNavScrollState.current)
     val nestedScroll = remember(focusManager, hostView) {
         var lastDy = 0f
         object : NestedScrollConnection {
@@ -983,6 +985,7 @@ fun ScrollCollapsibleBody(
                     }
                     val delta = next - cur
                     offsetPx.floatValue = next
+                    navScrollStateRef.value?.onScrollConsumedByParent(delta)
                     return Offset(0f, delta)
                 }
                 // Scroll ke atas (jari geser ke bawah, dy > 0) selalu memunculkan bar meski daftar baru menyusut
@@ -990,6 +993,7 @@ fun ScrollCollapsibleBody(
                     val next = (cur + dy).coerceAtMost(0f)
                     val delta = next - cur
                     offsetPx.floatValue = next
+                    navScrollStateRef.value?.onScrollConsumedByParent(delta)
                     return Offset(0f, delta)
                 }
                 return Offset.Zero
