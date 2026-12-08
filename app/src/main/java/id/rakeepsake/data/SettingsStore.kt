@@ -1,6 +1,8 @@
 package id.rakeepsake.data
 
 import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
 import androidx.compose.runtime.Immutable
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
@@ -12,12 +14,101 @@ import androidx.datastore.preferences.core.stringSetPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import id.rakeepsake.BuildConfig
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
 
 private val Context.dataStore by preferencesDataStore(name = "settings")
 
+internal enum class LegacySecretsMigrationAction {
+    ALREADY_INITIALIZED,
+    MIGRATE_IN_PLACE_UPDATE,
+    SCRUB_AUTO_BACKUP_RESTORE,
+}
+
+internal object InstallOriginHelper {
+    fun decideLegacyMigration(
+        hasNoBackupMarker: Boolean,
+        firstInstallTimeMs: Long,
+        lastUpdateTimeMs: Long,
+    ): LegacySecretsMigrationAction = when {
+        hasNoBackupMarker -> LegacySecretsMigrationAction.ALREADY_INITIALIZED
+        firstInstallTimeMs > 0L && lastUpdateTimeMs > firstInstallTimeMs + 5_000L ->
+            LegacySecretsMigrationAction.MIGRATE_IN_PLACE_UPDATE
+        else -> LegacySecretsMigrationAction.SCRUB_AUTO_BACKUP_RESTORE
+    }
+
+    @Suppress("DEPRECATION")
+    fun readPackageTimes(context: Context): Pair<Long, Long> = runCatching {
+        val pm = context.packageManager
+        val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            pm.getPackageInfo(context.packageName, PackageManager.PackageInfoFlags.of(0L))
+        } else {
+            pm.getPackageInfo(context.packageName, 0)
+        }
+        info.firstInstallTime to info.lastUpdateTime
+    }.getOrElse { 0L to 0L }
+}
+
+@Serializable
+internal data class SessionSecretsPayload(
+    val tiktokSession: String = "",
+    val twitterSession: String = "",
+    val instagramSession: String = "",
+)
+
+internal class SessionSecretsFileStore(private val file: File) {
+    private val codec = Json { ignoreUnknownKeys = true; isLenient = true }
+
+    fun exists(): Boolean = file.exists()
+
+    fun read(): SessionSecretsPayload {
+        if (!file.exists()) return SessionSecretsPayload()
+        return runCatching {
+            val raw = file.readText(Charsets.UTF_8)
+            if (raw.isBlank()) return SessionSecretsPayload()
+            val decoded = codec.decodeFromString<SessionSecretsPayload>(raw)
+            SessionSecretsPayload(
+                tiktokSession = decoded.tiktokSession.trim(),
+                twitterSession = decoded.twitterSession.trim(),
+                instagramSession = decoded.instagramSession.trim(),
+            )
+        }.getOrElse { SessionSecretsPayload() }
+    }
+
+    fun write(payload: SessionSecretsPayload) {
+        val dir = file.parentFile
+        if (dir != null && !dir.exists()) dir.mkdirs()
+        val normalized = SessionSecretsPayload(
+            tiktokSession = payload.tiktokSession.trim(),
+            twitterSession = payload.twitterSession.trim(),
+            instagramSession = payload.instagramSession.trim(),
+        )
+        val jsonText = codec.encodeToString(normalized)
+        val tmp = File(dir, "${file.name}.tmp")
+        tmp.writeText(jsonText, Charsets.UTF_8)
+        if (!tmp.renameTo(file)) {
+            file.writeText(jsonText, Charsets.UTF_8)
+            tmp.delete()
+        }
+    }
+}
+
 class SettingsStore(private val context: Context) {
+    private val secretsStore = SessionSecretsFileStore(File(context.noBackupFilesDir, "session_secrets.json"))
+    private val secretsInitMutex = Mutex()
+    private val secretsWriteMutex = Mutex()
+    @Volatile private var secretsInitialized = false
+    private val _secrets = MutableStateFlow(SessionSecretsPayload())
     private object Keys {
         val POLL_SECONDS = intPreferencesKey("poll_seconds")
         val WIFI_ONLY = booleanPreferencesKey("wifi_only")
@@ -79,15 +170,58 @@ class SettingsStore(private val context: Context) {
     val storageMaxGb: Flow<Int> = context.dataStore.data.map { it[Keys.STORAGE_MAX_GB] ?: 20 }
     val storageMaxDays: Flow<Int> = context.dataStore.data.map { it[Keys.STORAGE_MAX_DAYS] ?: 7 }
     val deleteAfterMove: Flow<Boolean> = context.dataStore.data.map { it[Keys.DELETE_AFTER_MOVE] ?: true }
-    val tiktokSession: Flow<String> = context.dataStore.data.map {
-        it[Keys.TIKTOK_SESSION]?.trim().orEmpty()
+    private suspend fun scrubLegacySessionKeysFromPrefs() {
+        context.dataStore.edit { prefs ->
+            prefs.remove(Keys.TIKTOK_SESSION)
+            prefs.remove(Keys.TWITTER_SESSION)
+            prefs.remove(Keys.INSTAGRAM_SESSION)
+        }
     }
-    val twitterSession: Flow<String> = context.dataStore.data.map {
-        it[Keys.TWITTER_SESSION]?.trim().orEmpty()
+
+    private suspend fun ensureSessionSecretsInitialized() {
+        if (secretsInitialized) return
+        secretsInitMutex.withLock {
+            if (secretsInitialized) return
+            val (firstInstallMs, lastUpdateMs) = InstallOriginHelper.readPackageTimes(context)
+            val action = InstallOriginHelper.decideLegacyMigration(
+                hasNoBackupMarker = secretsStore.exists(),
+                firstInstallTimeMs = firstInstallMs,
+                lastUpdateTimeMs = lastUpdateMs,
+            )
+            val resolved = when (action) {
+                LegacySecretsMigrationAction.ALREADY_INITIALIZED -> secretsStore.read()
+                LegacySecretsMigrationAction.MIGRATE_IN_PLACE_UPDATE -> {
+                    val prefs = context.dataStore.data.first()
+                    val migrated = SessionSecretsPayload(
+                        tiktokSession = prefs[Keys.TIKTOK_SESSION]?.trim().orEmpty(),
+                        twitterSession = prefs[Keys.TWITTER_SESSION]?.trim().orEmpty(),
+                        instagramSession = id.rakeepsake.shared.net.SharedInstagramResolver
+                            .normalizeSessionInput(prefs[Keys.INSTAGRAM_SESSION].orEmpty()),
+                    )
+                    secretsWriteMutex.withLock { secretsStore.write(migrated) }
+                    scrubLegacySessionKeysFromPrefs()
+                    migrated
+                }
+                LegacySecretsMigrationAction.SCRUB_AUTO_BACKUP_RESTORE -> {
+                    val empty = SessionSecretsPayload()
+                    secretsWriteMutex.withLock { secretsStore.write(empty) }
+                    scrubLegacySessionKeysFromPrefs()
+                    empty
+                }
+            }
+            _secrets.value = resolved
+            secretsInitialized = true
+        }
     }
-    val instagramSession: Flow<String> = context.dataStore.data.map {
-        it[Keys.INSTAGRAM_SESSION]?.trim().orEmpty()
+
+    private val secretsFlow: Flow<SessionSecretsPayload> = flow {
+        ensureSessionSecretsInitialized()
+        emitAll(_secrets)
     }
+
+    val tiktokSession: Flow<String> = secretsFlow.map { it.tiktokSession }
+    val twitterSession: Flow<String> = secretsFlow.map { it.twitterSession }
+    val instagramSession: Flow<String> = secretsFlow.map { it.instagramSession }
     val favoriteMedia: Flow<Set<String>> = context.dataStore.data.map { it[Keys.FAVORITE_MEDIA] ?: emptySet() }
     val libraryViewMode: Flow<String> = context.dataStore.data.map { it[Keys.LIBRARY_VIEW_MODE] ?: "LIST" }
     val libraryGroupMode: Flow<String> = context.dataStore.data.map { it[Keys.LIBRARY_GROUP_MODE] ?: "DATE" }
@@ -98,7 +232,7 @@ class SettingsStore(private val context: Context) {
     val autoUpdateCheck: Flow<Boolean> = context.dataStore.data.map { it[Keys.AUTO_UPDATE_CHECK] ?: true }
     val lastUpdateCheckAt: Flow<Long> = context.dataStore.data.map { it[Keys.LAST_UPDATE_CHECK_AT] ?: 0L }
 
-    private fun fromPrefs(p: Preferences): Snapshot = Snapshot(
+    private fun fromPrefs(p: Preferences, secrets: SessionSecretsPayload): Snapshot = Snapshot(
         pollSeconds = p[Keys.POLL_SECONDS] ?: 60,
         wifiOnly = p[Keys.WIFI_ONLY] ?: true,
         minFreeMb = p[Keys.MIN_FREE_MB] ?: 500,
@@ -115,9 +249,9 @@ class SettingsStore(private val context: Context) {
         storageMaxGb = p[Keys.STORAGE_MAX_GB] ?: 20,
         storageMaxDays = p[Keys.STORAGE_MAX_DAYS] ?: 7,
         deleteAfterMove = p[Keys.DELETE_AFTER_MOVE] ?: true,
-        tiktokSession = p[Keys.TIKTOK_SESSION]?.trim().orEmpty(),
-        twitterSession = p[Keys.TWITTER_SESSION]?.trim().orEmpty(),
-        instagramSession = p[Keys.INSTAGRAM_SESSION]?.trim().orEmpty(),
+        tiktokSession = secrets.tiktokSession,
+        twitterSession = secrets.twitterSession,
+        instagramSession = secrets.instagramSession,
         favoriteMedia = p[Keys.FAVORITE_MEDIA] ?: emptySet(),
         libraryViewMode = p[Keys.LIBRARY_VIEW_MODE] ?: "LIST",
         libraryGroupMode = p[Keys.LIBRARY_GROUP_MODE] ?: "DATE",
@@ -127,9 +261,14 @@ class SettingsStore(private val context: Context) {
         lastUpdateCheckAt = p[Keys.LAST_UPDATE_CHECK_AT] ?: 0L,
     )
 
-    val snapshotFlow: Flow<Snapshot> = context.dataStore.data.map { fromPrefs(it) }
+    val snapshotFlow: Flow<Snapshot> = combine(context.dataStore.data, secretsFlow) { prefs, secrets ->
+        fromPrefs(prefs, secrets)
+    }
 
-    suspend fun snapshot(): Snapshot = fromPrefs(context.dataStore.data.first())
+    suspend fun snapshot(): Snapshot {
+        ensureSessionSecretsInitialized()
+        return fromPrefs(context.dataStore.data.first(), _secrets.value)
+    }
 
     @Immutable
     data class Snapshot(
@@ -181,11 +320,20 @@ class SettingsStore(private val context: Context) {
     suspend fun setStorageMaxGb(v: Int) = context.dataStore.edit { it[Keys.STORAGE_MAX_GB] = v.coerceIn(1, 500) }
     suspend fun setStorageMaxDays(v: Int) = context.dataStore.edit { it[Keys.STORAGE_MAX_DAYS] = v.coerceIn(1, 365) }
     suspend fun setDeleteAfterMove(v: Boolean) = context.dataStore.edit { it[Keys.DELETE_AFTER_MOVE] = v }
-    suspend fun setTiktokSession(v: String) = context.dataStore.edit { it[Keys.TIKTOK_SESSION] = v.trim() }
-    suspend fun setTwitterSession(v: String) = context.dataStore.edit { it[Keys.TWITTER_SESSION] = v.trim() }
+    private suspend fun updateSecrets(transform: (SessionSecretsPayload) -> SessionSecretsPayload) {
+        ensureSessionSecretsInitialized()
+        secretsWriteMutex.withLock {
+            val next = transform(_secrets.value)
+            secretsStore.write(next)
+            _secrets.value = next
+        }
+    }
+
+    suspend fun setTiktokSession(v: String) = updateSecrets { it.copy(tiktokSession = v.trim()) }
+    suspend fun setTwitterSession(v: String) = updateSecrets { it.copy(twitterSession = v.trim()) }
     suspend fun setInstagramSession(v: String) {
         val cleaned = id.rakeepsake.shared.net.SharedInstagramResolver.normalizeSessionInput(v)
-        context.dataStore.edit { it[Keys.INSTAGRAM_SESSION] = cleaned }
+        updateSecrets { it.copy(instagramSession = cleaned) }
         id.rakeepsake.shared.net.SharedInstagramResolver.clearExpiredSessionCache(null)
         id.rakeepsake.monitor.LiveStateHolder.setIgSessionWarning(null)
     }

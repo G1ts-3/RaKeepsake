@@ -7,9 +7,16 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import id.rakeepsake.data.InstallOriginHelper
+import id.rakeepsake.data.LegacySecretsMigrationAction
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.io.File
 
 private val Context.cloudDataStore by preferencesDataStore(name = "cloud_settings")
 
@@ -18,6 +25,30 @@ private val Context.cloudDataStore by preferencesDataStore(name = "cloud_setting
  * agar tidak berbenturan dengan DataStore `"settings"` milik `SettingsStore`.
  */
 class CloudSettings(private val context: Context) {
+    private val initMutex = Mutex()
+    private val markerFile by lazy { File(context.noBackupFilesDir, ".cloud_init_v1") }
+    @Volatile private var cloudInitialized = false
+
+    private suspend fun ensureCloudStateInitialized() {
+        if (cloudInitialized) return
+        initMutex.withLock {
+            if (cloudInitialized) return
+            if (!markerFile.exists()) {
+                val (firstInstallMs, lastUpdateMs) = InstallOriginHelper.readPackageTimes(context)
+                val action = InstallOriginHelper.decideLegacyMigration(
+                    hasNoBackupMarker = false,
+                    firstInstallTimeMs = firstInstallMs,
+                    lastUpdateTimeMs = lastUpdateMs,
+                )
+                if (action == LegacySecretsMigrationAction.SCRUB_AUTO_BACKUP_RESTORE) {
+                    clearConnection()
+                }
+                markerFile.parentFile?.mkdirs()
+                runCatching { markerFile.writeText("1") }
+            }
+            cloudInitialized = true
+        }
+    }
 
     private object Keys {
         val CLOUD_ENABLED = booleanPreferencesKey("cloud_enabled")
@@ -50,12 +81,19 @@ class CloudSettings(private val context: Context) {
         connectedAccountEmail = p[Keys.CONNECTED_ACCOUNT_EMAIL]?.takeIf { it.isNotBlank() },
     )
 
-    val snapshotFlow: Flow<Snapshot> = context.cloudDataStore.data.map { fromPrefs(it) }
+    val snapshotFlow: Flow<Snapshot> = flow {
+        ensureCloudStateInitialized()
+        emitAll(context.cloudDataStore.data.map { fromPrefs(it) })
+    }
 
-    suspend fun snapshot(): Snapshot = fromPrefs(context.cloudDataStore.data.first())
+    suspend fun snapshot(): Snapshot {
+        ensureCloudStateInitialized()
+        return fromPrefs(context.cloudDataStore.data.first())
+    }
 
-    suspend fun setCloudEnabled(enabled: Boolean) = context.cloudDataStore.edit {
-        it[Keys.CLOUD_ENABLED] = enabled
+    suspend fun setCloudEnabled(enabled: Boolean) {
+        ensureCloudStateInitialized()
+        context.cloudDataStore.edit { it[Keys.CLOUD_ENABLED] = enabled }
     }
 
     suspend fun setAutoUpload(enabled: Boolean) = context.cloudDataStore.edit {

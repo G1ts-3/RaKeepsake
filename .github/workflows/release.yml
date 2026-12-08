@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: 'Label versi build manual (mis. v0.3.2.1)'
+        description: 'Label versi build manual (mis. v0.3.2.2)'
         required: false
-        default: 'v0.3.2.1'
+        default: 'v0.3.2.2'
 
 permissions:
   contents: write
@@ -41,7 +41,7 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
           else
             TAG="${{ github.event.inputs.version_tag }}"
-            [ -z "$TAG" ] && TAG="v0.3.2.1"
+            [ -z "$TAG" ] && TAG="v0.3.2.2"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -132,7 +132,7 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
           else
             TAG="${{ github.event.inputs.version_tag }}"
-            [ -z "$TAG" ] && TAG="v0.3.2.1"
+            [ -z "$TAG" ] && TAG="v0.3.2.2"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
