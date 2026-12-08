@@ -21,17 +21,6 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.GridView
-import androidx.compose.material.icons.filled.Group
-import androidx.compose.material.icons.filled.Podcasts
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.VideoLibrary
-import androidx.compose.material.icons.outlined.GridView
-import androidx.compose.material.icons.outlined.Group
-import androidx.compose.material.icons.outlined.Podcasts
-import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.outlined.VideoLibrary
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -50,9 +39,13 @@ import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.layout.onSizeChanged
@@ -84,7 +77,80 @@ data class RaNavPrimaryAction(
     val onClick: () -> Unit,
 )
 
-/** Daftar 5 tab default RaKeepsake dengan pasangan ikon Filled (aktif) dan Outlined (nonaktif). */
+/** Ikon vektor kustom lintas-platform (Android & iOS) identik dengan bentuk ikon asli RaKeepsake (`ic_nav_*.xml`). */
+private object RaNavIcons {
+    private val White = SolidColor(Color.White)
+
+    private fun buildIcon(
+        name: String,
+        block: ImageVector.Builder.() -> Unit,
+    ): ImageVector = ImageVector.Builder(
+        name = name,
+        defaultWidth = 24.dp,
+        defaultHeight = 24.dp,
+        viewportWidth = 24f,
+        viewportHeight = 24f,
+    ).apply(block).build()
+
+    private fun ImageVector.Builder.strokePath(pathData: String) {
+        addPath(
+            pathData = addPathNodes(pathData),
+            stroke = White,
+            strokeLineWidth = 2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        )
+    }
+
+    private fun ImageVector.Builder.fillPath(pathData: String) {
+        addPath(
+            pathData = addPathNodes(pathData),
+            fill = White,
+        )
+    }
+
+    val Live: ImageVector by lazy {
+        buildIcon("RaNavLive") {
+            strokePath("M 4.93,19.07 A 10,10 0 1,1 19.07,19.07")
+            strokePath("M 7.76,16.24 A 6,6 0 1,1 16.24,16.24")
+            fillPath("M 12,10 A 1,1 0 1,1 12,12 A 1,1 0 1,1 12,10 Z")
+            strokePath("M 12,12 L 12,19")
+        }
+    }
+
+    val Postingan: ImageVector by lazy {
+        buildIcon("RaNavPostingan") {
+            strokePath("M 4.5,3 L 8.5,3 A 1.5,1.5 0 0,1 10,4.5 L 10,8.5 A 1.5,1.5 0 0,1 8.5,10 L 4.5,10 A 1.5,1.5 0 0,1 3,8.5 L 3,4.5 A 1.5,1.5 0 0,1 4.5,3 Z")
+            strokePath("M 15.5,3 L 19.5,3 A 1.5,1.5 0 0,1 21,4.5 L 21,8.5 A 1.5,1.5 0 0,1 19.5,10 L 15.5,10 A 1.5,1.5 0 0,1 14,8.5 L 14,4.5 A 1.5,1.5 0 0,1 15.5,3 Z")
+            strokePath("M 15.5,14 L 19.5,14 A 1.5,1.5 0 0,1 21,15.5 L 21,19.5 A 1.5,1.5 0 0,1 19.5,21 L 15.5,21 A 1.5,1.5 0 0,1 14,19.5 L 14,15.5 A 1.5,1.5 0 0,1 15.5,14 Z")
+            strokePath("M 4.5,14 L 8.5,14 A 1.5,1.5 0 0,1 10,15.5 L 10,19.5 A 1.5,1.5 0 0,1 8.5,21 L 4.5,21 A 1.5,1.5 0 0,1 3,19.5 L 3,15.5 A 1.5,1.5 0 0,1 4.5,14 Z")
+        }
+    }
+
+    val Pustaka: ImageVector by lazy {
+        buildIcon("RaNavPustaka") {
+            strokePath("M 9,3 L 19,3 A 2,2 0 0,1 21,5 L 21,13 A 2,2 0 0,1 19,15 L 9,15 A 2,2 0 0,1 7,13 L 7,5 A 2,2 0 0,1 9,3 Z")
+            fillPath("M 12,6.5 L 17,9.5 L 12,12.5 Z")
+            strokePath("M 3,7 L 3,17 A 2,2 0 0,0 5,19 L 16,19")
+        }
+    }
+
+    val Akun: ImageVector by lazy {
+        buildIcon("RaNavAkun") {
+            strokePath("M 12,4 A 4,4 0 1,1 12,12 A 4,4 0 1,1 12,4")
+            strokePath("M 6,20 L 6,19 A 5,5 0 0,1 11,14 L 13,14 A 5,5 0 0,1 18,19 L 18,20")
+        }
+    }
+
+    val Setelan: ImageVector by lazy {
+        buildIcon("RaNavSetelan") {
+            strokePath("M 12.22,2 L 11.78,2 A 2,2 0 0,0 9.78,4 L 9.78,4.18 A 2,2 0 0,1 8.78,5.91 L 8.35,6.16 A 2,2 0 0,1 6.35,6.16 L 6.2,6.08 A 2,2 0 0,0 3.47,6.81 L 3.25,7.19 A 2,2 0 0,0 3.98,9.92 L 4.13,10.02 A 2,2 0 0,1 5.13,11.74 L 5.13,12.25 A 2,2 0 0,1 4.13,13.99 L 3.98,14.08 A 2,2 0 0,0 3.25,16.81 L 3.47,17.19 A 2,2 0 0,0 6.2,17.92 L 6.35,17.84 A 2,2 0 0,1 8.35,17.84 L 8.78,18.09 A 2,2 0 0,1 9.78,19.82 L 9.78,20 A 2,2 0 0,0 11.78,22 L 12.22,22 A 2,2 0 0,0 14.22,20 L 14.22,19.82 A 2,2 0 0,1 15.22,18.09 L 15.65,17.84 A 2,2 0 0,1 17.65,17.84 L 17.8,17.92 A 2,2 0 0,0 20.53,17.19 L 20.75,16.81 A 2,2 0 0,0 20.02,14.08 L 19.87,13.99 A 2,2 0 0,1 18.87,12.25 L 18.87,11.74 A 2,2 0 0,1 19.87,10.02 L 20.02,9.92 A 2,2 0 0,0 20.75,7.19 L 20.53,6.81 A 2,2 0 0,0 17.8,6.08 L 17.65,6.16 A 2,2 0 0,1 15.65,6.16 L 15.22,5.91 A 2,2 0 0,1 14.22,4.18 L 14.22,4 A 2,2 0 0,0 12.22,2 Z")
+            strokePath("M 12,9 A 3,3 0 1,1 12,15 A 3,3 0 1,1 12,9")
+        }
+    }
+}
+
+/** Daftar 5 tab default RaKeepsake dengan bentuk ikon kustom konsisten (Android & iOS). */
 fun defaultRaNavTabs(
     liveId: Int = 0,
     postsId: Int = 1,
@@ -96,33 +162,33 @@ fun defaultRaNavTabs(
     RaNavTabItem(
         id = liveId,
         label = "Live",
-        activeIcon = Icons.Filled.Podcasts,
-        inactiveIcon = Icons.Outlined.Podcasts,
+        activeIcon = RaNavIcons.Live,
+        inactiveIcon = RaNavIcons.Live,
         showDot = hasActiveLive,
     ),
     RaNavTabItem(
         id = postsId,
         label = "Postingan",
-        activeIcon = Icons.Filled.GridView,
-        inactiveIcon = Icons.Outlined.GridView,
+        activeIcon = RaNavIcons.Postingan,
+        inactiveIcon = RaNavIcons.Postingan,
     ),
     RaNavTabItem(
         id = libraryId,
         label = "Pustaka",
-        activeIcon = Icons.Filled.VideoLibrary,
-        inactiveIcon = Icons.Outlined.VideoLibrary,
+        activeIcon = RaNavIcons.Pustaka,
+        inactiveIcon = RaNavIcons.Pustaka,
     ),
     RaNavTabItem(
         id = accountsId,
         label = "Akun",
-        activeIcon = Icons.Filled.Group,
-        inactiveIcon = Icons.Outlined.Group,
+        activeIcon = RaNavIcons.Akun,
+        inactiveIcon = RaNavIcons.Akun,
     ),
     RaNavTabItem(
         id = settingsId,
         label = "Setelan",
-        activeIcon = Icons.Filled.Settings,
-        inactiveIcon = Icons.Outlined.Settings,
+        activeIcon = RaNavIcons.Setelan,
+        inactiveIcon = RaNavIcons.Setelan,
     ),
 )
 

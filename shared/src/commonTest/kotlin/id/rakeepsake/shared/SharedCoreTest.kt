@@ -253,5 +253,12 @@ class SharedCoreTest {
         assertEquals(5, tabsLive.size)
         assertTrue(tabsLive.first { it.label == "Live" }.showDot)
         assertFalse(tabsLive.first { it.label == "Setelan" }.showDot)
+        tabsLive.forEach { tab ->
+            assertEquals(24f, tab.activeIcon.viewportWidth)
+            assertEquals(24f, tab.activeIcon.viewportHeight)
+            assertEquals(24f, tab.inactiveIcon.viewportWidth)
+            assertEquals(24f, tab.inactiveIcon.viewportHeight)
+            assertEquals(tab.activeIcon.name, tab.inactiveIcon.name)
+        }
     }
 }
