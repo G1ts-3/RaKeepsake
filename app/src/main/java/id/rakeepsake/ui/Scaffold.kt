@@ -88,9 +88,10 @@ fun RaScaffold(
     pendingLink: String?,
     onLinkConsumed: () -> Unit,
     onRequestNotif: () -> Unit,
+    tabRequestNonce: Int = 0,
 ) {
     var tab by remember { mutableIntStateOf(initialTab.coerceIn(0, 4)) }
-    LaunchedEffect(initialTab) {
+    LaunchedEffect(initialTab, tabRequestNonce) {
         tab = initialTab.coerceIn(0, 4)
     }
 

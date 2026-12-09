@@ -52,6 +52,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudUpload
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Folder
@@ -108,6 +109,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -178,6 +180,7 @@ fun LibraryScreen(
     bottomNavPadding: androidx.compose.ui.unit.Dp = 0.dp,
 ) {
     val context = LocalContext.current
+    val clipboardManager = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
 
@@ -258,6 +261,19 @@ fun LibraryScreen(
 
     // Baca langsung dari warm StateFlow di AppContainer (0ms tanpa scan MediaStore atau statfs di UI thread!)
     val entries by container.libraryEntries.collectAsState()
+    val posts by container.recentPostsFlow.collectAsState()
+    val sourceUrlByMediaKey = remember(posts) {
+        val map = HashMap<String, String>(posts.size * 2)
+        for (p in posts) {
+            val link = resolvePostShareUrl(p)
+            if (link.isBlank() || p.filePaths.isBlank()) continue
+            for (tok in p.filePaths.split("\n")) {
+                val t = tok.trim()
+                if (t.isNotBlank()) map.putIfAbsent(t, link)
+            }
+        }
+        map
+    }
     val freeSpaceBytes by container.freeBytes.collectAsState()
 
     val intentSenderLauncher = rememberLauncherForActivityResult(
@@ -752,6 +768,9 @@ fun LibraryScreen(
                             val isSel = selectedUris.contains(uriKey)
                             val cloudUpload = cloudByPath[uriKey]
                             val cloudProgress = cloudProgressMap[uriKey]
+                            val sourceLink = if (info.mediaType != MediaType.LIVE) {
+                                sourceUrlByMediaKey[uriKey] ?: sourceUrlByMediaKey[entry.name]
+                            } else null
                             LibCard(
                                 entry = entry,
                                 info = info,
@@ -799,6 +818,12 @@ fun LibraryScreen(
                                         }
                                     }
                                 },
+                                onCopyLink = if (!sourceLink.isNullOrBlank()) {
+                                    {
+                                        clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(sourceLink))
+                                        Toast.makeText(context, "Link disalin ke papan klip", Toast.LENGTH_SHORT).show()
+                                    }
+                                } else null,
                                 onShare = {
                                     runCatching {
                                         val send = Intent(Intent.ACTION_SEND).apply {
@@ -1133,6 +1158,7 @@ private fun LibCard(
     onLongClick: () -> Unit,
     onToggleFavorite: () -> Unit,
     onUploadToCloud: () -> Unit,
+    onCopyLink: (() -> Unit)? = null,
     onShare: () -> Unit,
     onMove: () -> Unit,
     onInfo: () -> Unit,
@@ -1280,6 +1306,21 @@ private fun LibCard(
                                         onToggleFavorite()
                                     },
                                 )
+                                if (onCopyLink != null) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text(
+                                                if (info.mediaType == MediaType.STORY) "Salin Link Story" else "Salin Link Postingan",
+                                                color = Ra.colors.text,
+                                            )
+                                        },
+                                        leadingIcon = { Icon(Icons.Filled.ContentCopy, null, tint = Ra.colors.textSecondary) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onCopyLink()
+                                        },
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = { Text("Bagikan", color = Ra.colors.text) },
                                     leadingIcon = { Icon(Icons.Filled.Share, null, tint = Ra.colors.textSecondary) },

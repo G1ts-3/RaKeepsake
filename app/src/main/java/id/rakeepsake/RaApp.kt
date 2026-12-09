@@ -7,11 +7,16 @@ import coil.disk.DiskCache
 import coil.memory.MemoryCache
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.work.Notifier
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import java.io.File
 
 class RaApp : Application(), ImageLoaderFactory {
     lateinit var container: AppContainer
         private set
+
+    val appScope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     override fun onCreate() {
         super.onCreate()

@@ -17,6 +17,7 @@ import id.rakeepsake.shared.net.SharedInstagramResolver
 import id.rakeepsake.shared.net.SharedPlatformApi
 import id.rakeepsake.shared.net.SharedTiktokResolver
 import id.rakeepsake.shared.net.SharedTwitterResolver
+import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.shared.util.TimeUtil
 import id.rakeepsake.util.StorageNaming
 import kotlinx.coroutines.CancellationException
@@ -429,12 +430,30 @@ class SharedAppController(
         isManual: Boolean,
     ) {
         val s = _settings.value
-        val isTw = SharedTwitterResolver.isTwitterUrl(rawUrl)
-        val isIg = SharedInstagramResolver.isInstagramUrl(rawUrl)
+        val canonInputUrl = MediaUrlUtil.canonicalizePostUrl(rawUrl).ifBlank { rawUrl.trim() }
+        val isTw = SharedTwitterResolver.isTwitterUrl(canonInputUrl)
+        val isIg = SharedInstagramResolver.isInstagramUrl(canonInputUrl)
         val platform = when {
             isIg -> Platform.INSTAGRAM.name
             isTw -> Platform.TWITTER.name
             else -> Platform.TIKTOK.name
+        }
+
+        if (existingPostId == null) {
+            val inputKey = MediaUrlUtil.extractCanonicalPostKey(canonInputUrl, platform)
+            val dup = _posts.value.firstOrNull { p ->
+                val pKey = MediaUrlUtil.extractCanonicalPostKey(p.sourceUrl, p.platform)
+                val sameUrl = MediaUrlUtil.canonicalizePostUrl(p.sourceUrl) == canonInputUrl
+                val sameKey = inputKey != null && pKey != null && inputKey == pKey
+                (sameUrl || sameKey) && (p.status == "DOWNLOADING" || p.status == "QUEUED" || p.status == "DONE")
+            }
+            if (dup != null) {
+                showBanner(
+                    if (dup.status == "DONE") "Postingan ini sudah tersimpan di Pustaka."
+                    else "Unduhan ini sudah berjalan di antrean.",
+                )
+                return
+            }
         }
 
         val initialPost = if (existingPostId != null) {
@@ -443,9 +462,9 @@ class SharedAppController(
 
         val workingId = initialPost?.id ?: upsertPost(
             SharedPost(
-                postId = "pending_${TimeUtil.currentTimeMillis()}_${rawUrl.hashCode()}",
+                postId = "pending_${TimeUtil.currentTimeMillis()}_${canonInputUrl.hashCode()}",
                 platform = platform,
-                sourceUrl = rawUrl,
+                sourceUrl = canonInputUrl,
                 status = "DOWNLOADING",
                 caption = "Mengambil info media...",
                 isManual = isManual,
@@ -453,19 +472,33 @@ class SharedAppController(
         )
 
         try {
-            val resolved: ResolvedMedia = when {
-                isIg -> SharedInstagramResolver.resolve(rawUrl, s.instagramSession)
-                isTw -> SharedTwitterResolver.resolve(rawUrl, s.twitterSession)
-                else -> SharedTiktokResolver.resolve(rawUrl, s.relayUrl, s.tiktokCookie)
+            val resolvedRaw: ResolvedMedia = when {
+                isIg -> SharedInstagramResolver.resolve(canonInputUrl, s.instagramSession)
+                isTw -> SharedTwitterResolver.resolve(canonInputUrl, s.twitterSession)
+                else -> SharedTiktokResolver.resolve(canonInputUrl, s.relayUrl, s.tiktokCookie)
             }
+            val resolved = resolvedRaw.copy(mediaUrls = MediaUrlUtil.dedupeMediaUrls(resolvedRaw.mediaUrls))
 
-            val isStory = rawUrl.contains("/story/", ignoreCase = true) ||
-                rawUrl.contains("/stories/", ignoreCase = true) ||
+            val isStory = canonInputUrl.contains("/story/", ignoreCase = true) ||
+                canonInputUrl.contains("/stories/", ignoreCase = true) ||
                 resolved.via.startsWith("story", ignoreCase = true)
             val prefixKey = when (platform) {
                 Platform.INSTAGRAM.name -> if (isStory) "ig_story_${resolved.postId}" else "ig_${resolved.postId}"
                 Platform.TWITTER.name -> "tw_${resolved.postId}"
                 else -> resolved.postId
+            }
+
+            val existingDone = _posts.value.firstOrNull {
+                it.id != workingId && it.postId == prefixKey && it.status == "DONE"
+            }
+            if (existingDone != null && existingPostId == null) {
+                stateMutex.withLock {
+                    val list = _posts.value.filterNot { it.id == workingId }
+                    _posts.value = list
+                    bridge.savePosts(list)
+                }
+                showBanner("Postingan ini sudah tersimpan di Pustaka.")
+                return
             }
 
             updatePostById(workingId) {
@@ -571,11 +604,13 @@ class SharedAppController(
 
     private fun inferExtensionFromUrl(url: String, fallback: String): String {
         val clean = url.substringBefore('?').lowercase()
+        val query = url.substringAfter('?', "").lowercase()
         return when {
             clean.endsWith(".mp4") -> "mp4"
-            clean.endsWith(".jpg") || clean.endsWith(".jpeg") -> "jpg"
-            clean.endsWith(".png") -> "png"
-            clean.endsWith(".webp") -> "webp"
+            query.contains("dst-jpg") || clean.endsWith(".jpg") || clean.endsWith(".jpeg") -> "jpg"
+            query.contains("dst-png") || clean.endsWith(".png") -> "png"
+            query.contains("dst-webp") || clean.endsWith(".webp") -> "webp"
+            clean.endsWith(".heic") -> if (fallback.lowercase() in setOf("jpg", "png", "webp")) fallback.lowercase() else "heic"
             clean.endsWith(".mp3") -> "mp3"
             clean.endsWith(".m4a") -> "m4a"
             else -> fallback

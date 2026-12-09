@@ -16,6 +16,7 @@ import id.rakeepsake.shared.net.SharedTwitterResolver
 import id.rakeepsake.shared.net.VerifyOutcome
 import id.rakeepsake.shared.ui.RaNavScrollState
 import id.rakeepsake.shared.ui.defaultRaNavTabs
+import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.util.HumanizerCore
 import id.rakeepsake.util.MediaType
 import id.rakeepsake.util.StorageNaming
@@ -260,5 +261,124 @@ class SharedCoreTest {
             assertEquals(24f, tab.inactiveIcon.viewportHeight)
             assertEquals(tab.activeIcon.name, tab.inactiveIcon.name)
         }
+    }
+
+    @Test
+    fun mediaUrlUtil_canonicalizesAndDedupesCdnMirrorsWithoutDroppingSlides() {
+        val raw1 = "https://www.tiktok.com/@jkt48.official/video/7699458342968003861/?is_from_webapp=1&sender_device=pc"
+        val raw2 = "https://www.tiktok.com/@jkt48.official/video/7699458342968003861"
+        assertEquals(MediaUrlUtil.canonicalizePostUrl(raw1), MediaUrlUtil.canonicalizePostUrl(raw2))
+        assertEquals("tt:7699458342968003861", MediaUrlUtil.extractCanonicalPostKey(raw1))
+        assertEquals(
+            "ig:C8AbCdEf123",
+            MediaUrlUtil.extractCanonicalPostKey("https://www.instagram.com/reel/C8AbCdEf123/?igsh=abc"),
+        )
+        assertEquals(
+            "ig_story:341234567890",
+            MediaUrlUtil.extractCanonicalPostKey("https://www.instagram.com/stories/jkt48.nala/341234567890/?r=1"),
+        )
+        assertEquals(
+            "tw:2130519867489206421",
+            MediaUrlUtil.extractCanonicalPostKey("https://twitter.com/user/status/2130519867489206421?s=20&t=xyz"),
+        )
+
+        val mirrorsAndSlides = listOf(
+            "https://p16-sign-sg.tiktokcdn.com/obj/tos-alisg-i/photo_slide_0001~tplv.jpeg?x-expires=1&sig=a",
+            "https://p77-sign-sg.tiktokcdn.com/obj/tos-alisg-i/photo_slide_0001~tplv.jpeg?x-expires=2&sig=b",
+            "https://p16-sign-sg.tiktokcdn.com/obj/tos-alisg-i/photo_slide_0002~tplv.jpeg?x-expires=1&sig=c",
+        )
+        val deduped = MediaUrlUtil.dedupeMediaUrls(mirrorsAndSlides)
+        assertEquals(2, deduped.size)
+        assertTrue(deduped[0].contains("photo_slide_0001"))
+        assertTrue(deduped[1].contains("photo_slide_0002"))
+    }
+
+    @Test
+    fun tiktokResolver_mobileFeedDoesNotDuplicateCdnMirrorsAndExtractsShortlinks() {
+        assertTrue(SharedTiktokResolver.isTiktokUrl("Lihat video! https://vt.tiktok.com/ZSY5n8kQ/"))
+        assertTrue(SharedTiktokResolver.isTiktokUrl("lite.tiktok.com/t/abc"))
+        assertEquals(
+            "https://vt.tiktok.com/ZSY5n8kQ/",
+            SharedTiktokResolver.extractUrl("Bagikan video!\u200B https://vt.tiktok.com/ZSY5n8kQ/!"),
+        )
+        assertEquals(
+            "https://vt.tiktok.com/ZSY5n8kQ/",
+            SharedTiktokResolver.extractUrl("vt.tiktok.com/ZSY5n8kQ/"),
+        )
+
+        val feedJson = """
+            {
+              "status_code": 0,
+              "aweme_list": [{
+                "desc": "Carousel test",
+                "author": { "unique_id": "jkt48.official" },
+                "image_post_info": {
+                  "images": [
+                    { "display_image": { "url_list": [
+                      "https://p16-sign.tiktokcdn.com/obj/img_one_123456.jpg?a=1",
+                      "https://p77-sign.tiktokcdn.com/obj/img_one_123456.jpg?a=2",
+                      "https://p19-sign.tiktokcdn.com/obj/img_one_123456.jpg?a=3"
+                    ] } },
+                    { "display_image": { "url_list": [
+                      "https://p16-sign.tiktokcdn.com/obj/img_two_789012.jpg?b=1",
+                      "https://p77-sign.tiktokcdn.com/obj/img_two_789012.jpg?b=2"
+                    ] } }
+                  ]
+                }
+              }]
+            }
+        """.trimIndent()
+        val resolved = SharedTiktokResolver.parseMobileFeed(feedJson, "7699458342968003861")
+        assertEquals(2, resolved.mediaUrls.size)
+        assertTrue(resolved.mediaUrls[0].contains("img_one_123456"))
+        assertTrue(resolved.mediaUrls[1].contains("img_two_789012"))
+    }
+
+    @Test
+    fun instagramDashNumberTemplateWithoutTimeline_generatesLiveEdgeWindowAndDetectsGqlRateLimit() {
+        val mpdNumber = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <MPD type="dynamic" availabilityStartTime="1970-01-01T00:00:00Z">
+              <Period>
+                <AdaptationSet mimeType="video/mp4" codecs="avc1.64001f">
+                  <Representation id="v" bandwidth="1200000" width="720" height="1280">
+                    <SegmentTemplate timescale="1000" duration="2000" startNumber="1" initialization="init.mp4" media="seg-${'$'}Number${'$'}.m4v"/>
+                  </Representation>
+                </AdaptationSet>
+              </Period>
+            </MPD>
+        """.trimIndent()
+        val plan = SharedInstagramResolver.parseDashManifest(mpdNumber, "https://scontent.cdninstagram.com/live/s.mpd")
+        assertTrue(plan.isDynamic)
+        assertNotNull(plan.video)
+        assertEquals(4, plan.video!!.segments.size)
+
+        val gqlRl = HttpRawResponse(
+            statusCode = 200,
+            body = """{"errors":[{"message":"Rate limit exceeded","severity":"CRITICAL","code":1675004}]}""",
+            finalUrl = "https://www.instagram.com/api/graphql",
+            setCookies = emptyList(),
+        )
+        assertEquals(AuthRejectKind.RATE_LIMIT, SharedInstagramResolver.classifyAuthResponse(gqlRl))
+    }
+
+    @Test
+    fun tiktokVideoIdFrom_ignoresUserIdInQueryParamsAndExtractsVideoOrStoryId() {
+        assertEquals(
+            null,
+            SharedTiktokResolver.videoIdFrom("https://www.tiktok.com/@jkt48.official?user_id=6940509177513477122&_r=1"),
+        )
+        assertEquals(
+            "7716926365173353735",
+            SharedTiktokResolver.videoIdFrom("https://www.tiktok.com/@jkt48.official/video/7716926365173353735?user_id=6940509177513477122"),
+        )
+        assertEquals(
+            "7716926365173353735",
+            SharedTiktokResolver.videoIdFrom("https://www.tiktok.com/@jkt48.official/story/7716926365173353735"),
+        )
+        assertEquals(
+            "7716926365173353735",
+            SharedTiktokResolver.videoIdFrom("https://m.tiktok.com/share/item?share_item_id=7716926365173353735&user_id=6940509177513477122"),
+        )
     }
 }

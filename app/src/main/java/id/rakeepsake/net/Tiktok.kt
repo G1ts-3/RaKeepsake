@@ -6,6 +6,8 @@ import kotlinx.coroutines.runBlocking
 
 /** Adapter blocking Android untuk [SharedTiktokResolver] lintas platform. */
 object TiktokResolver {
+    fun isTiktokUrl(raw: String): Boolean = SharedTiktokResolver.isTiktokUrl(raw)
+
     fun extractUrl(raw: String): String = SharedTiktokResolver.extractUrl(raw)
 
     fun extractAuthorHandle(url: String): String? = SharedTiktokResolver.extractAuthorHandle(url)

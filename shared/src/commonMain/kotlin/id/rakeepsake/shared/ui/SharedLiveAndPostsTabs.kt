@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
@@ -316,7 +317,7 @@ fun SharedPostsTab(
                         Button(
                             onClick = {
                                 val raw = inputUrl.trim()
-                                val valid = raw.contains("tiktok.com", true) ||
+                                val valid = SharedTiktokResolver.isTiktokUrl(raw) ||
                                     SharedTwitterResolver.isTwitterUrl(raw) ||
                                     SharedInstagramResolver.isInstagramUrl(raw) ||
                                     SharedTiktokResolver.videoIdFrom(raw) != null
@@ -406,6 +407,14 @@ fun SharedPostsTab(
                                     Text("Coba Lagi")
                                 }
                                 Spacer(Modifier.width(8.dp))
+                            }
+                            if (post.sourceUrl.isNotBlank()) {
+                                IconButton(onClick = {
+                                    controller.bridge.copyToClipboard("link", post.sourceUrl)
+                                    controller.showBanner("Link disalin ke papan klip.")
+                                }) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Salin link", tint = Ra.colors.textSecondary)
+                                }
                             }
                             IconButton(onClick = { controller.deletePostHistory(post) }) {
                                 Icon(Icons.Rounded.Delete, contentDescription = "Hapus riwayat", tint = Ra.colors.textMuted)

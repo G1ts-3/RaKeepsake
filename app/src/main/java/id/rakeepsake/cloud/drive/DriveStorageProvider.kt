@@ -265,6 +265,28 @@ class DriveStorageProvider(
         return VerifyOutcome.TRANSIENT_ERROR
     }
 
+    override suspend fun deleteRemoteFile(remoteId: String): Boolean {
+        if (remoteId.isBlank()) return false
+        var token = authManager.getAccessTokenOrNull(appContext) ?: return false
+        for (attempt in 0..1) {
+            val req = Request.Builder()
+                .url("$DRIVE_FILES_ENDPOINT/${Uri.encode(remoteId)}")
+                .header("Authorization", "Bearer $token")
+                .delete()
+                .build()
+            val code = runCatching {
+                driveClient.newCall(req).execute().use { it.code }
+            }.getOrNull() ?: return false
+            if (code == 401 && attempt == 0) {
+                authManager.invalidateAccessToken(appContext, token)
+                token = authManager.getAccessTokenOrNull(appContext) ?: return false
+                continue
+            }
+            return code in 200..299 || code == 404
+        }
+        return false
+    }
+
     override suspend fun disconnect() {
         authManager.disconnect()
     }

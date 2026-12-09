@@ -34,5 +34,8 @@ interface StorageProvider {
     suspend fun verifyDetailed(remoteId: String, expectedSizeBytes: Long): VerifyOutcome =
         if (verify(remoteId, expectedSizeBytes)) VerifyOutcome.VERIFIED else VerifyOutcome.NOT_FOUND_OR_MISMATCH
 
+    /** Hapus berkas remote secara best-effort (mis. mengganti berkas salah tipe); tidak melempar error UI. */
+    suspend fun deleteRemoteFile(remoteId: String): Boolean = false
+
     suspend fun disconnect()
 }

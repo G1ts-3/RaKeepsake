@@ -23,6 +23,98 @@ object Storage {
     const val STORY_DIR = StorageNaming.STORY_DIR
     const val REC_DIR = StorageNaming.REC_DIR
 
+    /** Mengunci penentuan nama berkas + insert MediaStore agar worker paralel tidak memicu sufiks `(1) (1)`. */
+    val filePublishLock = Any()
+
+    private val IMAGE_EXTENSIONS = setOf("jpg", "jpeg", "png", "webp", "heic", "avif", "gif")
+
+    sealed interface SniffedMedia {
+        data class Image(val ext: String, val mime: String) : SniffedMedia
+        data class Video(val ext: String, val mime: String) : SniffedMedia
+        data class Audio(val ext: String, val mime: String) : SniffedMedia
+        data class Invalid(val reason: String) : SniffedMedia
+    }
+
+    fun isImageExtension(ext: String): Boolean = ext.lowercase() in IMAGE_EXTENSIONS
+
+    /** Identifikasi tipe media sebenarnya dari magic bytes header (mencegah foto JPEG/HTML tersimpan sebagai `.mp4`). */
+    fun sniffMediaHeader(header: ByteArray, length: Int): SniffedMedia? {
+        if (length <= 0) return SniffedMedia.Invalid("Berkas media kosong (0 byte)")
+
+        val probeLen = minOf(length, 64)
+        var textStart = 0
+        if (probeLen >= 3 && header[0] == 0xEF.toByte() && header[1] == 0xBB.toByte() && header[2] == 0xBF.toByte()) {
+            textStart = 3
+        }
+        while (textStart < probeLen && header[textStart].toInt().toChar().isWhitespace()) {
+            textStart++
+        }
+        if (textStart < probeLen) {
+            val ascii = String(header, textStart, probeLen - textStart, Charsets.ISO_8859_1).lowercase()
+            if (ascii.startsWith("<html") ||
+                ascii.startsWith("<!doctype") ||
+                ascii.startsWith("<head") ||
+                ascii.startsWith("<?xml") ||
+                ascii.startsWith("{") ||
+                ascii.startsWith("[") ||
+                ascii.startsWith("#extm3u")
+            ) {
+                return SniffedMedia.Invalid("Respons unduhan berupa teks/HTML, bukan berkas media")
+            }
+        }
+
+        if (length >= 3 && header[0] == 0xFF.toByte() && header[1] == 0xD8.toByte() && header[2] == 0xFF.toByte()) {
+            return SniffedMedia.Image("jpg", "image/jpeg")
+        }
+        if (length >= 8 &&
+            header[0] == 0x89.toByte() &&
+            header[1] == 0x50.toByte() &&
+            header[2] == 0x4E.toByte() &&
+            header[3] == 0x47.toByte() &&
+            header[4] == 0x0D.toByte() &&
+            header[5] == 0x0A.toByte() &&
+            header[6] == 0x1A.toByte() &&
+            header[7] == 0x0A.toByte()
+        ) {
+            return SniffedMedia.Image("png", "image/png")
+        }
+        if (length >= 12 &&
+            String(header, 0, 4, Charsets.US_ASCII) == "RIFF" &&
+            String(header, 8, 4, Charsets.US_ASCII) == "WEBP"
+        ) {
+            return SniffedMedia.Image("webp", "image/webp")
+        }
+        if (length >= 6) {
+            val gifHdr = String(header, 0, 6, Charsets.US_ASCII)
+            if (gifHdr == "GIF87a" || gifHdr == "GIF89a") {
+                return SniffedMedia.Image("gif", "image/gif")
+            }
+        }
+        if (length >= 12 && String(header, 4, 4, Charsets.US_ASCII) == "ftyp") {
+            val brand = String(header, 8, 4, Charsets.US_ASCII).lowercase()
+            return when (brand) {
+                "heic", "heix", "hevc", "hevx", "mif1", "msf1" -> SniffedMedia.Image("heic", "image/heic")
+                "avif", "avis" -> SniffedMedia.Image("avif", "image/avif")
+                "m4a " -> SniffedMedia.Audio("m4a", "audio/mp4")
+                "isom", "iso2", "mp41", "mp42", "avc1", "hvc1", "qt  ", "m4v ", "dash" ->
+                    SniffedMedia.Video("mp4", "video/mp4")
+                else -> null
+            }
+        }
+        return null
+    }
+
+    fun inspectMediaFile(file: File): SniffedMedia? {
+        if (!file.exists()) return SniffedMedia.Invalid("Berkas sementara tidak ditemukan")
+        val len = file.length()
+        if (len <= 0L) return SniffedMedia.Invalid("Berkas media kosong (0 byte)")
+        val buf = ByteArray(64)
+        val n = runCatching {
+            file.inputStream().use { it.read(buf) }
+        }.getOrDefault(0)
+        return sniffMediaHeader(buf, n)
+    }
+
     fun detectKind(relativeDir: String, name: String): String =
         StorageNaming.detectKind(relativeDir, name)
 
@@ -51,26 +143,29 @@ object Storage {
         suffix: String? = null,
     ): String {
         val baseName = buildFileName(platform, type, handle, timestampMs, ext, index, suffix)
-        if (index != null || !suffix.isNullOrBlank()) {
-            return baseName
-        }
 
         val existingNames = runCatching {
             queryLibrary(context).map { it.name.lowercase() }.toSet()
         }.getOrDefault(emptySet())
 
-        if (!existingNames.contains(baseName.lowercase())) {
+        return resolveUniqueNameAgainstSet(baseName, existingNames)
+    }
+
+    internal fun resolveUniqueNameAgainstSet(baseName: String, existingNamesLower: Set<String>): String {
+        if (!existingNamesLower.contains(baseName.lowercase())) {
             return baseName
         }
 
         val nameWithoutExt = baseName.substringBeforeLast(".")
+        val ext = baseName.substringAfterLast(".", "")
+        val suffixExt = if (ext.isNotBlank()) ".$ext" else ""
         for (i in 2..99) {
-            val candidate = "${nameWithoutExt}_%02d.$ext".format(i)
-            if (!existingNames.contains(candidate.lowercase())) {
+            val candidate = "${nameWithoutExt}_%02d$suffixExt".format(i)
+            if (!existingNamesLower.contains(candidate.lowercase())) {
                 return candidate
             }
         }
-        return "${nameWithoutExt}_${System.currentTimeMillis() % 10000}.$ext"
+        return "${nameWithoutExt}_${System.currentTimeMillis() % 10000}$suffixExt"
     }
 
     fun sanitize(name: String, maxLen: Int = 80): String {
@@ -171,6 +266,9 @@ object Storage {
         "jpg", "jpeg" -> "image/jpeg"
         "png" -> "image/png"
         "webp" -> "image/webp"
+        "heic" -> "image/heic"
+        "avif" -> "image/avif"
+        "gif" -> "image/gif"
         "m4a" -> "audio/mp4"
         "mp3" -> "audio/mpeg"
         "mp4" -> "video/mp4"
@@ -823,6 +921,147 @@ object Storage {
         val recDir = File(context.getExternalFilesDir(null), "rec")
         pruneDirectoryFiles(recDir, excludeFileNames = excludeFileNames, maxAgeMs = 3L * 86400L * 1000L)
         cleanupStaleTempDownloads(context, excludeFileNames = excludeDownloadNames)
+    }
+
+    /**
+     * Memperbaiki berkas di folder Video (`Movies/RaKeepsake/...`) yang isinya ternyata gambar (JPEG/PNG/WEBP/HEIC)
+     * namun sempat tersimpan berekstensi `.mp4`, sehingga gagal diputar lokal maupun di Google Drive.
+     */
+    suspend fun repairMislabeledVideoFiles(
+        context: Context,
+        container: id.rakeepsake.data.AppContainer,
+    ): Int {
+        val resolver = context.contentResolver
+        data class BadVideoEntry(
+            val uri: Uri,
+            val displayName: String,
+            val relDir: String,
+            val size: Long,
+            val image: SniffedMedia.Image,
+        )
+
+        val candidates = mutableListOf<BadVideoEntry>()
+        val projection = arrayOf(
+            MediaStore.Video.Media._ID,
+            MediaStore.Video.Media.DISPLAY_NAME,
+            MediaStore.Video.Media.RELATIVE_PATH,
+            MediaStore.Video.Media.SIZE,
+            MediaStore.MediaColumns.IS_PENDING,
+        )
+        runCatching {
+            resolver.query(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                "${MediaStore.Video.Media.RELATIVE_PATH} LIKE ? AND ${MediaStore.Video.Media.SIZE} > 0 AND ${MediaStore.Video.Media.SIZE} <= ?",
+                arrayOf("Movies/$APP_DIR%", "25000000"),
+                "${MediaStore.Video.Media.DATE_MODIFIED} ASC",
+            )?.use { c ->
+                val pendingIdx = c.getColumnIndex(MediaStore.MediaColumns.IS_PENDING)
+                val header = ByteArray(64)
+                while (c.moveToNext()) {
+                    if (pendingIdx >= 0 && c.getInt(pendingIdx) == 1) continue
+                    val id = c.getLong(c.getColumnIndexOrThrow(MediaStore.Video.Media._ID))
+                    val name = c.getString(c.getColumnIndexOrThrow(MediaStore.Video.Media.DISPLAY_NAME)) ?: continue
+                    val relDir = c.getString(c.getColumnIndexOrThrow(MediaStore.Video.Media.RELATIVE_PATH)) ?: continue
+                    val size = c.getLong(c.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE))
+                    val uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id)
+                    val readLen = runCatching {
+                        resolver.openInputStream(uri)?.use { it.read(header) } ?: 0
+                    }.getOrDefault(0)
+                    val sniffed = sniffMediaHeader(header, readLen)
+                    if (sniffed is SniffedMedia.Image) {
+                        candidates.add(BadVideoEntry(uri, name, relDir, size, sniffed))
+                    }
+                }
+            }
+        }
+        if (candidates.isEmpty()) return 0
+
+        val tmpDir = File(context.getExternalFilesDir(null), "tmp").apply { mkdirs() }
+        var repaired = 0
+        for (item in candidates) {
+            runCatching {
+                val tmpFile = File(tmpDir, "repair_${System.currentTimeMillis()}_${item.uri.lastPathSegment}.tmp")
+                try {
+                    val copied = resolver.openInputStream(item.uri)?.use { input ->
+                        tmpFile.outputStream().use { out -> input.copyTo(out) }
+                        true
+                    } ?: false
+                    if (!copied || tmpFile.length() <= 0L) return@runCatching
+
+                    val targetDir = item.relDir.removePrefix("Movies/").trim('/').ifBlank { "$APP_DIR/$POST_DIR" }
+                    val cleanStem = item.displayName
+                        .substringBeforeLast('.')
+                        .replace(Regex("(?: \\(\\d+\\))+$"), "")
+                        .trim()
+                        .ifBlank { "media_${System.currentTimeMillis()}" }
+                    val desiredBase = "$cleanStem.${item.image.ext}"
+
+                    var publishedName = desiredBase
+                    val newUri = synchronized(filePublishLock) {
+                        val existing = runCatching {
+                            queryLibrary(context).map { it.name.lowercase() }.toSet()
+                        }.getOrDefault(emptySet())
+                        publishedName = resolveUniqueNameAgainstSet(desiredBase, existing)
+                        publishImage(context, tmpFile, targetDir, publishedName)
+                    } ?: return@runCatching
+
+                    val oldUriStr = item.uri.toString()
+                    val newUriStr = newUri.toString()
+                    deleteEntry(context, item.uri, item.displayName, item.relDir)
+
+                    val allPosts = container.db.posts().allOnce()
+                    for (post in allPosts) {
+                        if (post.filePaths.isBlank()) continue
+                        if (!post.filePaths.contains(oldUriStr) && !post.filePaths.contains(item.displayName)) continue
+                        val updatedLines = post.filePaths.split("\n").map { token ->
+                            when {
+                                token.trim() == oldUriStr -> newUriStr
+                                token.trim() == item.displayName -> publishedName
+                                else -> token
+                            }
+                        }
+                        val nextPaths = updatedLines.joinToString("\n")
+                        val nextType = if (post.type == "VIDEO") "PHOTO" else post.type
+                        container.db.posts().updateFilePathsAndType(post.postId, nextPaths, nextType)
+                    }
+
+                    val cloudDao = container.db.cloudUploads()
+                    val oldCloud = cloudDao.byLocalPath(oldUriStr)
+                    if (oldCloud != null) {
+                        val oldRemoteId = oldCloud.remoteId
+                        if (!oldRemoteId.isNullOrBlank()) {
+                            runCatching { container.storageProvider.deleteRemoteFile(oldRemoteId) }
+                        }
+                        cloudDao.deleteByLocalPath(oldUriStr)
+                        if (container.cloudSettings.snapshot().cloudEnabled) {
+                            id.rakeepsake.cloud.work.CloudUploadScheduler.enqueue(
+                                context = context,
+                                localPath = newUriStr,
+                                displayName = publishedName,
+                                mimeType = item.image.mime,
+                                sizeBytes = item.size,
+                            )
+                        }
+                    } else {
+                        id.rakeepsake.cloud.work.CloudUploadScheduler.enqueueIfAuto(
+                            context = context,
+                            uri = newUri,
+                            displayName = publishedName,
+                            mimeType = item.image.mime,
+                        )
+                    }
+                    repaired++
+                    android.util.Log.i("Storage", "Perbaiki media salah ekstensi: ${item.displayName} -> $publishedName")
+                } finally {
+                    tmpFile.delete()
+                }
+            }.onFailure { err ->
+                android.util.Log.w("Storage", "Gagal memperbaiki ${item.displayName}: ${err.message}")
+            }
+        }
+        if (repaired > 0) pruneRaKeepsakeEmptyDirs(context)
+        return repaired
     }
 
     /** Share intent kompatibel untuk file provider-free (video via MediaStore uri langsung). */

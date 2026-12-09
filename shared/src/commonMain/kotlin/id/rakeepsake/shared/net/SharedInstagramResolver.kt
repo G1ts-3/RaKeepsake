@@ -6,11 +6,13 @@ import id.rakeepsake.net.PlatformException
 import id.rakeepsake.net.PostRef
 import id.rakeepsake.net.ResolveException
 import id.rakeepsake.net.ResolvedMedia
+import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.shared.util.TextCodec
 import id.rakeepsake.shared.util.TimeUtil
 import id.rakeepsake.shared.util.XmlParser
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.datetime.Instant
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
@@ -159,20 +161,23 @@ object SharedInstagramResolver {
 
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
     const val IG_WEB_APP_ID = "936619743392459"
+    const val IG_ANDROID_APP_ID = "567067343352427"
     private const val CRAWLER_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
     private const val IG_APP_UA =
         "Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; Xiaomi/Redmi; M2010J19SG; lime; qcom; in_ID; 458229237)"
     private const val SHORTCODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 
-    // Doc ID Relay GraphQL Instagram Web terkini (dievaluasi fallback saat endpoint REST v1 mengembalikan 404).
-    private const val DOC_PROFILE_CONTENT = "29609640381972919"
-    private const val DOC_PROFILE_POSTS = "29291868417141794"
-    private const val DOC_CLIPS_PAGINATION = "28319524737722713"
+    // Doc ID Relay GraphQL Instagram Web terkini (termasuk Relay internal providedVariables yang wajib diisi).
+    private const val DOC_PROFILE_CONTENT = "29367295022924226"
+    private const val DOC_PROFILE_POSTS = "30046012218349412"
+    private const val DOC_CLIPS_PAGINATION = "29618317707853212"
     private const val DOC_STORIES_GALLERY = "30276333305287704"
-    private const val DOC_POST_ROOT = "40999294096328372"
+    private const val DOC_STORIES_STANDALONE = "39989351314045574"
+    private const val DOC_POST_ROOT = "30100713172854205"
 
     private const val ANON_COOKIE_TTL_MS = 30 * 60_000L
-    private const val REELS_TRAY_TTL_MS = 20_000L
+    private const val REELS_TRAY_TTL_MS = 40_000L
+    private const val RATE_LIMIT_COOLDOWN_MS = 180_000L
     private const val EXPIRED_RECHECK_MS = 10 * 60_000L
 
     private data class AnonBootstrap(
@@ -202,29 +207,48 @@ object SharedInstagramResolver {
         val fetchedAt: Long,
     )
 
+    private data class WebGraphTokens(
+        val fbDtsg: String,
+        val lsd: String,
+        val fetchedAt: Long,
+    )
+
     private val cacheMutex = Mutex()
+    private val trayFetchMutex = Mutex()
+    private val webTokensFetchMutex = Mutex()
     private val userIdCache = mutableMapOf<String, String>()
     private val expiredSessions = mutableMapOf<String, ExpiredSessionEntry>()
     private val authHydrationCache = mutableMapOf<String, AuthHydrationCacheEntry>()
+    private val webTokensCache = mutableMapOf<String, WebGraphTokens>()
     private var anonBootstrap: AnonBootstrap? = null
     private var trayCache: TrayCacheEntry? = null
+    @kotlin.concurrent.Volatile private var trayRateLimitUntilMs: Long = 0L
+    @kotlin.concurrent.Volatile private var reelsMediaRateLimitUntilMs: Long = 0L
+    @kotlin.concurrent.Volatile private var liveWebRateLimitUntilMs: Long = 0L
+    @kotlin.concurrent.Volatile private var feedApiRateLimitUntilMs: Long = 0L
 
     private fun canonicalSessionKey(sessionId: String): String =
         TextCodec.decodeUrlParam(sessionId.trim())
 
     suspend fun clearExpiredSessionCache(sessionCookie: String? = null) {
         val parsed = parseSession(sessionCookie)
+        trayRateLimitUntilMs = 0L
+        reelsMediaRateLimitUntilMs = 0L
+        liveWebRateLimitUntilMs = 0L
+        feedApiRateLimitUntilMs = 0L
         cacheMutex.withLock {
             anonBootstrap = null
             if (parsed == null) {
                 expiredSessions.clear()
                 authHydrationCache.clear()
+                webTokensCache.clear()
                 trayCache = null
             } else {
                 val canon = canonicalSessionKey(parsed.sessionId)
                 expiredSessions.remove(parsed.sessionId)
                 expiredSessions.remove(canon)
                 authHydrationCache.remove(canon)
+                webTokensCache.remove(canon)
                 if (trayCache != null && canonicalSessionKey(trayCache!!.sessionId) == canon) trayCache = null
             }
         }
@@ -270,6 +294,7 @@ object SharedInstagramResolver {
                 reason = reason,
             )
             authHydrationCache.remove(canon)
+            webTokensCache.remove(canon)
             if (trayCache != null && canonicalSessionKey(trayCache!!.sessionId) == canon) trayCache = null
         }
     }
@@ -280,6 +305,8 @@ object SharedInstagramResolver {
             body.contains("harap tunggu beberapa menit", ignoreCase = true) ||
             body.contains("tunggu beberapa menit", ignoreCase = true) ||
             body.contains("too many requests", ignoreCase = true) ||
+            body.contains("rate limit exceeded", ignoreCase = true) ||
+            body.contains("\"code\":1675004", ignoreCase = true) ||
             body.contains("rate_limit", ignoreCase = true) ||
             body.contains("feedback_required", ignoreCase = true) ||
             body.contains("try again later", ignoreCase = true)
@@ -408,6 +435,9 @@ object SharedInstagramResolver {
             )
         }.getOrNull()
         if (authBoot != null && classifyAuthResponse(authBoot) == AuthRejectKind.NONE) {
+            extractWebGraphTokensFromHtml(authBoot.body)?.let { toks ->
+                cacheMutex.withLock { webTokensCache[canon] = toks }
+            }
             val pairs = parseSetCookiePairs(authBoot.setCookies)
             val realCsrf = session.csrfToken.ifBlank { pairs["csrftoken"].orEmpty() }
             val extra = KtorHttp.mergeCookies(
@@ -936,15 +966,20 @@ object SharedInstagramResolver {
         put("User-Agent", if (useMobileAppUa) IG_APP_UA else KtorHttp.UA_WEB)
         put("Accept", "*/*")
         put("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8,en;q=0.7")
-        put("X-IG-App-ID", IG_WEB_APP_ID)
         put("X-ASBD-ID", "129477")
-        put("X-IG-WWW-Claim", "0")
-        put("X-Requested-With", "XMLHttpRequest")
-        put("Origin", "https://www.instagram.com")
-        put("Referer", referer)
-        put("Sec-Fetch-Dest", "empty")
-        put("Sec-Fetch-Mode", "cors")
-        put("Sec-Fetch-Site", "same-origin")
+        if (useMobileAppUa) {
+            // Header API Android (i.instagram.com): jangan kirim Origin/Sec-Fetch same-origin agar tidak ditolak 403 CSRF.
+            put("X-IG-App-ID", IG_ANDROID_APP_ID)
+        } else {
+            put("X-IG-App-ID", IG_WEB_APP_ID)
+            put("X-IG-WWW-Claim", "0")
+            put("X-Requested-With", "XMLHttpRequest")
+            put("Origin", "https://www.instagram.com")
+            put("Referer", referer)
+            put("Sec-Fetch-Dest", "empty")
+            put("Sec-Fetch-Mode", "cors")
+            put("Sec-Fetch-Site", "same-origin")
+        }
         if (session != null) {
             put("Cookie", session.cookieHeader())
             put("X-CSRFToken", session.effectiveCsrfToken())
@@ -980,7 +1015,13 @@ object SharedInstagramResolver {
         val enc = TextCodec.encodeUrlParam(handle)
         val url = "$baseUrl/api/v1/users/web_profile_info/?username=$enc"
         return try {
-            val raw = KtorHttp.getRaw(url, referer = "https://www.instagram.com/$handle/", headers = buildApiHeaders(session), followRedirects = false)
+            val isMobileApiHost = baseUrl.contains("i.instagram.com", ignoreCase = true)
+            val raw = KtorHttp.getRaw(
+                url,
+                referer = "https://www.instagram.com/$handle/",
+                headers = buildApiHeaders(session, useMobileAppUa = isMobileApiHost),
+                followRedirects = false,
+            )
             if (session != null) {
                 val rej = detectAuthRejection(raw)
                 diag("webProfReq(@$handle) ${baseUrl.substringAfter("://")} code=${raw.statusCode} rej=$rej loc=${sanitizeLoc(raw.location)} len=${raw.body.length}")
@@ -1007,6 +1048,81 @@ object SharedInstagramResolver {
         }
     }
 
+    private fun extractWebGraphTokensFromHtml(html: String): WebGraphTokens? {
+        if (html.isBlank()) return null
+        val dtsgPatterns = listOf(
+            Regex(""""DTSGInitData"\s*,\s*\[\s*\]\s*,\s*\{"token"\s*:\s*"([^"]+)""""),
+            Regex(""""DTSGInitialData"\s*,\s*\[\s*\]\s*,\s*\{"token"\s*:\s*"([^"]+)""""),
+            Regex(""""dtsg"\s*:\s*\{[^}]*"token"\s*:\s*"([^"]+)""""),
+            Regex("""name=["']fb_dtsg["']\s+value=["']([^"']+)["']"""),
+        )
+        val fbDtsg = dtsgPatterns.firstNotNullOfOrNull { it.find(html)?.groupValues?.getOrNull(1)?.trim() }
+            ?.takeIf { it.isNotBlank() }
+            .orEmpty()
+        val lsd = Regex(""""LSD"\s*,\s*\[\s*\]\s*,\s*\{"token"\s*:\s*"([^"]+)"""").find(html)?.groupValues?.getOrNull(1)?.trim()
+            ?.takeIf { it.isNotBlank() }
+            .orEmpty()
+        if (fbDtsg.isBlank() && lsd.isBlank()) return null
+        return WebGraphTokens(fbDtsg = fbDtsg, lsd = lsd, fetchedAt = TimeUtil.currentTimeMillis())
+    }
+
+    private fun computeJazoest(fbDtsg: String): String {
+        if (fbDtsg.isBlank()) return ""
+        val sum = fbDtsg.sumOf { it.code }
+        return "2$sum"
+    }
+
+    private suspend fun ensureWebGraphTokens(session: InstagramSession): WebGraphTokens? {
+        val canon = canonicalSessionKey(session.sessionId)
+        val nowFast = TimeUtil.currentTimeMillis()
+        val fast = cacheMutex.withLock {
+            webTokensCache[canon]?.takeIf { nowFast - it.fetchedAt < ANON_COOKIE_TTL_MS && it.fbDtsg.isNotBlank() }
+        }
+        if (fast != null) return fast
+
+        return webTokensFetchMutex.withLock {
+            val now = TimeUtil.currentTimeMillis()
+            val inside = cacheMutex.withLock {
+                webTokensCache[canon]?.takeIf { now - it.fetchedAt < ANON_COOKIE_TTL_MS && it.fbDtsg.isNotBlank() }
+            }
+            if (inside != null) return@withLock inside
+
+            var bestTokens: WebGraphTokens? = cacheMutex.withLock { webTokensCache[canon] }
+            for (pageUrl in listOf("https://www.instagram.com/", "https://www.instagram.com/accounts/edit/")) {
+                val raw = runCatchingNonCancel {
+                    KtorHttp.getRaw(
+                        pageUrl,
+                        referer = "https://www.instagram.com/",
+                        headers = mapOf(
+                            "User-Agent" to KtorHttp.UA_WEB,
+                            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            "Accept-Language" to "id-ID,id;q=0.9,en-US;q=0.8",
+                            "Cookie" to session.cookieHeader(),
+                        ),
+                        followRedirects = false,
+                    )
+                }.getOrNull() ?: continue
+                val rej = classifyAuthResponse(raw)
+                if (rej == AuthRejectKind.EXPIRED || rej == AuthRejectKind.CHALLENGE) {
+                    markSessionAuthRejected(session, rej)
+                    return@withLock null
+                }
+                if (raw.isSuccessful && raw.body.isNotBlank()) {
+                    val toks = extractWebGraphTokensFromHtml(raw.body)
+                    diag("webTokens($pageUrl) hasDtsg=${!toks?.fbDtsg.isNullOrBlank()} hasLsd=${!toks?.lsd.isNullOrBlank()}")
+                    if (toks != null) {
+                        bestTokens = toks
+                        if (toks.fbDtsg.isNotBlank()) break
+                    }
+                }
+            }
+            if (bestTokens != null) {
+                cacheMutex.withLock { webTokensCache[canon] = bestTokens!! }
+            }
+            bestTokens
+        }
+    }
+
     internal suspend fun queryGraphQl(
         docId: String,
         variablesJson: String,
@@ -1015,10 +1131,14 @@ object SharedInstagramResolver {
         friendlyName: String? = null,
     ): String? {
         val hydrated = if (session != null) hydrateSession(session) else null
+        val authTokens = if (hydrated != null) ensureWebGraphTokens(hydrated) else null
+        if (hydrated != null && isSessionMarkedExpired(hydrated.sessionId)) return null
         val boot = if (hydrated == null) ensureAnonBootstrap() else null
+        val lsdTok = authTokens?.lsd?.takeIf { it.isNotBlank() } ?: boot?.lsd.orEmpty()
+        val fbDtsg = authTokens?.fbDtsg.orEmpty()
         val headers = buildMap {
             putAll(buildApiHeaders(hydrated, referer = referer))
-            if (!boot?.lsd.isNullOrBlank()) put("X-FB-LSD", boot!!.lsd)
+            if (lsdTok.isNotBlank()) put("X-FB-LSD", lsdTok)
             if (!friendlyName.isNullOrBlank()) put("X-FB-Friendly-Name", friendlyName)
             if (hydrated == null && boot != null) {
                 val anonC = KtorHttp.mergeCookies(
@@ -1031,9 +1151,18 @@ object SharedInstagramResolver {
             }
         }
         val params = buildMap {
+            put("av", hydrated?.dsUserId?.takeIf { it.isNotBlank() } ?: "0")
+            put("__d", "www")
+            put("__user", "0")
+            put("__a", "1")
+            put("fb_api_caller_class", "RelayModern")
+            if (fbDtsg.isNotBlank()) {
+                put("fb_dtsg", fbDtsg)
+                put("jazoest", computeJazoest(fbDtsg))
+            }
+            if (lsdTok.isNotBlank()) put("lsd", lsdTok)
             put("variables", variablesJson)
             put("doc_id", docId)
-            if (!boot?.lsd.isNullOrBlank()) put("lsd", boot!!.lsd)
             if (!friendlyName.isNullOrBlank()) put("fb_api_req_friendly_name", friendlyName)
         }
         val body = params.entries.joinToString("&") { (k, v) ->
@@ -1041,7 +1170,7 @@ object SharedInstagramResolver {
         }
         val raw = runCatchingNonCancel {
             KtorHttp.postRaw(
-                "https://www.instagram.com/graphql/query",
+                "https://www.instagram.com/api/graphql",
                 body = body,
                 headers = headers,
                 reqContentType = io.ktor.http.ContentType.Application.FormUrlEncoded,
@@ -1057,6 +1186,7 @@ object SharedInstagramResolver {
                 return null
             }
         }
+        if (raw.body.trimStart().startsWith("<")) return null
         return raw.body.takeIf { raw.isSuccessful && it.isNotBlank() }
     }
 
@@ -1068,7 +1198,7 @@ object SharedInstagramResolver {
         if (!cachedUid.isNullOrBlank()) {
             val body = queryGraphQl(
                 docId = DOC_PROFILE_CONTENT,
-                variablesJson = """{"id":"$cachedUid","render_surface":"PROFILE"}""",
+                variablesJson = """{"enable_integrity_filters":true,"id":"$cachedUid","__relay_internal__pv__PolarisCASB976ProfileEnabledrelayprovider":false,"__relay_internal__pv__PolarisCannesGuardianExperienceEnabledrelayprovider":false,"__relay_internal__pv__PolarisDSA16EntrypointEnabledrelayprovider":false,"__relay_internal__pv__PolarisProfileInformTreatmentBannerEnabledrelayprovider":false,"__relay_internal__pv__PolarisProfileRingsGradientEnabledrelayprovider":false,"__relay_internal__pv__PolarisRepostsConsumptionEnabledrelayprovider":false,"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider":false,"__relay_internal__pv__PolarisWebSchoolsEnabledrelayprovider":false}""",
                 session = session,
                 referer = "https://www.instagram.com/$clean/",
                 friendlyName = "PolarisProfilePageContentQuery",
@@ -1080,7 +1210,7 @@ object SharedInstagramResolver {
         }
         val postsBody = queryGraphQl(
             docId = DOC_PROFILE_POSTS,
-            variablesJson = """{"data":{"count":12,"include_reel_media_seen_timestamp":true,"include_relationship_info":true,"latest_besties_reel_media":true,"latest_reel_media":true},"username":"$clean"}""",
+            variablesJson = """{"after":null,"before":null,"data":{"count":12,"include_reel_media_seen_timestamp":true,"include_relationship_info":true,"latest_besties_reel_media":true,"latest_reel_media":true},"first":null,"last":null,"username":"$clean","__relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider":false,"__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider":false,"__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider":false,"__relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider":false,"__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider":false,"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider":false,"__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider":false}""",
             session = session,
             referer = "https://www.instagram.com/$clean/",
             friendlyName = "PolarisProfilePostsQuery",
@@ -1360,32 +1490,48 @@ object SharedInstagramResolver {
     }
 
     private suspend fun fetchReelsTrayCached(session: InstagramSession): String? {
-        val now = TimeUtil.currentTimeMillis()
-        val cached = cacheMutex.withLock {
-            trayCache?.takeIf { it.sessionId == session.sessionId && now - it.fetchedAt < REELS_TRAY_TTL_MS }
+        val nowFast = TimeUtil.currentTimeMillis()
+        val fastCached = cacheMutex.withLock {
+            trayCache?.takeIf { it.sessionId == session.sessionId && nowFast - it.fetchedAt < REELS_TRAY_TTL_MS }
         }
-        if (cached != null) return cached.body
-        val raw = runCatchingNonCancel {
-            KtorHttp.getRaw(
-                "https://www.instagram.com/api/v1/feed/reels_tray/",
-                referer = "https://www.instagram.com/",
-                headers = buildApiHeaders(session),
-                followRedirects = false,
-            )
-        }.getOrNull() ?: return null
-        val rej = detectAuthRejection(raw)
-        diag("reelsTray code=${raw.statusCode} rej=$rej loc=${sanitizeLoc(raw.location)} len=${raw.body.length}")
-        if (rej != AuthRejectKind.NONE) {
-            markSessionAuthRejected(session, rej)
-            return null
-        }
-        if (raw.isSuccessful && raw.body.isNotBlank()) {
-            cacheMutex.withLock {
-                trayCache = TrayCacheEntry(session.sessionId, raw.body, TimeUtil.currentTimeMillis())
+        if (fastCached != null) return fastCached.body
+        if (nowFast < trayRateLimitUntilMs) return null
+
+        // Single-flight mutex agar pengecekan beberapa akun sekaligus tidak memicu badai 429 ke reels_tray.
+        return trayFetchMutex.withLock {
+            val now = TimeUtil.currentTimeMillis()
+            val cachedInside = cacheMutex.withLock {
+                trayCache?.takeIf { it.sessionId == session.sessionId && now - it.fetchedAt < REELS_TRAY_TTL_MS }
             }
-            return raw.body
+            if (cachedInside != null) return@withLock cachedInside.body
+            if (now < trayRateLimitUntilMs) return@withLock null
+
+            val raw = runCatchingNonCancel {
+                KtorHttp.getRaw(
+                    "https://www.instagram.com/api/v1/feed/reels_tray/",
+                    referer = "https://www.instagram.com/",
+                    headers = buildApiHeaders(session),
+                    followRedirects = false,
+                )
+            }.getOrNull() ?: return@withLock null
+            val rej = detectAuthRejection(raw)
+            diag("reelsTray code=${raw.statusCode} rej=$rej loc=${sanitizeLoc(raw.location)} len=${raw.body.length}")
+            if (rej == AuthRejectKind.RATE_LIMIT) {
+                trayRateLimitUntilMs = TimeUtil.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+                return@withLock null
+            }
+            if (rej != AuthRejectKind.NONE) {
+                markSessionAuthRejected(session, rej)
+                return@withLock null
+            }
+            if (raw.isSuccessful && raw.body.isNotBlank()) {
+                cacheMutex.withLock {
+                    trayCache = TrayCacheEntry(session.sessionId, raw.body, TimeUtil.currentTimeMillis())
+                }
+                return@withLock raw.body
+            }
+            null
         }
-        return null
     }
 
     private suspend fun fetchStoriesForUser(
@@ -1403,6 +1549,42 @@ object SharedInstagramResolver {
         ) { url, ref, headers ->
             KtorHttp.getRaw(url, referer = ref, headers = headers, followRedirects = false)
         }
+    }
+
+    private suspend fun fetchStoriesViaGraphQl(
+        cleanHandle: String,
+        reelId: String,
+        hydratedSession: InstagramSession,
+        referer: String,
+    ): List<PostRef>? {
+        for ((sDocId, sFriendly, sVars) in listOf(
+            Triple(
+                DOC_STORIES_STANDALONE,
+                "PolarisStoriesV3ReelPageStandaloneQuery",
+                """{"media_id":null,"reel_ids_arr":["$reelId"],"__relay_internal__pv__PolarisCommunityNoteStoriesLabelEnabledrelayprovider":false}""",
+            ),
+            Triple(
+                DOC_STORIES_GALLERY,
+                "PolarisStoriesV3ReelPageGalleryQuery",
+                """{"first":3,"last":2,"initial_reel_id":"$reelId","reel_ids":["$reelId"],"__relay_internal__pv__PolarisCommunityNoteStoriesLabelEnabledrelayprovider":false}""",
+            ),
+        )) {
+            val gqlBody = queryGraphQl(
+                docId = sDocId,
+                variablesJson = sVars,
+                session = hydratedSession,
+                referer = referer,
+                friendlyName = sFriendly,
+            )
+            if (!gqlBody.isNullOrBlank()) {
+                val parsedGql = parseStoryItemsJson(gqlBody, cleanHandle, reelId)
+                val gHint = if (parsedGql.isEmpty()) " snip=${gqlBody.replace("\n", " ").take(140)}" else ""
+                diag("storyGql(@$cleanHandle,$sFriendly) len=${gqlBody.length} parsed=${parsedGql.size}$gHint")
+                if (parsedGql.isNotEmpty()) return parsedGql
+            }
+            if (isSessionMarkedExpired(hydratedSession.sessionId)) return emptyList()
+        }
+        return null
     }
 
     suspend fun fetchStoriesForUserWithFetcher(
@@ -1425,11 +1607,19 @@ object SharedInstagramResolver {
             if (isSessionMarkedExpired(hydratedSession.sessionId)) return emptyList()
         }
 
-        val storyEndpoints = listOf(
-            "https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=$reelId" to false,
-            "https://www.instagram.com/api/v1/feed/user/$reelId/story/" to false,
-            "https://i.instagram.com/api/v1/feed/user/$reelId/story/" to false,
-        )
+        val preferGraphQlFirst = checkTrayFirst
+        if (preferGraphQlFirst) {
+            fetchStoriesViaGraphQl(cleanHandle, reelId, hydratedSession, referer)?.let { return it }
+            if (isSessionMarkedExpired(hydratedSession.sessionId)) return emptyList()
+        }
+
+        val storyEndpoints = buildList {
+            if (!checkTrayFirst || TimeUtil.currentTimeMillis() >= reelsMediaRateLimitUntilMs) {
+                add("https://www.instagram.com/api/v1/feed/reels_media/?reel_ids=$reelId" to false)
+            }
+            add("https://i.instagram.com/api/v1/feed/user/$reelId/story/" to true)
+            add("https://www.instagram.com/api/v1/feed/user/$reelId/story/" to false)
+        }
         for ((storyUrl, useMobUa) in storyEndpoints) {
             val raw = runCatchingNonCancel {
                 fetcher(
@@ -1440,6 +1630,9 @@ object SharedInstagramResolver {
             }.getOrNull() ?: continue
             val rej = detectAuthRejection(raw)
             if (rej != AuthRejectKind.NONE) {
+                if (rej == AuthRejectKind.RATE_LIMIT && storyUrl.contains("reels_media")) {
+                    reelsMediaRateLimitUntilMs = TimeUtil.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+                }
                 markSessionAuthRejected(hydratedSession, rej)
                 diag("story(@$cleanHandle) authRejected=$rej code=${raw.statusCode} ${storyUrl.substringBefore('?').substringAfter(".com")}")
                 if (rej == AuthRejectKind.EXPIRED || rej == AuthRejectKind.CHALLENGE) {
@@ -1452,22 +1645,18 @@ object SharedInstagramResolver {
             } else {
                 emptyList()
             }
-            diag("story(@$cleanHandle) ${storyUrl.substringBefore('?').substringAfter(".com")} -> code=${raw.statusCode} parsed=${parsed.size}")
+            val extraHint = if (raw.isSuccessful && parsed.isEmpty()) {
+                val obj = runCatching { json.parseToJsonElement(raw.body) as? JsonObject }.getOrNull()
+                val rootKeys = obj?.keys?.joinToString(",").orEmpty()
+                val msg = obj?.str("message").orEmpty().take(50)
+                " len=${raw.body.length} keys=[$rootKeys] msg=$msg"
+            } else ""
+            diag("story(@$cleanHandle) ${storyUrl.substringBefore('?').substringAfter(".com")} -> code=${raw.statusCode} parsed=${parsed.size}$extraHint")
             if (parsed.isNotEmpty()) return parsed
         }
 
-        // GraphQL fallback Story Instagram Web terkini
-        val gqlBody = queryGraphQl(
-            docId = DOC_STORIES_GALLERY,
-            variablesJson = """{"reel_ids_arr":["$reelId"]}""",
-            session = hydratedSession,
-            referer = referer,
-            friendlyName = "PolarisStoriesV3ReelPageGalleryQuery",
-        )
-        if (!gqlBody.isNullOrBlank()) {
-            val parsedGql = parseStoryItemsJson(gqlBody, cleanHandle, reelId)
-            diag("storyGql(@$cleanHandle) len=${gqlBody.length} parsed=${parsedGql.size}")
-            if (parsedGql.isNotEmpty()) return parsedGql
+        if (!preferGraphQlFirst) {
+            fetchStoriesViaGraphQl(cleanHandle, reelId, hydratedSession, referer)?.let { return it }
         }
         if (isSessionMarkedExpired(hydratedSession.sessionId)) return emptyList()
 
@@ -1528,31 +1717,16 @@ object SharedInstagramResolver {
             }
         }
 
-        // 2. Jalur terautentikasi (post akun privat, Reels, & Story)
+        // 2. Jalur terautentikasi (post terbaru, carousel, Reels, akun privat, & Story)
+        // Jangan lewati jalur terautentikasi hanya karena /embed/ mengembalikan item grid lama!
         val activeSession = if (session != null && !isSessionMarkedExpired(sessionCookie)) {
             hydrateSession(session)
         } else null
 
-        if (activeSession != null && (collected.isEmpty() || userId.isNullOrBlank())) {
-            val gqlProfile = fetchProfileViaGraphQl(clean, activeSession)
-            diag("gqlProfile(@$clean) uid=${gqlProfile?.userId} posts=${gqlProfile?.timelinePosts?.size ?: 0}")
-            if (gqlProfile != null) {
-                if (!gqlProfile.userId.isNullOrBlank()) userId = gqlProfile.userId
-                for (p in gqlProfile.timelinePosts) {
-                    if (!collected.containsKey(p.id)) collected[p.id] = p
-                }
-            }
-            if ((collected.isEmpty() || userId.isNullOrBlank()) && !isSessionMarkedExpired(sessionCookie)) {
-                for (base in listOf("https://www.instagram.com", "https://i.instagram.com")) {
-                    val prof = fetchWebProfileInfo(clean, base, activeSession)
-                    diag("webProfile(@$clean) ${base.substringAfter("://")} uid=${prof.userId} priv=${prof.isPrivate} posts=${prof.timelinePosts.size} loginReq=${prof.loginRequired}")
-                    if (!prof.userId.isNullOrBlank()) userId = prof.userId
-                    for (p in prof.timelinePosts) {
-                        if (!collected.containsKey(p.id)) collected[p.id] = p
-                    }
-                    if (collected.isNotEmpty() && !userId.isNullOrBlank()) break
-                    if (isSessionMarkedExpired(sessionCookie)) break
-                }
+        fun mergePost(ref: PostRef) {
+            val existing = collected[ref.id]
+            if (existing == null || (ref.mediaUrls.isNotEmpty() && (existing.mediaUrls.isEmpty() || ref.createdAt >= existing.createdAt))) {
+                collected[ref.id] = ref
             }
         }
 
@@ -1560,11 +1734,22 @@ object SharedInstagramResolver {
         diag("fetchRecentMedia(@$clean) resolvedUid=$userId preFeedCollected=${collected.size}")
 
         if (activeSession != null && !isSessionMarkedExpired(sessionCookie)) {
-            if (!userId.isNullOrBlank() && collected.isEmpty()) {
+            var authFeedCount = 0
+            // 2a. Jalur GraphQL terautentikasi (paling andal di Web saat ini -> timeline + Reels).
+            val gqlProfile = fetchProfileViaGraphQl(clean, activeSession)
+            diag("gqlProfile(@$clean) uid=${gqlProfile?.userId} posts=${gqlProfile?.timelinePosts?.size ?: 0}")
+            if (gqlProfile != null) {
+                if (!gqlProfile.userId.isNullOrBlank()) userId = gqlProfile.userId
+                for (p in gqlProfile.timelinePosts) mergePost(p)
+                authFeedCount += gqlProfile.timelinePosts.size
+            }
+
+            // 2b. Fallback ke REST userFeed hanya jika GraphQL gagal / kosong.
+            if (authFeedCount == 0 && !userId.isNullOrBlank() && TimeUtil.currentTimeMillis() >= feedApiRateLimitUntilMs && !isSessionMarkedExpired(sessionCookie)) {
                 val countParam = limit.coerceIn(5, 25)
                 for ((feedUrl, mobUa) in listOf(
-                    "https://i.instagram.com/api/v1/feed/user/$userId/?count=$countParam" to false,
                     "https://www.instagram.com/api/v1/feed/user/$userId/?count=$countParam" to false,
+                    "https://i.instagram.com/api/v1/feed/user/$userId/?count=$countParam" to true,
                 )) {
                     var gotFeedItems = false
                     runCatchingNonCancel {
@@ -1576,14 +1761,16 @@ object SharedInstagramResolver {
                         )
                         val rej = detectAuthRejection(raw)
                         if (rej != AuthRejectKind.NONE) {
+                            if (rej == AuthRejectKind.RATE_LIMIT) {
+                                feedApiRateLimitUntilMs = TimeUtil.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+                            }
                             markSessionAuthRejected(activeSession, rej)
                             diag("userFeed(@$clean) mob=$mobUa code=${raw.statusCode} rej=$rej")
                         } else if (raw.isSuccessful && raw.body.isNotBlank()) {
                             val items = parseFeedItemsJson(raw.body, clean)
                             diag("userFeed(@$clean) mob=$mobUa code=${raw.statusCode} items=${items.size}")
-                            for (item in items) {
-                                if (!collected.containsKey(item.id)) collected[item.id] = item
-                            }
+                            for (item in items) mergePost(item)
+                            authFeedCount += items.size
                             gotFeedItems = items.isNotEmpty()
                         } else {
                             diag("userFeed(@$clean) mob=$mobUa code=${raw.statusCode} bodyLen=${raw.body.length}")
@@ -1591,30 +1778,37 @@ object SharedInstagramResolver {
                     }
                     if (gotFeedItems || isSessionMarkedExpired(sessionCookie)) break
                 }
+            }
 
-                if (!isSessionMarkedExpired(sessionCookie) && collected.isEmpty()) {
-                    val gqlClips = queryGraphQl(
-                        docId = DOC_CLIPS_PAGINATION,
-                        variablesJson = """{"data":{"include_feed_video":true,"page_size":12,"target_user_id":"$userId"}}""",
-                        session = activeSession,
-                        referer = "https://www.instagram.com/$clean/reels/",
-                        friendlyName = "PolarisClipsTabRootPaginationQuery",
-                    )
-                    if (!gqlClips.isNullOrBlank()) {
-                        val clips = parseFeedItemsJson(gqlClips, clean)
-                        diag("clipsGql(@$clean) bodyLen=${gqlClips.length} items=${clips.size}")
-                        for (clip in clips) {
-                            if (!collected.containsKey(clip.id)) collected[clip.id] = clip
-                        }
-                    }
+            if (authFeedCount == 0 && !isSessionMarkedExpired(sessionCookie)) {
+                for (base in listOf("https://www.instagram.com", "https://i.instagram.com")) {
+                    val prof = fetchWebProfileInfo(clean, base, activeSession)
+                    diag("webProfile(@$clean) ${base.substringAfter("://")} uid=${prof.userId} priv=${prof.isPrivate} posts=${prof.timelinePosts.size} loginReq=${prof.loginRequired}")
+                    if (!prof.userId.isNullOrBlank()) userId = prof.userId
+                    for (p in prof.timelinePosts) mergePost(p)
+                    authFeedCount += prof.timelinePosts.size
+                    if (authFeedCount > 0 || isSessionMarkedExpired(sessionCookie)) break
+                }
+            }
+
+            if (!userId.isNullOrBlank() && authFeedCount == 0 && !isSessionMarkedExpired(sessionCookie)) {
+                val gqlClips = queryGraphQl(
+                    docId = DOC_CLIPS_PAGINATION,
+                    variablesJson = """{"after":null,"before":null,"data":{"include_feed_video":true,"page_size":12,"target_user_id":"$userId"},"first":null,"last":null,"__relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider":false,"__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider":false,"__relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider":false,"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider":false,"__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider":false}""",
+                    session = activeSession,
+                    referer = "https://www.instagram.com/$clean/reels/",
+                    friendlyName = "PolarisClipsTabRootPaginationQuery",
+                )
+                if (!gqlClips.isNullOrBlank()) {
+                    val clips = parseFeedItemsJson(gqlClips, clean)
+                    diag("clipsGql(@$clean) bodyLen=${gqlClips.length} items=${clips.size}")
+                    for (clip in clips) mergePost(clip)
                 }
             }
 
             if (!userId.isNullOrBlank() && !isSessionMarkedExpired(sessionCookie)) {
                 val stories = fetchStoriesForUser(clean, userId, activeSession, "https://www.instagram.com/stories/$clean/")
-                for (st in stories) {
-                    if (!collected.containsKey(st.id)) collected[st.id] = st
-                }
+                for (st in stories) mergePost(st)
             }
         }
 
@@ -1637,31 +1831,41 @@ object SharedInstagramResolver {
             }
             if (isSessionMarkedExpired(sessionCookie)) return LiveStatus(false)
 
-            var webInfoSucceeded = false
+            var explicitOfflineBroadcast = false
             var webInfoAuthBlocked = false
-            runCatchingNonCancel {
-                val raw = KtorHttp.getRaw(
-                    "https://www.instagram.com/api/v1/live/web_info/?target_user_id=$userId",
-                    referer = "https://www.instagram.com/$clean/live/",
-                    headers = buildApiHeaders(activeSession),
-                    followRedirects = false,
-                )
-                val rej = detectAuthRejection(raw)
-                if (rej != AuthRejectKind.NONE) {
-                    markSessionAuthRejected(activeSession, rej)
-                    webInfoAuthBlocked = true
-                } else if (raw.statusCode == 401 || raw.statusCode == 403 || raw.statusCode in 300..399) {
-                    webInfoAuthBlocked = true
-                } else if (raw.isSuccessful) {
-                    val root = json.parseToJsonElement(raw.body) as? JsonObject
-                    if (root != null) {
-                        webInfoSucceeded = true
-                        val broadcastObj = (root["broadcast"] as? JsonObject) ?: root
-                        parseBroadcastObject(broadcastObj, clean)?.let { if (it.live) return it }
+            if (TimeUtil.currentTimeMillis() >= liveWebRateLimitUntilMs) {
+                runCatchingNonCancel {
+                    val raw = KtorHttp.getRaw(
+                        "https://www.instagram.com/api/v1/live/web_info/?target_user_id=$userId",
+                        referer = "https://www.instagram.com/$clean/live/",
+                        headers = buildApiHeaders(activeSession),
+                        followRedirects = false,
+                    )
+                    val rej = detectAuthRejection(raw)
+                    if (rej != AuthRejectKind.NONE) {
+                        if (rej == AuthRejectKind.RATE_LIMIT) {
+                            liveWebRateLimitUntilMs = TimeUtil.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+                        }
+                        markSessionAuthRejected(activeSession, rej)
+                        if (rej == AuthRejectKind.EXPIRED || rej == AuthRejectKind.CHALLENGE) {
+                            webInfoAuthBlocked = true
+                        }
+                    } else if (raw.statusCode == 401 || raw.statusCode == 403 || raw.statusCode in 300..399) {
+                        // Biarkan jatuh ke i.instagram.com mobile API
+                    } else if (raw.isSuccessful) {
+                        val root = json.parseToJsonElement(raw.body) as? JsonObject
+                        if (root != null) {
+                            val broadcastObj = (root["broadcast"] as? JsonObject) ?: root
+                            parseBroadcastObject(broadcastObj, clean)?.let { if (it.live) return it }
+                            val bStatus = broadcastObj.str("broadcast_status").lowercase()
+                            if (bStatus in setOf("stopped", "interrupted", "hard_stop", "post_live")) {
+                                explicitOfflineBroadcast = true
+                            }
+                        }
                     }
                 }
             }
-            if (webInfoSucceeded || webInfoAuthBlocked || isSessionMarkedExpired(sessionCookie)) {
+            if (explicitOfflineBroadcast || webInfoAuthBlocked || isSessionMarkedExpired(sessionCookie)) {
                 return LiveStatus(false)
             }
 
@@ -1672,19 +1876,27 @@ object SharedInstagramResolver {
                     headers = buildApiHeaders(activeSession, useMobileAppUa = true),
                     followRedirects = false,
                 )
-                if (raw.isSuccessful) {
+                val rej = detectAuthRejection(raw)
+                if (rej != AuthRejectKind.NONE) {
+                    markSessionAuthRejected(activeSession, rej)
+                } else if (raw.isSuccessful) {
                     val userObj = (json.parseToJsonElement(raw.body) as? JsonObject)?.get("user") as? JsonObject
                     val broadcastId = userObj?.str("live_broadcast_id")?.takeIf { it.isNotBlank() && it != "0" }
                     if (!broadcastId.isNullOrBlank()) {
-                        val bRaw = KtorHttp.getRaw(
-                            "https://www.instagram.com/api/v1/live/$broadcastId/info/",
-                            referer = "https://www.instagram.com/$clean/live/",
-                            headers = buildApiHeaders(activeSession),
-                            followRedirects = false,
-                        )
-                        if (bRaw.isSuccessful) {
-                            val bObj = json.parseToJsonElement(bRaw.body) as? JsonObject
-                            parseBroadcastObject(bObj, clean)?.let { if (it.live) return it }
+                        for ((liveInfoUrl, mobUa) in listOf(
+                            "https://i.instagram.com/api/v1/live/$broadcastId/info/" to true,
+                            "https://www.instagram.com/api/v1/live/$broadcastId/info/" to false,
+                        )) {
+                            val bRaw = KtorHttp.getRaw(
+                                liveInfoUrl,
+                                referer = "https://www.instagram.com/$clean/live/",
+                                headers = buildApiHeaders(activeSession, useMobileAppUa = mobUa),
+                                followRedirects = false,
+                            )
+                            if (bRaw.isSuccessful) {
+                                val bObj = json.parseToJsonElement(bRaw.body) as? JsonObject
+                                parseBroadcastObject(bObj, clean)?.let { if (it.live) return it }
+                            }
                         }
                     }
                 }
@@ -1765,7 +1977,7 @@ object SharedInstagramResolver {
             if (!isSessionMarkedExpired(sessionCookie)) {
                 val gqlBody = queryGraphQl(
                     docId = DOC_POST_ROOT,
-                    variablesJson = """{"shortcode":"$shortcode"}""",
+                    variablesJson = """{"shortcode":"$shortcode","fetch_tagged_user_count":null,"include_longform_landscape_cover":false,"__relay_internal__pv__PolarisAdDebugToolEnabledrelayprovider":false,"__relay_internal__pv__PolarisDSA16EntrypointEnabledrelayprovider":false,"__relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider":false,"__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider":false,"__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider":false,"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider":false,"__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider":false}""",
                     session = activeSession,
                     referer = url,
                     friendlyName = "PolarisPostRootQuery",
@@ -2042,7 +2254,7 @@ object SharedInstagramResolver {
         val keyId = if (isStory) "story_${pk.ifBlank { code }}" else code.ifBlank { pk }
         if (keyId.isBlank()) return null
 
-        return PostRef(keyId, caption, createdAtMs, isStory, !hasVideo, urls.distinct())
+        return PostRef(keyId, caption, createdAtMs, isStory, !hasVideo, MediaUrlUtil.dedupeMediaUrls(urls))
     }
 
     private fun parseGraphTimelineEdges(edgeObj: JsonObject?, expectedHandle: String): List<PostRef> {
@@ -2242,9 +2454,11 @@ object SharedInstagramResolver {
             .ifBlank { broadcast.str("dash_playback_url") }
             .ifBlank { broadcast.str("hls_playback_url") }
             .ifBlank { broadcast.str("cobroadcast_playback_url") }
+            .ifBlank { broadcast.str("dash_manifest") }
             .replace("\\u0026", "&")
             .replace("\\/", "/")
-        val streamUrl = XmlParser.decodeXmlEntities(rawStreamUrl).takeIf { it.startsWith("http", ignoreCase = true) }
+        val decodedStream = XmlParser.decodeXmlEntities(rawStreamUrl).trim()
+        val streamUrl = decodedStream.takeIf { it.startsWith("http", ignoreCase = true) || it.startsWith("<") }
 
         val statusRaw = broadcast.str("broadcast_status").lowercase()
         val isStopped = statusRaw in setOf("stopped", "interrupted", "hard_stop", "post_live")
@@ -2285,7 +2499,11 @@ object SharedInstagramResolver {
         val mpdEl = XmlParser.parse(xmlText)
             ?: throw IllegalArgumentException("Manifest MPEG-DASH tidak valid")
         val isDynamic = mpdEl.attr("type").equals("dynamic", ignoreCase = true)
-        val mpdBaseUrl = mpdEl.directChildText("BaseURL")?.let { TextCodec.resolveUri(manifestUrl, it) } ?: manifestUrl
+        val availabilityStartMs = mpdEl.attr("availabilityStartTime").takeIf { it.isNotBlank() }?.let { raw ->
+            runCatching { Instant.parse(raw.trim()).toEpochMilliseconds() }.getOrNull()
+        }
+        val safeManifestBase = if (manifestUrl.trimStart().startsWith("<")) "https://www.instagram.com/" else manifestUrl
+        val mpdBaseUrl = mpdEl.directChildText("BaseURL")?.let { TextCodec.resolveUri(safeManifestBase, it) } ?: safeManifestBase
 
         val period = mpdEl.firstDirectChild("Period") ?: return DashManifestPlan(isDynamic, null, null)
         val periodBaseUrl = period.directChildText("BaseURL")?.let { TextCodec.resolveUri(mpdBaseUrl, it) } ?: mpdBaseUrl
@@ -2315,10 +2533,17 @@ object SharedInstagramResolver {
 
                 val trackSegs: DashTrackSegments = (
                     if (repTemplate != null) {
-                        buildSegmentsFromTemplate(repTemplate, repId, bandwidth, repBaseUrl)
+                        buildSegmentsFromTemplate(
+                            templateEl = repTemplate,
+                            repId = repId,
+                            bandwidth = bandwidth,
+                            baseUrl = repBaseUrl,
+                            isDynamic = isDynamic,
+                            availabilityStartMs = availabilityStartMs,
+                        )
                     } else if (repSegList != null) {
                         buildSegmentsFromList(repSegList, repBaseUrl)
-                    } else if (repBaseUrl != manifestUrl && !repBaseUrl.endsWith(".mpd", ignoreCase = true)) {
+                    } else if (repBaseUrl != safeManifestBase && !repBaseUrl.endsWith(".mpd", ignoreCase = true)) {
                         DashTrackSegments(null, listOf(DashSegmentRef(repBaseUrl.substringBefore('?'), repBaseUrl)))
                     } else null
                     ) ?: continue
@@ -2362,10 +2587,14 @@ object SharedInstagramResolver {
         repId: String,
         bandwidth: Long,
         baseUrl: String,
+        isDynamic: Boolean = false,
+        availabilityStartMs: Long? = null,
     ): DashTrackSegments {
         val initRaw = templateEl.attr("initialization")
         val mediaRaw = templateEl.attr("media")
         val startNumber = templateEl.attr("startNumber").toLongOrNull() ?: 1L
+        val timescale = templateEl.attr("timescale").toLongOrNull()?.takeIf { it > 0L } ?: 1L
+        val duration = templateEl.attr("duration").toLongOrNull()?.takeIf { it > 0L } ?: 0L
         val initUrl = if (initRaw.isNotBlank()) {
             TextCodec.resolveUri(baseUrl, substituteTemplateVars(initRaw, repId, bandwidth, 0L, startNumber))
         } else null
@@ -2392,9 +2621,23 @@ object SharedInstagramResolver {
                 }
             }
         } else {
-            val segRel = substituteTemplateVars(mediaRaw, repId, bandwidth, 0L, startNumber)
-            val fullUrl = TextCodec.resolveUri(baseUrl, segRel)
-            segs.add(DashSegmentRef(fullUrl.substringBefore('?'), fullUrl))
+            val segDurMs = if (duration > 0L) (duration * 1000L) / timescale else 0L
+            val numbers = if (isDynamic && segDurMs > 0L && availabilityStartMs != null) {
+                val nowMs = TimeUtil.currentTimeMillis()
+                val elapsedMs = (nowMs - availabilityStartMs).coerceAtLeast(0L)
+                val liveIdx = startNumber + (elapsedMs / segDurMs)
+                val firstIdx = (liveIdx - 3L).coerceAtLeast(startNumber)
+                (firstIdx..liveIdx).toList()
+            } else if (isDynamic) {
+                (startNumber..(startNumber + 3L)).toList()
+            } else {
+                listOf(startNumber)
+            }
+            for (num in numbers) {
+                val segRel = substituteTemplateVars(mediaRaw, repId, bandwidth, 0L, num)
+                val fullUrl = TextCodec.resolveUri(baseUrl, segRel)
+                segs.add(DashSegmentRef(fullUrl.substringBefore('?'), fullUrl))
+            }
         }
         return DashTrackSegments(initUrl, segs)
     }

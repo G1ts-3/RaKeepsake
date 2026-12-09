@@ -15,6 +15,7 @@ import id.rakeepsake.net.InstagramResolver
 import id.rakeepsake.net.ResolveException
 import id.rakeepsake.net.TiktokResolver
 import id.rakeepsake.net.TwitterResolver
+import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.util.Storage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -138,17 +139,45 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             Regex("/video/\\d{10,}").containsMatchIn(url) ||
                 Regex("/photo/\\d{10,}").containsMatchIn(url) ||
                 Regex("/story/\\d{10,}").containsMatchIn(url) ||
-                url.contains("vm.tiktok.com") || url.contains("vt.tiktok.com") ||
-                url.contains("/t/") || postId.startsWith("manual_")
+                url.contains("vm.tiktok.com", ignoreCase = true) ||
+                url.contains("vt.tiktok.com", ignoreCase = true) ||
+                url.contains("lite.tiktok.com", ignoreCase = true) ||
+                url.contains("tiktok.app", ignoreCase = true) ||
+                url.contains("/t/") ||
+                postId.startsWith("manual_") ||
+                TiktokResolver.isTiktokUrl(url) && !url.contains("tiktokcdn", ignoreCase = true)
             )
         val isPageLink = isTwitterPageLink || isInstagramPageLink || isTiktokPageLink || postId.startsWith("manual_")
 
-        val sourceUrl = inputData.getString(KEY_SOURCE_URL)?.trim().orEmpty().ifBlank {
-            if (isPageLink) url else ""
-        }
+        var sourceUrl = MediaUrlUtil.canonicalizePostUrl(
+            inputData.getString(KEY_SOURCE_URL)?.trim().orEmpty().ifBlank {
+                if (isPageLink) url else ""
+            },
+        )
 
         val existing = db.posts().byPostId(postId)
-        if (existing?.status == "DONE" || existing?.status == "DELETED") {
+        if (existing?.status == "DELETED") {
+            DownloadProgressHolder.finish(postId)
+            return@withContext Result.success()
+        }
+        if (existing?.status == "DONE" && DownloadDeduplicator.hasAnyExistingMediaFile(applicationContext, existing.filePaths)) {
+            DownloadProgressHolder.finish(postId)
+            return@withContext Result.success()
+        }
+        val preConflict = DownloadDeduplicator.findConflictingDoneOrActive(
+            context = applicationContext,
+            db = db,
+            excludePostId = postId,
+            canonicalKey = MediaUrlUtil.extractCanonicalPostKey(sourceUrl, platform),
+            candidateUrls = listOf(sourceUrl),
+        )
+        if (preConflict != null) {
+            android.util.Log.i(LOG_TAG, "Lewati duplikat awal $postId -> sudah ada ${preConflict.postId} (${preConflict.status})")
+            if (postId.startsWith("manual_") && existing != null) {
+                db.posts().deleteByPostId(postId)
+            } else if (preConflict.status == "DONE") {
+                db.posts().updateResult(postId, "DONE", null, preConflict.filePaths, preConflict.downloadedAt)
+            }
             DownloadProgressHolder.finish(postId)
             return@withContext Result.success()
         }
@@ -210,19 +239,62 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 DownloadProgressHolder.finish(postId)
                 Notifier.downloadFailed(applicationContext, author, e.message ?: "resolve gagal")
                 return@withContext Result.failure()
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                val errMsg = e.message ?: e.javaClass.simpleName
+                android.util.Log.w(LOG_TAG, "resolve error non-ResolveException utk $postId: $errMsg")
+                if (runAttemptCount < 1 && (e is java.io.IOException || errMsg.contains("timeout", true))) {
+                    db.posts().setStatus(postId, "QUEUED")
+                    DownloadProgressHolder.finish(postId)
+                    return@withContext Result.retry()
+                }
+                db.posts().updateResult(postId, "FAILED", errMsg, "", System.currentTimeMillis())
+                DownloadProgressHolder.finish(postId)
+                Notifier.downloadFailed(applicationContext, author, errMsg)
+                return@withContext Result.failure()
             }
             author = resolved.author.ifBlank { author }
             caption = resolved.caption
             audioUrl = resolved.audioUrl
             mediaCookies = resolved.mediaCookies
-            url = resolved.mediaUrls.joinToString("\n")
-            if (resolved.extension == "jpg") {
-                type = "PHOTO"; ext = "jpg"
-            } else if (resolved.via.startsWith("story")) {
-                type = "STORY"; ext = resolved.extension
-            } else {
-                type = "VIDEO"; ext = resolved.extension
+            val dedupedUrls = MediaUrlUtil.dedupeMediaUrls(resolved.mediaUrls)
+            url = dedupedUrls.joinToString("\n")
+            val resolvedIsStory = resolved.via.startsWith("story", ignoreCase = true) ||
+                sourceUrl.contains("/story/", ignoreCase = true) ||
+                sourceUrl.contains("/stories/", ignoreCase = true)
+            val resolvedExt = resolved.extension.lowercase().ifBlank { "mp4" }
+            val resolvedIsImage = Storage.isImageExtension(resolvedExt)
+            type = when {
+                resolvedIsStory -> "STORY"
+                resolvedIsImage -> "PHOTO"
+                else -> "VIDEO"
             }
+            ext = resolvedExt
+            val resolvedStoryFlag = type == "STORY" ||
+                resolved.via.startsWith("story", ignoreCase = true) ||
+                sourceUrl.contains("/story/", ignoreCase = true) ||
+                sourceUrl.contains("/stories/", ignoreCase = true)
+            val canonPageUrl = DownloadDeduplicator.buildCanonicalPageUrl(platform, author, resolved.postId, resolvedStoryFlag)
+            sourceUrl = canonPageUrl.ifBlank { sourceUrl }
+
+            val postResolveConflict = DownloadDeduplicator.findConflictingDoneOrActive(
+                context = applicationContext,
+                db = db,
+                excludePostId = postId,
+                canonicalKey = DownloadDeduplicator.canonicalKeyForResolved(platform, resolved.postId, resolvedStoryFlag),
+                candidateUrls = listOf(sourceUrl, canonPageUrl),
+            )
+            if (postResolveConflict != null) {
+                android.util.Log.i(LOG_TAG, "Duplikat pasca-resolve $postId -> sudah ada ${postResolveConflict.postId} (${postResolveConflict.status})")
+                if (postId.startsWith("manual_")) {
+                    db.posts().deleteByPostId(postId)
+                } else if (postResolveConflict.status == "DONE") {
+                    db.posts().updateResult(postId, "DONE", null, postResolveConflict.filePaths, postResolveConflict.downloadedAt)
+                }
+                DownloadProgressHolder.finish(postId)
+                return@withContext Result.success()
+            }
+
             db.posts().updateResolvedMeta(
                 postId = postId,
                 accountId = accountId,
@@ -239,6 +311,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             sourceUrl.contains("/story/", ignoreCase = true) ||
             sourceUrl.contains("/stories/", ignoreCase = true)
 
+        val publishedSoFar = mutableListOf<PublishedMediaItem>()
         try {
             val res = executeMediaDownload(
                 platform = platform,
@@ -247,12 +320,13 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 audioSrc = audioUrl,
                 author = author,
                 isStory = isStory,
-                isPhotoMedia = (type == "PHOTO" || ext == "jpg"),
+                isPhotoMedia = (type == "PHOTO" || Storage.isImageExtension(ext)),
                 ext = ext,
                 timestamp = timestamp,
                 downloadAudioAlso = downloadAudioAlso && !isTwitter,
                 cookie = cookie,
                 mediaCookies = mediaCookies,
+                publishedTracker = publishedSoFar,
             )
             db.posts().updateResult(postId, "DONE", null, res.joinedPaths, System.currentTimeMillis())
             enqueuePublishedForCloud(res.publishedItems)
@@ -260,6 +334,12 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             Notifier.downloadDone(applicationContext, author, caption)
             Result.success()
         } catch (e: Exception) {
+            if (publishedSoFar.isNotEmpty()) {
+                // Bersihkan berkas setengah terbit sebelum mencoba fallback agar tidak menggandakan "(1) / Versi 2".
+                val stalePaths = publishedSoFar.joinToString("\n") { it.uri.toString() }
+                runCatching { Storage.deletePostMediaFiles(applicationContext, stalePaths) }
+                publishedSoFar.clear()
+            }
             // Fallback: resolusi ulang via resolver asli jika URL CDN 403/kadaluarsa
             val fallbackUrl = sourceUrl.ifBlank {
                 val rawTwId = if (postId.startsWith("tw_${author}_")) postId.removePrefix("tw_${author}_") else ""
@@ -296,7 +376,12 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                     }
                     if (resolved.mediaUrls.isNotEmpty()) {
                         val nextAuthor = resolved.author.ifBlank { author }
-                        val nextType = if (resolved.extension == "jpg") "PHOTO" else if (isStory) "STORY" else "VIDEO"
+                        val nextExt = resolved.extension.lowercase().ifBlank { "mp4" }
+                        val nextType = when {
+                            isStory || resolved.via.startsWith("story", ignoreCase = true) -> "STORY"
+                            Storage.isImageExtension(nextExt) -> "PHOTO"
+                            else -> "VIDEO"
+                        }
                         db.posts().updateResolvedMeta(
                             postId = postId,
                             accountId = accountId,
@@ -312,12 +397,13 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                             audioSrc = resolved.audioUrl ?: audioUrl,
                             author = nextAuthor,
                             isStory = isStory,
-                            isPhotoMedia = (nextType == "PHOTO" || resolved.extension == "jpg"),
-                            ext = resolved.extension,
+                            isPhotoMedia = (nextType == "PHOTO" || Storage.isImageExtension(nextExt)),
+                            ext = nextExt,
                             timestamp = timestamp,
                             downloadAudioAlso = downloadAudioAlso && !isTwitter,
                             cookie = cookie,
                             mediaCookies = resolved.mediaCookies ?: mediaCookies,
+                            publishedTracker = publishedSoFar,
                         )
                         db.posts().updateResult(postId, "DONE", null, res.joinedPaths, System.currentTimeMillis())
                         enqueuePublishedForCloud(res.publishedItems)
@@ -374,6 +460,11 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         }
     }
 
+    private data class DownloadedPayload(
+        val file: File,
+        val contentType: String? = null,
+    )
+
     private fun isImageMediaUrl(url: String, defaultIsPhoto: Boolean): Boolean {
         val lower = url.substringBefore('?').lowercase()
         val query = url.substringAfter('?', "").lowercase()
@@ -381,8 +472,9 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             lower.endsWith(".mp4") || lower.endsWith(".mov") || lower.endsWith(".webm") ||
                 url.contains("video.twimg.com", ignoreCase = true) -> false
             lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") ||
-                lower.endsWith(".webp") || query.contains("format=jpg") ||
-                query.contains("format=png") || query.contains("format=webp") ||
+                lower.endsWith(".webp") || lower.endsWith(".heic") || lower.endsWith(".avif") ||
+                query.contains("format=jpg") || query.contains("format=png") || query.contains("format=webp") ||
+                query.contains("dst-jpg") || query.contains("dst-webp") || query.contains("dst-png") ||
                 url.contains("pbs.twimg.com/media/", ignoreCase = true) -> true
             else -> defaultIsPhoto
         }
@@ -392,10 +484,53 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         val path = url.substringBefore('?').lowercase()
         val query = url.substringAfter('?', "").lowercase()
         return when {
-            path.endsWith(".png") || query.contains("format=png") -> "png"
-            path.endsWith(".webp") || query.contains("format=webp") -> "webp"
+            query.contains("dst-jpg") || path.endsWith(".jpg") || path.endsWith(".jpeg") -> "jpg"
+            path.endsWith(".png") || query.contains("format=png") || query.contains("dst-png") -> "png"
+            path.endsWith(".webp") || query.contains("format=webp") || query.contains("dst-webp") -> "webp"
+            path.endsWith(".heic") -> "heic"
             else -> "jpg"
         }
+    }
+
+    private fun detectMediaTypeFromPayload(
+        payload: DownloadedPayload,
+        url: String,
+        defaultIsPhoto: Boolean,
+        defaultExt: String,
+    ): Pair<Boolean, String> {
+        when (val sniffed = Storage.inspectMediaFile(payload.file)) {
+            is Storage.SniffedMedia.Invalid -> {
+                payload.file.delete()
+                throw java.io.IOException(sniffed.reason)
+            }
+            is Storage.SniffedMedia.Image -> return true to sniffed.ext
+            is Storage.SniffedMedia.Video -> return false to sniffed.ext
+            is Storage.SniffedMedia.Audio -> { /* lanjut cek Content-Type / hint */ }
+            null -> {}
+        }
+        val ct = payload.contentType.orEmpty().substringBefore(';').trim().lowercase()
+        if (ct.startsWith("image/")) {
+            val mimeExt = when (ct) {
+                "image/png" -> "png"
+                "image/webp" -> "webp"
+                "image/heic", "image/heif" -> "heic"
+                "image/avif" -> "avif"
+                "image/gif" -> "gif"
+                else -> "jpg"
+            }
+            return true to mimeExt
+        }
+        if (ct.startsWith("video/")) {
+            val vidExt = defaultExt.takeIf { it.isNotBlank() && !Storage.isImageExtension(it) } ?: "mp4"
+            return false to vidExt
+        }
+        val urlIsPhoto = isImageMediaUrl(url, defaultIsPhoto)
+        val urlExt = if (urlIsPhoto) {
+            inferImageExtension(url)
+        } else {
+            defaultExt.takeIf { it.isNotBlank() && !Storage.isImageExtension(it) } ?: "mp4"
+        }
+        return urlIsPhoto to urlExt
     }
 
     private fun executeMediaDownload(
@@ -411,14 +546,15 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         downloadAudioAlso: Boolean,
         cookie: String?,
         mediaCookies: String?,
+        publishedTracker: MutableList<PublishedMediaItem>? = null,
     ): DownloadOutcome {
         val tmpDir = File(applicationContext.getExternalFilesDir(null), "tmp").apply { mkdirs() }
         val subFolder = if (isStory) Storage.STORY_DIR else Storage.POST_DIR
         val targetDir = "${Storage.APP_DIR}/$subFolder/$author"
         val paths = mutableListOf<String>()
-        val publishedItems = mutableListOf<PublishedMediaItem>()
+        val publishedItems = publishedTracker ?: mutableListOf()
 
-        val mediaUrls = mediaUrlsRaw.split("\n").filter { it.isNotBlank() }
+        val mediaUrls = MediaUrlUtil.dedupeMediaUrls(mediaUrlsRaw.split("\n").filter { it.isNotBlank() })
         if (mediaUrls.isEmpty()) throw Exception("Daftar URL media kosong")
         val hasAudio = downloadAudioAlso && !audioSrc.isNullOrBlank()
         val totalFiles = mediaUrls.size + if (hasAudio) 1 else 0
@@ -427,43 +563,45 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         mediaUrls.forEachIndexed { idx, u ->
             currentFileIndex++
             val fileNum = currentFileIndex
-            val itemIsPhoto = isImageMediaUrl(u, isPhotoMedia)
-            val itemExt = if (itemIsPhoto) {
-                inferImageExtension(u)
-            } else {
-                ext.takeIf { it.isNotBlank() && it !in listOf("jpg", "jpeg", "png", "webp") } ?: "mp4"
-            }
-            val displayName = Storage.resolveUniqueFileName(
-                applicationContext,
-                platform,
-                if (isStory) "story" else "post",
-                author,
-                timestamp,
-                itemExt,
-                index = if (mediaUrls.size > 1) idx + 1 else null,
-            )
-            val tmpPrefix = if (itemIsPhoto) "tmp_img" else "tmp_vid"
-            val f = downloadTo(tmpDir, "${tmpPrefix}_${System.currentTimeMillis()}-$idx", u, cookie, mediaCookies) { read, total ->
+            val initialIsPhoto = isImageMediaUrl(u, isPhotoMedia)
+            val tmpPrefix = if (initialIsPhoto) "tmp_img" else "tmp_vid"
+            val payload = downloadTo(tmpDir, "${tmpPrefix}_${System.currentTimeMillis()}-$idx", u, cookie, mediaCookies) { read, total ->
                 DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
             }
-            if (itemIsPhoto) {
-                val published = Storage.publishImage(applicationContext, f, targetDir, displayName)
-                f.delete()
+            val (itemIsPhoto, itemExt) = try {
+                detectMediaTypeFromPayload(payload, u, initialIsPhoto, ext)
+            } catch (e: Exception) {
+                payload.file.delete()
+                throw e
+            }
+            try {
+                lateinit var displayName: String
+                val published = synchronized(Storage.filePublishLock) {
+                    displayName = Storage.resolveUniqueFileName(
+                        applicationContext,
+                        platform,
+                        if (isStory) "story" else "post",
+                        author,
+                        timestamp,
+                        itemExt,
+                        index = if (mediaUrls.size > 1) idx + 1 else null,
+                    )
+                    if (itemIsPhoto) {
+                        Storage.publishImage(applicationContext, payload.file, targetDir, displayName)
+                    } else {
+                        Storage.publish(applicationContext, payload.file, targetDir, displayName, Storage.mimeFor(itemExt))
+                    }
+                }
                 if (published != null) {
-                    val mime = Storage.mimeFor(itemExt).let { if (it.startsWith("image/")) it else "image/jpeg" }
+                    val mime = Storage.mimeFor(itemExt).let {
+                        if (itemIsPhoto && !it.startsWith("image/")) "image/jpeg" else it
+                    }
                     publishedItems.add(PublishedMediaItem(published, displayName, mime))
                 }
                 paths.add(published?.toString() ?: "")
                 paths.add(displayName)
-            } else {
-                val mime = Storage.mimeFor(itemExt)
-                val published = Storage.publish(applicationContext, f, targetDir, displayName, mime)
-                f.delete()
-                if (published != null) {
-                    publishedItems.add(PublishedMediaItem(published, displayName, mime))
-                }
-                paths.add(published?.toString() ?: "")
-                paths.add(displayName)
+            } finally {
+                payload.file.delete()
             }
         }
 
@@ -472,19 +610,25 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             currentFileIndex++
             val fileNum = currentFileIndex
             runCatching {
-                val audioDisplayName = Storage.resolveUniqueFileName(
-                    applicationContext, platform, if (isStory) "story" else "post", author,
-                    timestamp, "m4a", suffix = "audio",
-                )
-                val af = downloadTo(tmpDir, "tmp_audio_opt_${System.currentTimeMillis()}", audioSrc!!, cookie, mediaCookies) { read, total ->
+                val payload = downloadTo(tmpDir, "tmp_audio_opt_${System.currentTimeMillis()}", audioSrc!!, cookie, mediaCookies) { read, total ->
                     DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
                 }
-                val pubAudio = Storage.publishAudio(applicationContext, af, targetDir, audioDisplayName)
-                af.delete()
-                if (pubAudio != null) {
-                    publishedItems.add(PublishedMediaItem(pubAudio, audioDisplayName, Storage.mimeFor("m4a")))
-                    paths.add(pubAudio.toString())
-                    paths.add(audioDisplayName)
+                try {
+                    lateinit var audioDisplayName: String
+                    val pubAudio = synchronized(Storage.filePublishLock) {
+                        audioDisplayName = Storage.resolveUniqueFileName(
+                            applicationContext, platform, if (isStory) "story" else "post", author,
+                            timestamp, "m4a", suffix = "audio",
+                        )
+                        Storage.publishAudio(applicationContext, payload.file, targetDir, audioDisplayName)
+                    }
+                    if (pubAudio != null) {
+                        publishedItems.add(PublishedMediaItem(pubAudio, audioDisplayName, Storage.mimeFor("m4a")))
+                        paths.add(pubAudio.toString())
+                        paths.add(audioDisplayName)
+                    }
+                } finally {
+                    payload.file.delete()
                 }
             }
         }
@@ -495,7 +639,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         )
     }
 
-    /** Unduh dengan dukungan resume dan callback progres byte. */
+    /** Unduh dengan dukungan resume, Content-Type, dan callback progres byte. */
     private fun downloadTo(
         tmpDir: File,
         base: String,
@@ -503,10 +647,11 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         cookie: String? = null,
         mediaCookies: String? = null,
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> },
-    ): File {
+    ): DownloadedPayload {
         val target = File(tmpDir, Storage.sanitize(base) + ".part")
         activeTempFileNames.add(target.name)
         var startFrom = if (target.exists()) target.length() else 0L
+        var detectedContentType: String? = null
         val maxAttempts = 5
         var attempt = 0
         val cookieHeader = cookie?.let { if (it.contains("=")) it else "sessionid=$it; sessionid_ss=$it" }
@@ -556,8 +701,11 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 val req = reqBuilder.build()
                 try {
                     Http.downloadClient.newCall(req).execute().use { resp ->
+                        resp.header("Content-Type")?.takeIf { it.isNotBlank() }?.let {
+                            detectedContentType = it
+                        }
                         if (resp.code == 416) { // sudah lengkap
-                            return target
+                            return DownloadedPayload(target, detectedContentType)
                         }
                         check(resp.isSuccessful) { "HTTP ${resp.code} saat mengunduh media" }
                         val body = resp.body ?: throw Exception("Respons kosong saat mengunduh")
@@ -592,7 +740,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                             out.close()
                         }
                     }
-                    return target
+                    return DownloadedPayload(target, detectedContentType)
                 } catch (e: Exception) {
                     if (e is IllegalStateException && e.message?.contains("403") == true && attempt < maxAttempts) {
                         android.util.Log.w(LOG_TAG, "HTTP 403 untuk $url (attempt $attempt), berganti UA dan mencoba kembali...")

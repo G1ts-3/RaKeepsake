@@ -167,6 +167,9 @@ interface PostDao {
     @Query("SELECT * FROM posts")
     suspend fun allOnce(): List<Post>
 
+    @Query("SELECT * FROM posts WHERE status != 'DELETED' ORDER BY id DESC")
+    suspend fun activeAndDoneOnce(): List<Post>
+
     @Query("SELECT * FROM posts WHERE postId = :postId LIMIT 1")
     suspend fun byPostId(postId: String): Post?
 
@@ -182,8 +185,14 @@ interface PostDao {
     @Query("UPDATE posts SET accountId = :accountId, type = :type, caption = :caption, author = :author, sourceUrl = :sourceUrl WHERE postId = :postId")
     suspend fun updateResolvedMeta(postId: String, accountId: Long, type: String, caption: String, author: String, sourceUrl: String)
 
+    @Query("UPDATE posts SET filePaths = :filePaths, type = :type WHERE postId = :postId")
+    suspend fun updateFilePathsAndType(postId: String, filePaths: String, type: String)
+
     @Query("UPDATE posts SET status = :status WHERE postId = :postId")
     suspend fun setStatus(postId: String, status: String)
+
+    @Query("DELETE FROM posts WHERE postId = :postId")
+    suspend fun deleteByPostId(postId: String)
 
     @Query("UPDATE posts SET status = 'DELETED', filePaths = '' WHERE id = :id")
     suspend fun markDeleted(id: Long)
@@ -299,7 +308,7 @@ class AppContainer(context: Context) {
     val accountsFlow: StateFlow<List<Account>> = db.accounts().all()
         .stateIn(ioScope, SharingStarted.Eagerly, emptyList())
 
-    val recentPostsFlow: StateFlow<List<Post>> = db.posts().recent(100)
+    val recentPostsFlow: StateFlow<List<Post>> = db.posts().recent(300)
         .stateIn(ioScope, SharingStarted.Eagerly, emptyList())
 
     val settingsFlow: StateFlow<SettingsStore.Snapshot> = settings.snapshotFlow
@@ -342,6 +351,9 @@ class AppContainer(context: Context) {
                     appContext,
                     excludeFileNames = id.rakeepsake.work.DownloadWorker.activeTempFileNames.toSet(),
                 )
+            }
+            runCatching {
+                Storage.repairMislabeledVideoFiles(appContext, this@AppContainer)
             }
             reloadLibraryNow()
         }

@@ -930,15 +930,15 @@ fun SettingsScreen(
                         }
                     } else if (igSessionStatus?.valid == true) {
                         Surface(
-                            color = Ra.colors.live.copy(alpha = 0.12f),
+                            color = Ra.colors.postFg.copy(alpha = 0.12f),
                             shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, Ra.colors.live.copy(alpha = 0.5f)),
+                            border = BorderStroke(1.dp, Ra.colors.postFg.copy(alpha = 0.5f)),
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             Text(
                                 igSessionStatus!!.message,
                                 style = MaterialTheme.typography.bodySmall,
-                                color = Ra.colors.live,
+                                color = Ra.colors.postFg,
                                 modifier = Modifier.padding(10.dp),
                             )
                         }

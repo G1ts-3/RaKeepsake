@@ -79,4 +79,22 @@ class StorageCleanupTest {
         assertTrue(creatorDir.exists())
         assertTrue(siblingFile.exists())
     }
+
+    @Test
+    fun sniffMediaHeader_identifiesJpegPngWebpMp4AndRejectsHtmlOrJson() {
+        val jpeg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte(), 0x00, 0x10)
+        assertEquals(Storage.SniffedMedia.Image("jpg", "image/jpeg"), Storage.sniffMediaHeader(jpeg, jpeg.size))
+
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        assertEquals(Storage.SniffedMedia.Image("png", "image/png"), Storage.sniffMediaHeader(png, png.size))
+
+        val mp4 = "0000ftypisom".toByteArray(Charsets.US_ASCII)
+        assertEquals(Storage.SniffedMedia.Video("mp4", "video/mp4"), Storage.sniffMediaHeader(mp4, mp4.size))
+
+        val html = "  <!DOCTYPE html><html><body>login</body></html>".toByteArray(Charsets.UTF_8)
+        assertTrue(Storage.sniffMediaHeader(html, html.size) is Storage.SniffedMedia.Invalid)
+
+        val empty = ByteArray(0)
+        assertTrue(Storage.sniffMediaHeader(empty, 0) is Storage.SniffedMedia.Invalid)
+    }
 }

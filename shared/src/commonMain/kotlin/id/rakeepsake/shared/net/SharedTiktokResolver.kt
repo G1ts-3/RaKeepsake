@@ -2,6 +2,7 @@ package id.rakeepsake.shared.net
 
 import id.rakeepsake.net.ResolveException
 import id.rakeepsake.net.ResolvedMedia
+import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.shared.util.TextCodec
 import id.rakeepsake.shared.util.XmlParser
 import kotlinx.serialization.json.Json
@@ -17,49 +18,150 @@ import kotlinx.serialization.json.jsonPrimitive
 object SharedTiktokResolver {
     private val json = Json { ignoreUnknownKeys = true; isLenient = true }
 
+    private const val CRAWLER_UA = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
+
+    fun isTiktokUrl(raw: String): Boolean {
+        val lower = raw.trim().lowercase()
+        return Regex("""(?:https?://)?(?:[a-z0-9-]+\.)?(?:tiktok\.com|tiktokv\.com|tiktok\.app)(?:/|\b)""")
+            .containsMatchIn(lower)
+    }
+
     fun extractUrl(raw: String): String {
-        val trimmed = raw.trim().trim('"', '\'', '<', '>')
-        val match = Regex("https?://[^\\s\"'<>]*tiktok\\.com[^\\s\"'<>]*", RegexOption.IGNORE_CASE)
+        val trimmed = raw
+            .replace("\u200B", "")
+            .replace("\u200C", "")
+            .replace("\u200D", "")
+            .replace("\uFEFF", "")
+            .trim()
+            .trim('"', '\'', '<', '>')
+        val withScheme = Regex("""https?://[^\s"'<>]*(?:tiktok\.com|tiktokv\.com|tiktok\.app)[^\s"'<>]*""", RegexOption.IGNORE_CASE)
             .find(trimmed)
-        return (match?.value ?: trimmed).trimEnd('.', ',', ')', ']')
+        if (withScheme != null) {
+            return withScheme.value.trimEnd('.', ',', ')', ']', '!', '?', ';', ':', '\'', '"')
+        }
+        val noScheme = Regex("""(?:[a-z0-9-]+\.)?(?:tiktok\.com|tiktokv\.com|tiktok\.app)/[^\s"'<>]+""", RegexOption.IGNORE_CASE)
+            .find(trimmed)
+        if (noScheme != null) {
+            return "https://" + noScheme.value.trimEnd('.', ',', ')', ']', '!', '?', ';', ':', '\'', '"')
+        }
+        return trimmed.trimEnd('.', ',', ')', ']', '!', '?', ';', ':', '\'', '"')
     }
 
     fun extractAuthorHandle(url: String): String? =
         Regex("@([a-zA-Z0-9._]+)").find(url)?.groupValues?.getOrNull(1)
 
     fun videoIdFrom(url: String): String? {
+        val pathOnly = url.substringBefore('?')
         val regexes = listOf(
             Regex("/video/(\\d+)"),
             Regex("/photo/(\\d+)"),
             Regex("/story/(\\d+)"),
             Regex("/v/(\\d+)"),
-            Regex("item_id=(\\d+)"),
-            Regex("(\\d{18,20})"),
+            Regex("(?:item_id|aweme_id|share_item_id|video_id|story_id)=(\\d{10,22})"),
         )
         return regexes.firstNotNullOfOrNull { it.find(url)?.groupValues?.get(1) }
+            ?: Regex("(\\d{18,20})").find(pathOnly)?.groupValues?.get(1)
+    }
+
+    internal fun isShortlinkUrl(url: String): Boolean {
+        val lower = url.lowercase()
+        return lower.contains("vm.tiktok.com") ||
+            lower.contains("vt.tiktok.com") ||
+            lower.contains("lite.tiktok.com") ||
+            lower.contains("tiktok.app/") ||
+            lower.contains("/t/")
+    }
+
+    private fun extractVideoUrlFromHtmlOrQuery(rawUrl: String, html: String): String? {
+        // 1. Cek parameter redirect_url / fallback_url jika terbungkus halaman login / intent
+        for (param in listOf("redirect_url=", "fallback_url=")) {
+            if (rawUrl.contains(param, ignoreCase = true)) {
+                val encoded = rawUrl.substringAfter(param).substringBefore('&')
+                val decoded = TextCodec.decodeUrlParam(encoded)
+                if (videoIdFrom(decoded) != null) return decoded
+            }
+        }
+        if (html.isBlank()) return null
+        val canonical = Regex("""<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.getOrNull(1)
+            ?: TextCodec.extractMetaContent(html, "og:url")
+        if (!canonical.isNullOrBlank() && (videoIdFrom(canonical) != null || canonical.contains("/t/"))) {
+            return XmlParser.decodeXmlEntities(canonical)
+        }
+        val itemId = Regex(""""(?:itemId|aweme_id|videoId)"\s*:\s*"(\d{18,20})"""").find(html)?.groupValues?.getOrNull(1)
+        if (!itemId.isNullOrBlank()) {
+            return "https://www.tiktok.com/@tiktok/video/$itemId"
+        }
+        return null
     }
 
     suspend fun normalize(raw: String): String {
         val url = extractUrl(raw)
-        if (!url.contains("vm.tiktok.com") && !url.contains("vt.tiktok.com") && !url.contains("/t/")) {
+        if (!isShortlinkUrl(url)) {
             return url
         }
+        val uaCandidates = listOf(KtorHttp.UA_WEB, KtorHttp.UA_MOBILE, CRAWLER_UA)
+        for (ua in uaCandidates) {
+            var current = url
+            for (hop in 0 until 6) {
+                val res = runCatching {
+                    KtorHttp.getRaw(
+                        current,
+                        referer = "https://www.tiktok.com/",
+                        headers = mapOf(
+                            "User-Agent" to ua,
+                            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            "Accept-Language" to "id-ID,id;q=0.9,en-US;q=0.8",
+                        ),
+                        followRedirects = false,
+                    )
+                }.getOrNull() ?: break
+                val loc = res.location.trim()
+                if (res.statusCode in setOf(301, 302, 303, 307, 308) && loc.isNotBlank()) {
+                    val lowerLoc = loc.lowercase()
+                    if (!lowerLoc.startsWith("http://") && !lowerLoc.startsWith("https://")) {
+                        extractVideoUrlFromHtmlOrQuery(loc, "")?.let { return it }
+                        break
+                    }
+                    val nextUrl = TextCodec.resolveUri(current, loc)
+                    extractVideoUrlFromHtmlOrQuery(nextUrl, "")?.let { if (videoIdFrom(it) != null) return it }
+                    current = nextUrl
+                    if (videoIdFrom(current) != null) return current
+                    continue
+                }
+                if (res.isSuccessful && res.body.isNotBlank()) {
+                    extractVideoUrlFromHtmlOrQuery(current, res.body)?.let { extracted ->
+                        if (videoIdFrom(extracted) != null) return extracted
+                        current = extracted
+                    }
+                }
+                break
+            }
+            if (videoIdFrom(current) != null) return current
+        }
         return runCatching {
-            KtorHttp.resolveFinalUrl(url, headers = mapOf("User-Agent" to KtorHttp.UA_MOBILE))
+            KtorHttp.resolveFinalUrl(url, headers = mapOf("User-Agent" to KtorHttp.UA_WEB))
         }.getOrDefault(url)
     }
 
     suspend fun resolve(rawUrl: String, relayUrl: String = "", cookie: String? = null): ResolvedMedia {
         val canonical = normalize(rawUrl)
         val postId = videoIdFrom(canonical)
-            ?: throw ResolveException("Tautan TikTok tidak dikenali. Tempel tautan video/foto yang valid.")
+        if (postId == null) {
+            if (isShortlinkUrl(canonical) || isShortlinkUrl(rawUrl)) {
+                val fallbackShort = extractUrl(rawUrl)
+                runCatching { resolveViaTikwm(fallbackShort, "", relayUrl) }
+                    .onSuccess { return it.withDedupedUrls() }
+            }
+            throw ResolveException("Tautan TikTok tidak dikenali. Tempel tautan video/foto yang valid.")
+        }
 
         val errors = mutableListOf<String>()
         var unavailableErr: ResolveException? = null
 
         if (canonical.contains("/story/") || canonical.contains("story")) {
             runCatching { resolveViaStory(canonical, postId, cookie) }
-                .onSuccess { return it }
+                .onSuccess { return it.withDedupedUrls() }
                 .onFailure {
                     if (it is ResolveException && it.unavailable) unavailableErr = it
                     errors.add("Story: ${it.message}")
@@ -68,34 +170,32 @@ object SharedTiktokResolver {
 
         if (relayUrl.isNotBlank()) {
             runCatching { resolveViaTikwm(canonical, postId, relayUrl) }
-                .onSuccess { return it }
+                .onSuccess { return it.withDedupedUrls() }
                 .onFailure { errors.add("Relay: ${it.message}") }
         }
 
         runCatching { resolveViaWebPage(canonical, postId, cookie) }
-            .onSuccess { return it }
+            .onSuccess { return it.withDedupedUrls() }
             .onFailure {
                 if (it is ResolveException && it.unavailable) unavailableErr = it
                 errors.add("Web: ${it.message}")
             }
 
-        unavailableErr?.let { err ->
-            if (relayUrl.isBlank() && !canonical.contains("/story/")) throw err
-        }
-
+        // Tetap coba fallback lain (TikWM, Mobile API, Story tepat-ID) meski web mengembalikan 10204,
+        // karena web SSR TikTok sering mengembalikan 10204 untuk Story, tautan share, atau pembatasan sesi/UA.
         if (relayUrl.isBlank()) {
             runCatching { resolveViaTikwm(canonical, postId, "") }
-                .onSuccess { return it }
+                .onSuccess { return it.withDedupedUrls() }
                 .onFailure { errors.add("A: ${it.message}") }
         }
 
         runCatching { resolveViaMobileApi(postId) }
-            .onSuccess { return it }
+            .onSuccess { return it.withDedupedUrls() }
             .onFailure { errors.add("B: ${it.message}") }
 
-        if (!canonical.contains("/story/") && !cookie.isNullOrBlank()) {
-            runCatching { resolveViaStory(canonical, postId, cookie) }
-                .onSuccess { return it }
+        if (!canonical.contains("/story/")) {
+            runCatching { resolveViaStory(canonical, postId, cookie, strictMatchId = true) }
+                .onSuccess { return it.withDedupedUrls() }
                 .onFailure { errors.add("StoryFallback: ${it.message}") }
         }
 
@@ -157,9 +257,11 @@ object SharedTiktokResolver {
                 ?: return@runCatching emptyList<String>()
             infos.mapNotNull { info ->
                 val urls = (info as? JsonObject)?.get("display_image")?.jsonObject?.get("url_list") as? JsonArray
-                urls?.mapNotNull { u -> (u as? JsonPrimitive)?.contentOrNull }
-            }.flatten()
-        }.getOrNull() ?: emptyList()
+                urls?.firstNotNullOfOrNull { u ->
+                    (u as? JsonPrimitive)?.contentOrNull?.takeIf { it.startsWith("http", ignoreCase = true) }
+                }
+            }
+        }.getOrNull()?.let { MediaUrlUtil.dedupeMediaUrls(it) } ?: emptyList()
 
         val play = urlListFrom(aweme["video"] as? JsonObject, "play_addr").firstOrNull { it.startsWith("http") }
         val music = urlListFrom(aweme["music"] as? JsonObject, "play_url").firstOrNull { it.startsWith("http") }
@@ -186,6 +288,7 @@ object SharedTiktokResolver {
         val data = root["data"]?.jsonObject ?: throw Exception("tikwm: data kosong")
 
         val author = data["author"]?.jsonObject?.get("unique_id")?.jsonPrimitive?.content ?: "tiktok"
+        val resolvedId = data["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: postId
         val caption = data["title"]?.jsonPrimitive?.content ?: ""
         val images = runCatching { data["images"]?.jsonArray?.map { it.jsonPrimitive.content } }.getOrNull() ?: emptyList()
         val play = data["play"]?.jsonPrimitive?.content
@@ -194,10 +297,10 @@ object SharedTiktokResolver {
 
         if (images.isNotEmpty()) {
             return ResolvedMedia(
-                postId = postId,
+                postId = resolvedId,
                 author = author,
                 caption = caption,
-                mediaUrls = images.map { absolute(it) },
+                mediaUrls = MediaUrlUtil.dedupeMediaUrls(images.map { absolute(it) }),
                 audioUrl = music?.let { absolute(it) },
                 extension = "jpg",
                 via = "tikwm-slideshow",
@@ -208,7 +311,7 @@ object SharedTiktokResolver {
             throw Exception("tikwm: tanpa URL media")
         }
         return ResolvedMedia(
-            postId = postId,
+            postId = resolvedId,
             author = author,
             caption = caption,
             mediaUrls = listOf(absolute(play)),
@@ -269,7 +372,7 @@ object SharedTiktokResolver {
             parsed = parseUniversalItem(fetched.body, postId)
             if (parsed.statusCode != null) observedStatus = parsed.statusCode
         }
-        if (parsed.item == null && observedStatus !in setOf(10203, 10204, 10221, 10223)) {
+        if (parsed.item == null) {
             val chromeHeaders = baseHeaders.toMutableMap().apply {
                 put("User-Agent", "Mozilla/5.0 (Linux; Android 13; Redmi 9T) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
             }
@@ -312,8 +415,24 @@ object SharedTiktokResolver {
         return ResolvedMedia(postId, author, caption, listOf(playAddr), musicUrl, "mp4", mediaCookies = pageCookies.ifBlank { null }, via = "webpage")
     }
 
-    private suspend fun resolveViaStory(canonical: String, postId: String, cookie: String?): ResolvedMedia {
-        val handle = Regex("@([a-zA-Z0-9._]+)").find(canonical)?.groupValues?.get(1)
+    private suspend fun resolveHandleFromOembed(postId: String): String? = runCatching {
+        val oembedUrl = "https://www.tiktok.com/oembed?url=${TextCodec.encodeUrlParam("https://www.tiktok.com/@tiktok/video/$postId")}"
+        val body = KtorHttp.getText(oembedUrl, referer = "https://www.tiktok.com/")
+        val root = json.parseToJsonElement(body).jsonObject
+        val authorUrl = root["author_url"]?.jsonPrimitive?.contentOrNull.orEmpty()
+        Regex("@([a-zA-Z0-9._]+)").find(authorUrl)?.groupValues?.getOrNull(1)
+            ?.takeUnless { it.equals("tiktok", ignoreCase = true) }
+    }.getOrNull()
+
+    private suspend fun resolveViaStory(
+        canonical: String,
+        postId: String,
+        cookie: String?,
+        strictMatchId: Boolean = false,
+    ): ResolvedMedia {
+        val rawHandle = Regex("@([a-zA-Z0-9._]+)").find(canonical)?.groupValues?.get(1)
+            ?.takeUnless { it.equals("tiktok", ignoreCase = true) }
+        val handle = rawHandle ?: resolveHandleFromOembed(postId)
             ?: throw Exception("Username tidak ditemukan di tautan")
         val cookieHeader = cookie?.let { if (it.contains("=")) it else "sessionid=$it; sessionid_ss=$it" }
 
@@ -343,10 +462,14 @@ object SharedTiktokResolver {
         val itemList = sRoot["itemList"] as? JsonArray
             ?: throw ResolveException("Story sudah dihapus atau melewati batas 24 jam (tidak tersedia di TikTok). Bukan error aplikasi.", unavailable = true)
 
-        val matching = itemList.mapNotNull { it as? JsonObject }.firstOrNull {
+        val exactMatch = itemList.mapNotNull { it as? JsonObject }.firstOrNull {
             it["id"]?.jsonPrimitive?.content == postId
-        } ?: itemList.firstOrNull() as? JsonObject
-            ?: throw ResolveException("Story tidak ditemukan (kemungkinan sudah kedaluwarsa >24 jam atau dihapus pemilik). Bukan error aplikasi.", unavailable = true)
+        }
+        val matching = exactMatch ?: if (!strictMatchId) {
+            itemList.firstOrNull() as? JsonObject
+        } else {
+            null
+        } ?: throw ResolveException("Story tidak ditemukan (kemungkinan sudah kedaluwarsa >24 jam atau dihapus pemilik). Bukan error aplikasi.", unavailable = true)
 
         val targetId = matching["id"]?.jsonPrimitive?.content ?: postId
         val desc = matching["desc"]?.jsonPrimitive?.content ?: ""
@@ -387,6 +510,9 @@ object SharedTiktokResolver {
         }
         return walk(root)
     }
+
+    private fun ResolvedMedia.withDedupedUrls(): ResolvedMedia =
+        copy(mediaUrls = MediaUrlUtil.dedupeMediaUrls(mediaUrls))
 
     private fun absolute(url: String): String =
         if (url.startsWith("http")) url else "https://www.tikwm.com$url"

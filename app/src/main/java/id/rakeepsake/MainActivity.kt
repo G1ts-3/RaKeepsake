@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
+import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -16,24 +17,29 @@ import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.monitor.LiveMonitorService
 import id.rakeepsake.ui.RaKeepsakeTheme
 import id.rakeepsake.ui.RaScaffold
+import id.rakeepsake.work.DownloadDeduplicator
 import id.rakeepsake.work.PostWatchWorker
 import id.rakeepsake.work.Scheduling
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class MainActivity : ComponentActivity() {
 
     private val container by lazy { (application as RaApp).container }
+    private val appScope by lazy { (application as RaApp).appScope }
     private val scope = CoroutineScope(Dispatchers.Main)
     private var pollJob: Job? = null
 
     private var pendingLink by mutableStateOf<String?>(null)
     private var startTab by mutableStateOf(2)
+    private var tabRequestNonce by mutableStateOf(0)
 
     private val notifPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -41,7 +47,9 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
-        handleIntent(intent)
+        if (savedInstanceState == null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            handleIntent(intent)
+        }
         requestNotifIfNeeded()
         schedulePostWatch()
         resumeMonitorIfWanted()
@@ -66,6 +74,7 @@ class MainActivity : ComponentActivity() {
                     pendingLink = pendingLink,
                     onLinkConsumed = { pendingLink = null },
                     onRequestNotif = { requestNotifIfNeeded() },
+                    tabRequestNonce = tabRequestNonce,
                 )
             }
         }
@@ -104,133 +113,236 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        setIntent(intent)
         handleIntent(intent)
     }
 
+    private fun extractSharedTextFromIntent(intent: Intent?): String? {
+        if (intent == null) return null
+        val candidates = ArrayList<String>(4)
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+                intent.clipData?.let { cd ->
+                    for (i in 0 until cd.itemCount) {
+                        cd.getItemAt(i)?.coerceToText(this)?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+                    }
+                }
+                intent.getCharSequenceExtra(Intent.EXTRA_SUBJECT)?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+            }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                intent.getCharSequenceArrayListExtra(Intent.EXTRA_TEXT)?.forEach { cs ->
+                    cs?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+                }
+                intent.clipData?.let { cd ->
+                    for (i in 0 until cd.itemCount) {
+                        cd.getItemAt(i)?.coerceToText(this)?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+                    }
+                }
+            }
+            Intent.ACTION_VIEW -> intent.data?.toString()?.trim()?.takeIf { it.isNotBlank() }?.let { candidates.add(it) }
+        }
+        return candidates.joinToString("\n").trim().takeIf { it.isNotBlank() }
+    }
+
+    private fun extractSupportedLink(rawText: String): String? {
+        if (id.rakeepsake.net.TwitterResolver.isTwitterUrl(rawText)) {
+            return id.rakeepsake.net.TwitterResolver.extractUrl(rawText)
+        }
+        if (id.rakeepsake.net.InstagramResolver.isInstagramUrl(rawText)) {
+            return id.rakeepsake.net.InstagramResolver.extractUrl(rawText)
+        }
+        if (id.rakeepsake.net.TiktokResolver.isTiktokUrl(rawText)) {
+            return id.rakeepsake.net.TiktokResolver.extractUrl(rawText)
+        }
+        if (
+            rawText.contains("showroom-live.com", ignoreCase = true) ||
+            rawText.contains("idn.app", ignoreCase = true)
+        ) {
+            return Regex("https?://\\S+").find(rawText)?.value ?: rawText
+        }
+        return Regex("https?://\\S+").findAll(rawText).map { it.value }.firstOrNull()
+    }
+
     private fun handleIntent(intent: Intent?) {
-        val extraTab = intent?.getIntExtra("tab", -1) ?: -1
+        if (intent == null) return
+        val extraTab = intent.getIntExtra("tab", -1)
         if (extraTab in 0..4) {
             startTab = extraTab
+            tabRequestNonce++
         }
-        val url: String? = when (intent?.action) {
-            Intent.ACTION_SEND ->
-                intent.getStringExtra(Intent.EXTRA_TEXT)
-            Intent.ACTION_VIEW -> intent.data?.toString()
-            else -> null
-        }?.trim()
-        if (url.isNullOrBlank()) return
-        val link = if (
-            url.contains("tiktok.com") ||
-            url.contains("showroom-live.com") ||
-            url.contains("idn.app") ||
-            id.rakeepsake.net.TwitterResolver.isTwitterUrl(url) ||
-            id.rakeepsake.net.InstagramResolver.isInstagramUrl(url)
+        if (intent.getBooleanExtra(EXTRA_INTENT_CONSUMED, false)) return
+
+        val rawShared = extractSharedTextFromIntent(intent) ?: return
+        val link = extractSupportedLink(rawShared) ?: return
+        intent.putExtra(EXTRA_INTENT_CONSUMED, true)
+
+        startTab = 0
+        tabRequestNonce++
+        if (
+            id.rakeepsake.net.TiktokResolver.isTiktokUrl(link) ||
+            id.rakeepsake.net.TwitterResolver.isTwitterUrl(link) ||
+            id.rakeepsake.net.InstagramResolver.isInstagramUrl(link)
         ) {
-            url
+            pendingLink = null
+            appScope.launch(NonCancellable) { enqueue(link) }
         } else {
-            // Tautan dibagikan dengan teks tambahan: cari pola URL di dalamnya.
-            Regex("https?://\\S+").findAll(url).map { it.value }.firstOrNull()
+            pendingLink = link
         }
-        if (link != null) {
-            startTab = 0
-            if (
-                link.contains("tiktok.com", ignoreCase = true) ||
-                id.rakeepsake.net.TwitterResolver.isTwitterUrl(link) ||
-                id.rakeepsake.net.InstagramResolver.isInstagramUrl(link)
-            ) {
-                pendingLink = null
-                scope.launch(Dispatchers.IO) { enqueue(link) }
-            } else {
-                pendingLink = link
-            }
+    }
+
+    private suspend fun showToast(msg: String) {
+        withContext(Dispatchers.Main) {
+            runCatching { Toast.makeText(applicationContext, msg, Toast.LENGTH_SHORT).show() }
         }
     }
 
     private suspend fun enqueue(link: String) {
         if (id.rakeepsake.net.InstagramResolver.isInstagramUrl(link)) {
-            val cleanUrl = id.rakeepsake.net.InstagramResolver.extractUrl(link)
-            val author = id.rakeepsake.net.InstagramResolver.extractAuthorHandle(cleanUrl) ?: "instagram"
-            val initType = if (cleanUrl.contains("/stories/", ignoreCase = true)) "STORY" else "VIDEO"
+            val rawCleanUrl = id.rakeepsake.net.InstagramResolver.extractUrl(link)
+            val author = id.rakeepsake.net.InstagramResolver.extractAuthorHandle(rawCleanUrl) ?: "instagram"
+            val initType = if (rawCleanUrl.contains("/stories/", ignoreCase = true)) "STORY" else "VIDEO"
             val audioAlso = runCatching { container.settings.audioOnly.first() }.getOrDefault(false)
-            val newPostId = "manual_ig_${System.currentTimeMillis()}"
-            container.db.posts().insert(
-                id.rakeepsake.data.Post(
-                    postId = newPostId,
-                    type = initType,
-                    caption = cleanUrl.take(200),
-                    author = author,
-                    status = "QUEUED",
-                    sourceUrl = cleanUrl,
-                ),
-            )
-            PostWatchWorker.enqueueDownload(
-                this,
-                postId = newPostId,
-                url = cleanUrl,
-                author = author,
-                caption = "",
-                type = initType,
-                audioOnly = audioAlso,
-                sourceUrl = cleanUrl,
+            val plan = DownloadDeduplicator.prepareManualEnqueue(
+                context = applicationContext,
+                db = container.db,
+                rawCleanUrl = rawCleanUrl,
                 platform = id.rakeepsake.data.Platform.INSTAGRAM.name,
+                newPostId = "manual_ig_${System.currentTimeMillis()}",
             )
+            when (plan) {
+                is DownloadDeduplicator.EnqueuePlan.AlreadyDone -> showToast("Postingan Instagram ini sudah tersimpan.")
+                is DownloadDeduplicator.EnqueuePlan.AlreadyInProgress -> showToast("Unduhan Instagram ini sudah ada di antrean.")
+                is DownloadDeduplicator.EnqueuePlan.EnqueueNew,
+                is DownloadDeduplicator.EnqueuePlan.ReuseExisting -> {
+                    val targetPostId = if (plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.postId else (plan as DownloadDeduplicator.EnqueuePlan.EnqueueNew).postId
+                    val cleanUrl = if (plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.cleanUrl else (plan as DownloadDeduplicator.EnqueuePlan.EnqueueNew).cleanUrl
+                    if (plan is DownloadDeduplicator.EnqueuePlan.EnqueueNew) {
+                        container.db.posts().insert(
+                            id.rakeepsake.data.Post(
+                                postId = targetPostId,
+                                type = initType,
+                                caption = cleanUrl.take(200),
+                                author = author,
+                                status = "QUEUED",
+                                sourceUrl = cleanUrl,
+                            ),
+                        )
+                    }
+                    PostWatchWorker.enqueueDownload(
+                        applicationContext,
+                        postId = targetPostId,
+                        url = cleanUrl,
+                        author = author,
+                        caption = "",
+                        type = initType,
+                        audioOnly = audioAlso,
+                        sourceUrl = cleanUrl,
+                        platform = id.rakeepsake.data.Platform.INSTAGRAM.name,
+                        replaceExisting = plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                    )
+                    showToast("Mengunduh media Instagram…")
+                }
+            }
             return
         }
         if (id.rakeepsake.net.TwitterResolver.isTwitterUrl(link)) {
-            val cleanUrl = id.rakeepsake.net.TwitterResolver.extractUrl(link)
-            val author = id.rakeepsake.net.TwitterResolver.extractAuthorHandle(cleanUrl) ?: "twitter"
-            val newPostId = "manual_tw_${System.currentTimeMillis()}"
-            container.db.posts().insert(
-                id.rakeepsake.data.Post(
-                    postId = newPostId,
-                    type = "VIDEO",
-                    caption = cleanUrl.take(200),
-                    author = author,
-                    status = "QUEUED",
-                    sourceUrl = cleanUrl,
-                ),
-            )
-            PostWatchWorker.enqueueDownload(
-                this,
-                postId = newPostId,
-                url = cleanUrl,
-                author = author,
-                caption = "",
-                type = "VIDEO",
-                audioOnly = false,
-                sourceUrl = cleanUrl,
+            val rawCleanUrl = id.rakeepsake.net.TwitterResolver.extractUrl(link)
+            val author = id.rakeepsake.net.TwitterResolver.extractAuthorHandle(rawCleanUrl) ?: "twitter"
+            val plan = DownloadDeduplicator.prepareManualEnqueue(
+                context = applicationContext,
+                db = container.db,
+                rawCleanUrl = rawCleanUrl,
                 platform = id.rakeepsake.data.Platform.TWITTER.name,
+                newPostId = "manual_tw_${System.currentTimeMillis()}",
             )
+            when (plan) {
+                is DownloadDeduplicator.EnqueuePlan.AlreadyDone -> showToast("Postingan X/Twitter ini sudah tersimpan.")
+                is DownloadDeduplicator.EnqueuePlan.AlreadyInProgress -> showToast("Unduhan X/Twitter ini sudah ada di antrean.")
+                is DownloadDeduplicator.EnqueuePlan.EnqueueNew,
+                is DownloadDeduplicator.EnqueuePlan.ReuseExisting -> {
+                    val targetPostId = if (plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.postId else (plan as DownloadDeduplicator.EnqueuePlan.EnqueueNew).postId
+                    val cleanUrl = if (plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.cleanUrl else (plan as DownloadDeduplicator.EnqueuePlan.EnqueueNew).cleanUrl
+                    if (plan is DownloadDeduplicator.EnqueuePlan.EnqueueNew) {
+                        container.db.posts().insert(
+                            id.rakeepsake.data.Post(
+                                postId = targetPostId,
+                                type = "VIDEO",
+                                caption = cleanUrl.take(200),
+                                author = author,
+                                status = "QUEUED",
+                                sourceUrl = cleanUrl,
+                            ),
+                        )
+                    }
+                    PostWatchWorker.enqueueDownload(
+                        applicationContext,
+                        postId = targetPostId,
+                        url = cleanUrl,
+                        author = author,
+                        caption = "",
+                        type = "VIDEO",
+                        audioOnly = false,
+                        sourceUrl = cleanUrl,
+                        platform = id.rakeepsake.data.Platform.TWITTER.name,
+                        replaceExisting = plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                    )
+                    showToast("Mengunduh media X/Twitter…")
+                }
+            }
             return
         }
-        val cleanUrl = id.rakeepsake.net.TiktokResolver.extractUrl(link)
-        if (cleanUrl.contains("tiktok.com", ignoreCase = true)) {
-            val author = id.rakeepsake.net.TiktokResolver.extractAuthorHandle(cleanUrl) ?: "tiktok"
-            val initType = if (cleanUrl.contains("/story/", ignoreCase = true)) "STORY" else "VIDEO"
+        val rawCleanUrl = id.rakeepsake.net.TiktokResolver.extractUrl(link)
+        if (id.rakeepsake.net.TiktokResolver.isTiktokUrl(rawCleanUrl)) {
+            val author = id.rakeepsake.net.TiktokResolver.extractAuthorHandle(rawCleanUrl) ?: "tiktok"
+            val initType = if (rawCleanUrl.contains("/story/", ignoreCase = true)) "STORY" else "VIDEO"
             val audioAlso = runCatching { container.settings.audioOnly.first() }.getOrDefault(false)
-            val newPostId = "manual_${System.currentTimeMillis()}"
-            container.db.posts().insert(
-                id.rakeepsake.data.Post(
-                    postId = newPostId,
-                    type = initType,
-                    caption = cleanUrl.take(200),
-                    author = author,
-                    status = "QUEUED",
-                    sourceUrl = cleanUrl,
-                ),
+            val plan = DownloadDeduplicator.prepareManualEnqueue(
+                context = applicationContext,
+                db = container.db,
+                rawCleanUrl = rawCleanUrl,
+                platform = id.rakeepsake.data.Platform.TIKTOK.name,
+                newPostId = "manual_${System.currentTimeMillis()}",
             )
-            // Resolver dijalankan di dalam DownloadWorker: tautan halaman/pendek langsung diantrekan.
-            PostWatchWorker.enqueueDownload(
-                this,
-                postId = newPostId,
-                url = cleanUrl,
-                author = author,
-                caption = "",
-                type = initType,
-                audioOnly = audioAlso,
-                sourceUrl = cleanUrl,
-            )
+            android.util.Log.i("RaShare", "TikTok enqueue plan=${plan::class.simpleName} url=$rawCleanUrl")
+            when (plan) {
+                is DownloadDeduplicator.EnqueuePlan.AlreadyDone -> showToast("Postingan TikTok ini sudah tersimpan.")
+                is DownloadDeduplicator.EnqueuePlan.AlreadyInProgress -> showToast("Unduhan TikTok ini sudah ada di antrean.")
+                is DownloadDeduplicator.EnqueuePlan.EnqueueNew,
+                is DownloadDeduplicator.EnqueuePlan.ReuseExisting -> {
+                    val targetPostId = if (plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.postId else (plan as DownloadDeduplicator.EnqueuePlan.EnqueueNew).postId
+                    val cleanUrl = if (plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.cleanUrl else (plan as DownloadDeduplicator.EnqueuePlan.EnqueueNew).cleanUrl
+                    if (plan is DownloadDeduplicator.EnqueuePlan.EnqueueNew) {
+                        container.db.posts().insert(
+                            id.rakeepsake.data.Post(
+                                postId = targetPostId,
+                                type = initType,
+                                caption = cleanUrl.take(200),
+                                author = author,
+                                status = "QUEUED",
+                                sourceUrl = cleanUrl,
+                            ),
+                        )
+                    }
+                    PostWatchWorker.enqueueDownload(
+                        applicationContext,
+                        postId = targetPostId,
+                        url = cleanUrl,
+                        author = author,
+                        caption = "",
+                        type = initType,
+                        audioOnly = audioAlso,
+                        sourceUrl = cleanUrl,
+                        replaceExisting = plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                    )
+                    showToast("Mengunduh media TikTok…")
+                }
+            }
         }
+    }
+
+    companion object {
+        private const val EXTRA_INTENT_CONSUMED = "ra_intent_consumed"
     }
 
     private fun requestNotifIfNeeded() {

@@ -25,6 +25,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MoreVert
@@ -72,6 +73,7 @@ import id.rakeepsake.data.Post
 import id.rakeepsake.net.InstagramResolver
 import id.rakeepsake.net.TiktokResolver
 import id.rakeepsake.net.TwitterResolver
+import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.util.MediaType
 import id.rakeepsake.util.Storage
 import id.rakeepsake.work.DownloadProgress
@@ -138,7 +140,7 @@ fun PostScreen(
                 val clip = clipboardManager.getText()?.text?.trim()
                 if (
                     !clip.isNullOrBlank() && (
-                        clip.contains("tiktok.com", ignoreCase = true) ||
+                        TiktokResolver.isTiktokUrl(clip) ||
                             TwitterResolver.isTwitterUrl(clip) ||
                             InstagramResolver.isInstagramUrl(clip)
                         )
@@ -309,7 +311,7 @@ fun PostScreen(
                                 isInstagram -> InstagramResolver.extractUrl(link)
                                 else -> TiktokResolver.extractUrl(link)
                             }
-                            val isTiktok = !isTwitter && !isInstagram && u.contains("tiktok.com", ignoreCase = true)
+                            val isTiktok = !isTwitter && !isInstagram && TiktokResolver.isTiktokUrl(u)
                             if (!isTwitter && !isInstagram && !isTiktok) {
                                 message = "Tautan ini belum didukung. Tempel tautan TikTok, X/Twitter, atau Instagram."
                                 return@Button
@@ -349,35 +351,65 @@ fun PostScreen(
                                 else -> "manual_${System.currentTimeMillis()}"
                             }
                             val effectiveAudioOnly = audioOnly && !isTwitter
-                            scope.launch(Dispatchers.IO) {
-                                container.db.posts().insert(
-                                    Post(
-                                        postId = newPostId,
-                                        type = initType,
-                                        caption = u.take(200),
-                                        author = initAuthor,
-                                        status = "QUEUED",
-                                        sourceUrl = u,
-                                    ),
-                                )
-                                PostWatchWorker.enqueueDownload(
-                                    container.appContext,
-                                    postId = newPostId,
-                                    url = u,
-                                    author = initAuthor,
-                                    caption = "",
-                                    type = initType,
-                                    audioOnly = effectiveAudioOnly,
-                                    sourceUrl = u,
-                                    platform = platformName,
-                                )
-                            }
-                            message = when {
+                            val startedLabel = when {
                                 isTwitter -> "Unduhan media X/Twitter dimulai."
                                 isInstagram && effectiveAudioOnly -> "Unduhan media & audio Instagram dimulai."
                                 isInstagram -> "Unduhan media Instagram dimulai."
                                 effectiveAudioOnly -> "Unduhan media & audio dimulai."
                                 else -> "Unduhan dimulai."
+                            }
+                            scope.launch(Dispatchers.IO) {
+                                val plan = id.rakeepsake.work.DownloadDeduplicator.prepareManualEnqueue(
+                                    context = container.appContext,
+                                    db = container.db,
+                                    rawCleanUrl = u,
+                                    platform = platformName,
+                                    newPostId = newPostId,
+                                )
+                                when (plan) {
+                                    is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.AlreadyDone -> {
+                                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                            message = "Postingan ini sudah ada di Pustaka (tidak diunduh ulang)."
+                                        }
+                                    }
+                                    is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.AlreadyInProgress -> {
+                                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                            message = "Postingan ini sedang dalam antrean unduhan."
+                                        }
+                                    }
+                                    is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.EnqueueNew,
+                                    is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.ReuseExisting -> {
+                                        val targetId = if (plan is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.postId else (plan as id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.EnqueueNew).postId
+                                        val cleanUrl = if (plan is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.cleanUrl else (plan as id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.EnqueueNew).cleanUrl
+                                        if (plan is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.EnqueueNew) {
+                                            container.db.posts().insert(
+                                                Post(
+                                                    postId = targetId,
+                                                    type = initType,
+                                                    caption = cleanUrl.take(200),
+                                                    author = initAuthor,
+                                                    status = "QUEUED",
+                                                    sourceUrl = cleanUrl,
+                                                ),
+                                            )
+                                        }
+                                        PostWatchWorker.enqueueDownload(
+                                            container.appContext,
+                                            postId = targetId,
+                                            url = cleanUrl,
+                                            author = initAuthor,
+                                            caption = "",
+                                            type = initType,
+                                            audioOnly = effectiveAudioOnly,
+                                            sourceUrl = cleanUrl,
+                                            platform = platformName,
+                                            replaceExisting = plan is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                                        )
+                                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                            message = startedLabel
+                                        }
+                                    }
+                                }
                             }
                             link = ""
                             clipboardSuggestion = null
@@ -532,33 +564,22 @@ fun PostScreen(
                     val matchedAccount = (if (post.accountId > 0L) accountById[post.accountId] else null)
                         ?: accountByPlatformHandle["${postPlatform}_${post.author.lowercase()}"]
                         ?: accountByHandle[post.author.lowercase()]
+                    val shareUrl = remember(post.postId, post.sourceUrl, post.caption, post.author, post.type) {
+                        resolvePostShareUrl(post)
+                    }
                     PostCard(
                         post = post,
                         authorAccount = matchedAccount,
                         progress = progressMap[post.postId],
+                        onCopyLink = if (shareUrl.isNotBlank()) {
+                            {
+                                clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(shareUrl))
+                                Toast.makeText(context, "Link disalin ke papan klip", Toast.LENGTH_SHORT).show()
+                            }
+                        } else null,
                         onRetry = if (post.status == "FAILED") {
                             {
-                                val rawTwId = post.postId.removePrefix("tw_${post.author}_")
-                                val rawIgId = post.postId.removePrefix("ig_${post.author}_")
-                                val rawTtId = post.postId.removePrefix("tt_${post.author}_")
-                                val isStory = !isTwitterPost && (post.type == "STORY" || post.caption.contains("story", ignoreCase = true))
-                                val url = post.sourceUrl.ifBlank {
-                                    when {
-                                        TwitterResolver.isTwitterUrl(post.caption) -> TwitterResolver.extractUrl(post.caption)
-                                        InstagramResolver.isInstagramUrl(post.caption) -> InstagramResolver.extractUrl(post.caption)
-                                        post.caption.contains("tiktok.com", ignoreCase = true) -> TiktokResolver.extractUrl(post.caption)
-                                        isTwitterPost && rawTwId.all { it.isDigit() } && rawTwId.isNotBlank() ->
-                                            "https://x.com/${post.author}/status/$rawTwId"
-                                        isInstagramPost && rawIgId.startsWith("story_") ->
-                                            "https://www.instagram.com/stories/${post.author}/${rawIgId.removePrefix("story_")}/"
-                                        isInstagramPost && rawIgId.isNotBlank() ->
-                                            "https://www.instagram.com/p/$rawIgId/"
-                                        !post.postId.startsWith("manual_") && rawTtId.all { it.isDigit() } && rawTtId.isNotBlank() ->
-                                            if (isStory) "https://www.tiktok.com/@${post.author}/story/$rawTtId"
-                                            else "https://www.tiktok.com/@${post.author}/video/$rawTtId"
-                                        else -> ""
-                                    }
-                                }
+                                val url = resolvePostShareUrl(post)
                                 val retryPlatform = when {
                                     isTwitterPost || TwitterResolver.isTwitterUrl(url) -> Platform.TWITTER.name
                                     isInstagramPost || InstagramResolver.isInstagramUrl(url) -> Platform.INSTAGRAM.name
@@ -581,6 +602,7 @@ fun PostScreen(
                                             audioOnly = audioOnly && retryPlatform != Platform.TWITTER.name,
                                             sourceUrl = url,
                                             platform = retryPlatform,
+                                            replaceExisting = true,
                                         )
                                     }
                                 }
@@ -739,11 +761,45 @@ private fun formatProgressMetric(p: DownloadProgress): String {
     return if (p.bytesRead > 0L) formatBytes(p.bytesRead) else p.stage
 }
 
+internal fun resolvePostShareUrl(post: Post): String {
+    val canonicalStored = MediaUrlUtil.canonicalizePostUrl(post.sourceUrl).ifBlank { post.sourceUrl.trim() }
+    if (canonicalStored.isNotBlank() && (
+        TiktokResolver.isTiktokUrl(canonicalStored) ||
+            TwitterResolver.isTwitterUrl(canonicalStored) ||
+            InstagramResolver.isInstagramUrl(canonicalStored)
+        )
+    ) {
+        return canonicalStored
+    }
+    val isTwitterPost = post.postId.startsWith("tw_") || post.postId.startsWith("manual_tw_")
+    val isInstagramPost = post.postId.startsWith("ig_") || post.postId.startsWith("manual_ig_")
+    val rawTwId = post.postId.removePrefix("tw_${post.author}_")
+    val rawIgId = post.postId.removePrefix("ig_${post.author}_")
+    val rawTtId = post.postId.removePrefix("tt_${post.author}_")
+    val isStory = !isTwitterPost && (post.type == "STORY" || post.caption.contains("story", ignoreCase = true))
+    return when {
+        TwitterResolver.isTwitterUrl(post.caption) -> TwitterResolver.extractUrl(post.caption)
+        InstagramResolver.isInstagramUrl(post.caption) -> InstagramResolver.extractUrl(post.caption)
+        TiktokResolver.isTiktokUrl(post.caption) -> TiktokResolver.extractUrl(post.caption)
+        isTwitterPost && rawTwId.all { it.isDigit() } && rawTwId.isNotBlank() ->
+            "https://x.com/${post.author}/status/$rawTwId"
+        isInstagramPost && rawIgId.startsWith("story_") ->
+            "https://www.instagram.com/stories/${post.author}/${rawIgId.removePrefix("story_")}/"
+        isInstagramPost && rawIgId.isNotBlank() ->
+            "https://www.instagram.com/p/$rawIgId/"
+        !post.postId.startsWith("manual_") && rawTtId.all { it.isDigit() } && rawTtId.isNotBlank() ->
+            if (isStory) "https://www.tiktok.com/@${post.author}/story/$rawTtId"
+            else "https://www.tiktok.com/@${post.author}/video/$rawTtId"
+        else -> canonicalStored
+    }
+}
+
 @Composable
 private fun PostCard(
     post: Post,
     authorAccount: Account?,
     progress: DownloadProgress? = null,
+    onCopyLink: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
 ) {
@@ -855,7 +911,12 @@ private fun PostCard(
                     }
                 }
 
-                if (onDelete != null) {
+                if (onDelete != null || onCopyLink != null || onRetry != null) {
+                    val copyLabel = if (post.type == "STORY" || post.postId.contains("story", ignoreCase = true)) {
+                        "Salin Link Story"
+                    } else {
+                        "Salin Link Postingan"
+                    }
                     Box {
                         IconButton(onClick = { menuExpanded = true }, modifier = Modifier.size(48.dp)) {
                             Icon(Icons.Filled.MoreVert, "Menu item", tint = Ra.colors.textSecondary)
@@ -876,14 +937,26 @@ private fun PostCard(
                                         },
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text("Hapus dari Riwayat", color = Ra.colors.danger) },
-                                    leadingIcon = { Icon(Icons.Filled.Delete, null, tint = Ra.colors.danger) },
-                                    onClick = {
-                                        menuExpanded = false
-                                        onDelete()
-                                    },
-                                )
+                                if (onCopyLink != null) {
+                                    DropdownMenuItem(
+                                        text = { Text(copyLabel, color = Ra.colors.text) },
+                                        leadingIcon = { Icon(Icons.Filled.ContentCopy, null, tint = Ra.colors.textSecondary) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onCopyLink()
+                                        },
+                                    )
+                                }
+                                if (onDelete != null) {
+                                    DropdownMenuItem(
+                                        text = { Text("Hapus dari Riwayat", color = Ra.colors.danger) },
+                                        leadingIcon = { Icon(Icons.Filled.Delete, null, tint = Ra.colors.danger) },
+                                        onClick = {
+                                            menuExpanded = false
+                                            onDelete()
+                                        },
+                                    )
+                                }
                             }
                         }
                     }

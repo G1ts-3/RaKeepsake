@@ -533,4 +533,35 @@ class InstagramResolverTest {
         assertEquals("story_987654321", items[0].id)
         assertTrue(items[0].isStory)
     }
+
+    @Test
+    fun mobileApiHeadersAndInlineDashManifest_preventCsrfAndInlineXmlFailure() {
+        val sess = InstagramResolver.parseSession("444%3AmobTok%3A1")!!
+        val mobHeaders = id.rakeepsake.shared.net.SharedInstagramResolver.buildApiHeaders(
+            session = sess,
+            useMobileAppUa = true,
+        )
+        assertEquals(
+            id.rakeepsake.shared.net.SharedInstagramResolver.IG_ANDROID_APP_ID,
+            mobHeaders["X-IG-App-ID"],
+        )
+        assertFalse(mobHeaders.containsKey("Origin"))
+        assertFalse(mobHeaders.containsKey("Sec-Fetch-Site"))
+        assertTrue(mobHeaders["Cookie"].orEmpty().contains("sessionid=444%3AmobTok%3A1"))
+
+        val inlineBroadcastJson = kotlinx.serialization.json.Json { ignoreUnknownKeys = true }.parseToJsonElement(
+            """
+            {
+              "id": "18000012345",
+              "broadcast_status": "active",
+              "broadcast_owner": { "username": "jkt48.nala" },
+              "dash_manifest": "<?xml version=\"1.0\"?><MPD type=\"dynamic\"></MPD>"
+            }
+            """.trimIndent(),
+        ) as kotlinx.serialization.json.JsonObject
+        val status = InstagramResolver.parseBroadcastObject(inlineBroadcastJson, "jkt48.nala")
+        assertNotNull(status)
+        assertTrue(status!!.live)
+        assertTrue(status.streamUrl.orEmpty().startsWith("<?xml"))
+    }
 }

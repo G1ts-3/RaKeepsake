@@ -12,6 +12,7 @@ import id.rakeepsake.data.AppContainer
 import id.rakeepsake.data.Platform
 import id.rakeepsake.data.Post
 import id.rakeepsake.net.PlatformApi
+import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.data.Account
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -92,13 +93,22 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                         continue
                     }
 
-                    val hasVideoMedia = ref.mediaUrls.any {
-                        !it.contains("pbs.twimg.com", ignoreCase = true) &&
-                            (it.contains(".mp4", ignoreCase = true) || it.contains("video.twimg.com", ignoreCase = true))
+                    val hasVideoMedia = ref.mediaUrls.any { u ->
+                        val lowerPath = u.substringBefore('?').lowercase()
+                        !u.contains("pbs.twimg.com", ignoreCase = true) &&
+                            !lowerPath.endsWith(".jpg") &&
+                            !lowerPath.endsWith(".jpeg") &&
+                            !lowerPath.endsWith(".png") &&
+                            !lowerPath.endsWith(".webp") &&
+                            !lowerPath.endsWith(".heic") &&
+                            (lowerPath.endsWith(".mp4") || lowerPath.endsWith(".mov") || lowerPath.endsWith(".webm") ||
+                                u.contains(".mp4", ignoreCase = true) ||
+                                u.contains("video.twimg.com", ignoreCase = true))
                     }
+                    val isPhotoOnly = ref.isPhoto && !hasVideoMedia
                     val type = when {
                         ref.isStory -> "STORY"
-                        ref.isPhoto && !hasVideoMedia -> "PHOTO"
+                        isPhotoOnly -> "PHOTO"
                         else -> "VIDEO"
                     }
                     val caption = ref.caption.ifBlank { if (ref.isStory) "Story @${account.handle}" else "Postingan @${account.handle}" }
@@ -109,6 +119,19 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                         ref.isStory -> "https://www.tiktok.com/@${account.handle}/story/${ref.id}"
                         else -> "https://www.tiktok.com/@${account.handle}/video/${ref.id}"
                     }
+                    val canonKey = DownloadDeduplicator.canonicalKeyForResolved(account.platform, ref.id, ref.isStory)
+                    val conflict = DownloadDeduplicator.findConflictingDoneOrActive(
+                        context = context,
+                        db = container.db,
+                        excludePostId = postId,
+                        canonicalKey = canonKey,
+                        candidateUrls = listOf(sourcePageUrl),
+                    )
+                    if (conflict != null) {
+                        android.util.Log.d("RaPostWatch", "Lewati duplikat $postId: sudah ada di ${conflict.postId} (${conflict.status})")
+                        continue
+                    }
+                    val cleanMediaUrls = MediaUrlUtil.dedupeMediaUrls(ref.mediaUrls)
                     container.db.posts().insert(
                         Post(
                             postId = postId,
@@ -121,12 +144,12 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                             sourceUrl = sourcePageUrl,
                         ),
                     )
-                    val downloadUrl = if (ref.mediaUrls.isNotEmpty()) {
-                        ref.mediaUrls.joinToString("\n")
+                    val downloadUrl = if (cleanMediaUrls.isNotEmpty()) {
+                        cleanMediaUrls.joinToString("\n")
                     } else {
                         sourcePageUrl
                     }
-                    val ext = if (type == "PHOTO") "jpg" else "mp4"
+                    val ext = if (type == "PHOTO" || isPhotoOnly) "jpg" else "mp4"
                     android.util.Log.d("RaPostWatch", "Enqueue download untuk $postId url: $downloadUrl")
                     enqueueDownload(
                         context,
@@ -225,6 +248,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             mediaCookies: String? = null,
             sourceUrl: String = "",
             platform: String = Platform.TIKTOK.name,
+            replaceExisting: Boolean = false,
         ) {
             val data = Data.Builder()
                 .putString(DownloadWorker.KEY_POST_ID, postId)
@@ -248,7 +272,9 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 .build()
             DownloadProgressHolder.onQueued(postId)
             WorkManager.getInstance(context).enqueueUniqueWork(
-                "dl-$postId", ExistingWorkPolicy.REPLACE, request,
+                "dl-$postId",
+                if (replaceExisting) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+                request,
             )
         }
 
