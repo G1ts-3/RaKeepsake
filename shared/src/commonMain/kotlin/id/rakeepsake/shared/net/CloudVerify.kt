@@ -158,64 +158,9 @@ object CloudVerify {
             ?: errObj["status"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
     }.getOrNull()
 
-    private val STANDARD_NAME_REGEX = Regex(
-        """^(tt|tw|ig|idn|sr)_(live|post|story)_(.+?)_(minggu|senin|selasa|rabu|kamis|jumat|sabtu)_\d{2}-\d{2}-\d{4}(?:_[^.]*)?(?:\s*\(\d+\))?\.([^.]+)$""",
-        RegexOption.IGNORE_CASE,
-    )
-    private val LEGACY_MURANIORI_REGEX = Regex("""^muraniori_TIKTOK_.*\.([^.]+)$""", RegexOption.IGNORE_CASE)
-    private val CALLME_LEGACY_HANDLE_REGEX = Regex("""^callme_\d+\.wann99$""", RegexOption.IGNORE_CASE)
-    private val LEGACY_HANDLE_ALIASES = mapOf(
-        "mura" to "mura_aozura",
-        "muraniori" to "mura_aozura",
-        "yoonieeroll" to "yoonieeroll_",
-        "ihateokra" to "ihateokra_00",
-    )
-
     /**
-     * Memetakan nama berkas & MIME type ke struktur folder Google Drive:
-     * `<akun>/<tt|x|ig|live idn|live sr>/<foto|video|live|audio>`.
+     * Seluruh berkas diunggah langsung ke root folder `RaKeepsake` di Google Drive tanpa membuat subfolder.
      */
-    fun resolveDriveFolderSegments(remoteName: String, mimeType: String = ""): List<String> {
-        val m = STANDARD_NAME_REGEX.find(remoteName.trim())
-        if (m == null) {
-            if (LEGACY_MURANIORI_REGEX.matches(remoteName.trim())) {
-                return listOf("mura_aozura", "tt", "live")
-            }
-            return listOf("lainnya")
-        }
-        val plat = m.groupValues[1].lowercase()
-        val type = m.groupValues[2].lowercase()
-        var handle = m.groupValues[3].lowercase()
-        val ext = m.groupValues[5].lowercase()
-
-        if (CALLME_LEGACY_HANDLE_REGEX.matches(handle)) handle = "callme.wann99"
-        handle = LEGACY_HANDLE_ALIASES[handle] ?: handle
-        if (handle.isBlank()) handle = "tanpa-nama"
-
-        val mimeLow = mimeType.lowercase()
-        val isAudio = ext in setOf("m4a", "mp3", "aac", "ogg", "wav") || mimeLow.startsWith("audio/")
-        val isImage = ext in setOf("jpg", "jpeg", "png", "webp") || mimeLow.startsWith("image/")
-
-        return when (plat) {
-            "tt" -> when {
-                isAudio -> listOf(handle, "tt", "audio")
-                type == "live" -> listOf(handle, "tt", "live")
-                isImage -> listOf(handle, "tt", "foto")
-                else -> listOf(handle, "tt", "video")
-            }
-            "tw" -> when {
-                isImage -> listOf(handle, "x", "foto")
-                isAudio -> listOf(handle, "x", "audio")
-                else -> listOf(handle, "x", "video")
-            }
-            "ig" -> when {
-                isImage -> listOf(handle, "ig", "foto")
-                isAudio -> listOf(handle, "ig", "audio")
-                else -> listOf(handle, "ig", "video")
-            }
-            "idn" -> listOf(handle, "live idn")
-            "sr" -> listOf(handle, "live sr")
-            else -> listOf(handle, plat)
-        }
-    }
+    @Suppress("UNUSED_PARAMETER")
+    fun resolveDriveFolderSegments(remoteName: String, mimeType: String = ""): List<String> = emptyList()
 }

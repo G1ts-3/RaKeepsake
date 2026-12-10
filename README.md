@@ -8,7 +8,7 @@
 
 ![Android](https://img.shields.io/badge/ANDROID-8.0%2B-FFC85A?style=flat-square&labelColor=18120F)
 ![iOS](https://img.shields.io/badge/iOS-15.0%2B%20IPA%20(KMP)-6FD6C2?style=flat-square&labelColor=18120F)
-![Versi](https://img.shields.io/badge/VERSI-0.3.4-FFC85A?style=flat-square&labelColor=18120F)
+![Versi](https://img.shields.io/badge/VERSI-0.3.5-FFC85A?style=flat-square&labelColor=18120F)
 ![Kotlin](https://img.shields.io/badge/KOTLIN-COMPOSE%20%2F%20KMP-6FD6C2?style=flat-square&labelColor=18120F)
 
 **Pantau live, rekam otomatis, unduh postingan baru, backup ke Google Drive. Semuanya rapi di satu pustaka.**

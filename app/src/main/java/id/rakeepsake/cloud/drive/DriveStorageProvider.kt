@@ -11,8 +11,6 @@ import id.rakeepsake.cloud.data.CloudUploadDao
 import id.rakeepsake.net.Http
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -81,9 +79,6 @@ class DriveStorageProvider(
         .writeTimeout(120, TimeUnit.SECONDS)
         .build()
 
-    private val folderMutex = Mutex()
-    private val subfolderCache = java.util.concurrent.ConcurrentHashMap<String, String>()
-
     override suspend fun isConnected(): Boolean {
         val snap = cloudSettings.snapshot()
         if (!snap.cloudEnabled) return false
@@ -116,10 +111,8 @@ class DriveStorageProvider(
             return res2
         }
 
-        // 2. Pastikan folder "RaKeepsake" dan subfoldernya (<akun>/<platform>/<foto|video|live|audio>) tersedia di Drive.
-        val rootFolderId = ensureRaKeepsakeFolder(::withAuthRetry)
-        val subSegments = id.rakeepsake.shared.net.CloudVerify.resolveDriveFolderSegments(remoteName, mimeType)
-        val folderId = ensureNestedFolders(rootFolderId, subSegments, ::withAuthRetry)
+        // 2. Pastikan folder "RaKeepsake" tersedia di Drive; unggah langsung ke root RaKeepsake tanpa subfolder.
+        val folderId = ensureRaKeepsakeFolder(::withAuthRetry)
 
         var sessionUri = cloudUploadDao.byLocalPath(localKey)?.sessionUri?.takeIf { it.isNotBlank() }
         var offset = 0L
@@ -308,37 +301,6 @@ class DriveStorageProvider(
             return folderId
         }
         throw TransientCloudException("Gagal menyiapkan folder RaKeepsake di Drive.")
-    }
-
-    private suspend fun ensureNestedFolders(
-        rootFolderId: String,
-        segments: List<String>,
-        withAuthRetry: suspend (suspend (String) -> Pair<Int, String?>) -> String?,
-    ): String {
-        var currentParent = rootFolderId
-        val keyBuilder = StringBuilder(rootFolderId)
-        for (rawSegment in segments) {
-            val segment = rawSegment.trim()
-            if (segment.isBlank()) continue
-            keyBuilder.append('/').append(segment.lowercase())
-            val cacheKey = keyBuilder.toString()
-            val cached = subfolderCache[cacheKey]
-            if (!cached.isNullOrBlank()) {
-                currentParent = cached
-                continue
-            }
-            val resolvedId = folderMutex.withLock {
-                subfolderCache[cacheKey]?.takeIf { it.isNotBlank() } ?: run {
-                    val id = withAuthRetry { t ->
-                        findOrCreateFolderWithToken(t, parentId = currentParent, folderName = segment)
-                    } ?: throw TransientCloudException("Gagal menyiapkan folder '$segment' di Drive.")
-                    subfolderCache[cacheKey] = id
-                    id
-                }
-            }
-            currentParent = resolvedId
-        }
-        return currentParent
     }
 
     private fun verifyFolderNotTrashed(token: String, savedId: String): Pair<Int, String?> {

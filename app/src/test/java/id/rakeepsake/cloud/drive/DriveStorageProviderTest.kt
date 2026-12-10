@@ -91,46 +91,34 @@ class DriveStorageProviderTest {
     }
 
     @Test
-    fun resolveDriveFolderSegments_mapsAccountsPlatformsAndMediaTypesCorrectly() {
+    fun resolveDriveFolderSegments_uploadsDirectlyToRaKeepsakeRootWithoutSubfolders() {
         assertEquals(
-            listOf("abyvree", "tt", "foto"),
+            emptyList<String>(),
             DriveStorageProvider.resolveDriveFolderSegments("tt_post_abyvree_sabtu_28-11-2026_01.jpg", "image/jpeg"),
         )
         assertEquals(
-            listOf("abyvree", "tt", "video"),
+            emptyList<String>(),
             DriveStorageProvider.resolveDriveFolderSegments("tt_story_abyvree_sabtu_28-11-2026_02.mp4", "video/mp4"),
         )
         assertEquals(
-            listOf("abyvree", "tt", "live"),
+            emptyList<String>(),
             DriveStorageProvider.resolveDriveFolderSegments("tt_live_abyvree_sabtu_28-11-2026.mp4", "video/mp4"),
         )
         assertEquals(
-            listOf("abyvree", "tt", "audio"),
+            emptyList<String>(),
             DriveStorageProvider.resolveDriveFolderSegments("tt_story_abyvree_senin_30-11-2026_audio.m4a", "audio/mp4"),
         )
         assertEquals(
-            listOf("enchrypte", "x", "video"),
+            emptyList<String>(),
             DriveStorageProvider.resolveDriveFolderSegments("tw_post_enchrypte_senin_07-12-2026_1796646991650.mp4", "video/mp4"),
         )
         assertEquals(
-            listOf("pitshot_jkt48", "x", "foto"),
-            DriveStorageProvider.resolveDriveFolderSegments("tw_post_pitshot_jkt48_rabu_02-12-2026_02 (1).jpg", "image/jpeg"),
-        )
-        assertEquals(
-            listOf("jkt48.nala", "ig", "foto"),
+            emptyList<String>(),
             DriveStorageProvider.resolveDriveFolderSegments("ig_post_jkt48.nala_rabu_02-12-2026_01.webp", "image/webp"),
         )
         assertEquals(
-            listOf("jkt48_ella", "live idn"),
+            emptyList<String>(),
             DriveStorageProvider.resolveDriveFolderSegments("idn_live_jkt48_ella_minggu_06-12-2026.mp4", "video/mp4"),
-        )
-        assertEquals(
-            listOf("mura_aozura", "tt", "live"),
-            DriveStorageProvider.resolveDriveFolderSegments("tt_live_mura_minggu_06-12-2026.mp4", "video/mp4"),
-        )
-        assertEquals(
-            listOf("yoonieeroll_", "tt", "live"),
-            DriveStorageProvider.resolveDriveFolderSegments("tt_live_yoonieeroll_minggu_29-11-2026.mp4", "video/mp4"),
         )
     }
 
