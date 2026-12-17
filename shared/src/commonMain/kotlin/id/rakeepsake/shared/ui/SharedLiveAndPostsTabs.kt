@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
@@ -23,17 +24,21 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Podcasts
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -45,9 +50,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import id.rakeepsake.data.Platform
 import id.rakeepsake.data.SharedAccount
 import id.rakeepsake.shared.SharedAppController
 import id.rakeepsake.shared.net.SharedInstagramResolver
+import id.rakeepsake.shared.net.SharedPlatformApi
 import id.rakeepsake.shared.net.SharedTiktokResolver
 import id.rakeepsake.shared.net.SharedTwitterResolver
 import id.rakeepsake.util.HumanizerCore
@@ -266,7 +273,16 @@ fun SharedPostsTab(
 ) {
     val scope = rememberCoroutineScope()
     val posts by controller.posts.collectAsState()
+    val bulkArchive by controller.bulkArchiveState.collectAsState()
+    val pendingBulk by controller.pendingBulkTarget.collectAsState()
     var inputUrl by remember { mutableStateOf("") }
+    var confirmBulkTarget by remember { mutableStateOf<Pair<Platform, String>?>(null) }
+
+    LaunchedEffect(pendingBulk) {
+        val target = pendingBulk ?: return@LaunchedEffect
+        confirmBulkTarget = target
+        controller.consumePendingBulkTarget()
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
@@ -317,12 +333,17 @@ fun SharedPostsTab(
                         Button(
                             onClick = {
                                 val raw = inputUrl.trim()
-                                val valid = SharedTiktokResolver.isTiktokUrl(raw) ||
+                                val profileTarget = SharedPlatformApi.detectBulkProfileTarget(raw)
+                                val valid = profileTarget != null ||
+                                    SharedTiktokResolver.isTiktokUrl(raw) ||
                                     SharedTwitterResolver.isTwitterUrl(raw) ||
                                     SharedInstagramResolver.isInstagramUrl(raw) ||
                                     SharedTiktokResolver.videoIdFrom(raw) != null
                                 if (!valid) {
                                     controller.showBanner("Masukkan tautan TikTok, X/Twitter, atau Instagram yang valid.")
+                                } else if (profileTarget != null) {
+                                    confirmBulkTarget = profileTarget
+                                    inputUrl = ""
                                 } else {
                                     controller.enqueueManualUrl(raw)
                                     inputUrl = ""
@@ -347,6 +368,48 @@ fun SharedPostsTab(
                             shape = RoundedCornerShape(12.dp),
                         ) {
                             Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(18.dp))
+                        }
+                    }
+                }
+            }
+        }
+
+        bulkArchive?.let { st ->
+            item(key = "bulk_archive_banner") {
+                val platShort = SharedPlatformApi.bulkPlatformShortName(st.platform)
+                Surface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(14.dp),
+                    color = Ra.colors.surface,
+                    border = BorderStroke(1.dp, if (st.error != null) Ra.colors.danger else Ra.colors.sun.copy(alpha = 0.6f)),
+                ) {
+                    Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                            Text(
+                                "Arsip $platShort @${st.handle} · ${st.downloaded} selesai (${st.skipped} ada)",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = if (st.error != null) Ra.colors.danger else Ra.colors.sun,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (st.running) {
+                                TextButton(onClick = { controller.cancelBulkArchive() }) {
+                                    Text("Hentikan", color = Ra.colors.danger)
+                                }
+                            } else {
+                                IconButton(onClick = { controller.dismissBulkBanner() }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Rounded.Close, contentDescription = "Tutup", tint = Ra.colors.textMuted)
+                                }
+                            }
+                        }
+                        if (st.running) {
+                            LinearProgressIndicator(
+                                color = Ra.colors.sun,
+                                trackColor = Ra.colors.surfaceAlt,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                        }
+                        if (st.message.isNotBlank()) {
+                            Text(st.message, style = MaterialTheme.typography.bodySmall, color = Ra.colors.textSecondary, maxLines = 2)
                         }
                     }
                 }
@@ -424,5 +487,34 @@ fun SharedPostsTab(
                 }
             }
         }
+    }
+
+    confirmBulkTarget?.let { (targetPlatform, targetHandle) ->
+        val platShort = SharedPlatformApi.bulkPlatformShortName(targetPlatform)
+        AlertDialog(
+            onDismissRequest = { confirmBulkTarget = null },
+            containerColor = Ra.colors.surface,
+            title = { Text("Unduh Semua Postingan $platShort?", color = Ra.colors.text) },
+            text = {
+                Text(
+                    "Semua foto & video yang ada pada akun $platShort @$targetHandle akan dipindai dan diunduh secara bertahap (postingan yang sudah tersimpan akan dilewati).",
+                    color = Ra.colors.textSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmBulkTarget = null
+                        controller.startBulkArchive(targetPlatform, targetHandle)
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                ) {
+                    Text("Unduh Semua")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBulkTarget = null }) { Text("Batal") }
+            },
+        )
     }
 }

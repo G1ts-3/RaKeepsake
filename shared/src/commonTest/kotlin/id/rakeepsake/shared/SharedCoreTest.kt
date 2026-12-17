@@ -11,6 +11,7 @@ import id.rakeepsake.shared.net.ReleaseFetchOutcome
 import id.rakeepsake.shared.net.ReleaseInfo
 import id.rakeepsake.shared.net.SharedInstagramResolver
 import id.rakeepsake.shared.net.SharedInstagramResolver.AuthRejectKind
+import id.rakeepsake.shared.net.SharedPlatformApi
 import id.rakeepsake.shared.net.SharedTiktokResolver
 import id.rakeepsake.shared.net.SharedTwitterResolver
 import id.rakeepsake.shared.net.VerifyOutcome
@@ -26,6 +27,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class SharedCoreTest {
@@ -380,5 +382,191 @@ class SharedCoreTest {
             "7716926365173353735",
             SharedTiktokResolver.videoIdFrom("https://m.tiktok.com/share/item?share_item_id=7716926365173353735&user_id=6940509177513477122"),
         )
+    }
+
+    @Test
+    fun twitterArchivePageParserExtractsPhotoVideoAndCursorAndFiltersReservedHandles() {
+        val fxPageJson = """
+            {
+              "code": 200,
+              "results": [
+                {
+                  "id": "2001",
+                  "text": "Foto",
+                  "created_timestamp": 1797400000,
+                  "author": { "screen_name": "Delynn_JKT48" },
+                  "media": { "all": [ { "type": "photo", "url": "https://pbs.twimg.com/media/pic_x.jpg" } ] }
+                },
+                {
+                  "id": "2002",
+                  "text": "GIF",
+                  "created_timestamp": 1797390000,
+                  "author": { "screen_name": "Delynn_JKT48" },
+                  "media": {
+                    "all": [
+                      { "type": "gif", "formats": [ { "container": "mp4", "bitrate": 0, "url": "https://video.twimg.com/tweet_video/g.mp4" } ] }
+                    ]
+                  }
+                }
+              ],
+              "cursor": { "top": "T1", "bottom": "B2" }
+            }
+        """.trimIndent()
+        val parsed = SharedTwitterResolver.parseFxTwitterMediaPage(fxPageJson, "delynn_jkt48")
+        assertNotNull(parsed)
+        assertTrue(parsed.hasMore)
+        assertEquals("B2", parsed.nextCursor)
+        assertEquals(2, parsed.posts.size)
+        assertTrue(parsed.posts[0].isPhoto)
+        assertFalse(parsed.posts[1].isPhoto)
+        assertEquals("Delynn_JKT48", SharedTwitterResolver.extractAuthorHandle("https://x.com/Delynn_JKT48/media"))
+        assertNull(SharedTwitterResolver.extractAuthorHandle("https://x.com/following"))
+    }
+
+    @Test
+    fun tiktokCreatorAndTikWmArchiveParsersExtractMediaAudioAndCursors() {
+        val creatorJson = """
+            {
+              "statusCode": 0,
+              "hasMorePrevious": true,
+              "itemList": [
+                {
+                  "id": "7410000000000000001",
+                  "desc": "Foto slide",
+                  "createTime": 1797500000,
+                  "author": { "uniqueId": "jkt48.official" },
+                  "imagePost": {
+                    "images": [
+                      { "imageURL": { "urlList": ["https://p16-sign.tiktokcdn.com/s1.jpg"] } },
+                      { "imageURL": { "urlList": ["https://p16-sign.tiktokcdn.com/s2.jpg"] } }
+                    ]
+                  },
+                  "music": { "playUrl": "https://sf16-ies-music.tiktokcdn.com/a.mp3" }
+                },
+                {
+                  "id": "7410000000000000002",
+                  "desc": "Video baru",
+                  "createTime": 1797400000,
+                  "author": { "uniqueId": "jkt48.official" },
+                  "video": { "playAddr": "https://v16.tiktokcdn.com/vid.mp4" },
+                  "music": { "playUrl": "https://sf16-ies-music.tiktokcdn.com/b.mp3" }
+                },
+                {
+                  "id": "7410000000000000003",
+                  "desc": "Akun lain",
+                  "createTime": 1797399999,
+                  "author": { "uniqueId": "other_user" },
+                  "video": { "playAddr": "https://v16.tiktokcdn.com/skip.mp4" }
+                }
+              ]
+            }
+        """.trimIndent()
+        val creatorPage = SharedPlatformApi.parseTikTokCreatorItemListPage(creatorJson, "jkt48.official")
+        assertNotNull(creatorPage)
+        assertTrue(creatorPage.hasMore)
+        assertEquals("1797399998000", creatorPage.nextCursor)
+        assertEquals(2, creatorPage.posts.size)
+        assertTrue(creatorPage.posts[0].isPhoto)
+        assertEquals(2, creatorPage.posts[0].mediaUrls.size)
+        assertEquals("https://sf16-ies-music.tiktokcdn.com/a.mp3", creatorPage.posts[0].audioUrl)
+        assertFalse(creatorPage.posts[1].isPhoto)
+        assertEquals(listOf("https://v16.tiktokcdn.com/vid.mp4"), creatorPage.posts[1].mediaUrls)
+
+        val tikWmJson = """
+            {
+              "code": 0,
+              "data": {
+                "hasMore": true,
+                "cursor": "1797300000000",
+                "videos": [
+                  {
+                    "video_id": "7410000000000000010",
+                    "title": "Rekap",
+                    "create_time": 1797350000,
+                    "author": { "unique_id": "jkt48.official" },
+                    "play": "https://tikwm.example/v10.mp4",
+                    "music": "https://tikwm.example/m10.mp3"
+                  }
+                ]
+              }
+            }
+        """.trimIndent()
+        val tikWmPage = SharedPlatformApi.parseTikWmUserPostsPage(tikWmJson, "jkt48.official")
+        assertNotNull(tikWmPage)
+        assertTrue(tikWmPage.hasMore)
+        assertEquals("1797300000000", tikWmPage.nextCursor)
+        assertEquals(1, tikWmPage.posts.size)
+        assertEquals("https://tikwm.example/m10.mp3", tikWmPage.posts[0].audioUrl)
+    }
+
+    @Test
+    fun detectBulkProfileTargetAcceptsProfileUrlsAndRejectsSinglePostsAndLive() {
+        assertEquals(Platform.TWITTER to "officialJKT48", SharedPlatformApi.detectBulkProfileTarget("https://x.com/officialJKT48"))
+        assertEquals(Platform.TIKTOK to "jkt48.official", SharedPlatformApi.detectBulkProfileTarget("https://www.tiktok.com/@jkt48.official?lang=id"))
+        assertEquals(Platform.INSTAGRAM to "jkt48.nala", SharedPlatformApi.detectBulkProfileTarget("https://www.instagram.com/jkt48.nala/"))
+
+        assertNull(SharedPlatformApi.detectBulkProfileTarget("https://x.com/officialJKT48/status/2001234567890123456"))
+        assertNull(SharedPlatformApi.detectBulkProfileTarget("https://t.co/abcd"))
+        assertNull(SharedPlatformApi.detectBulkProfileTarget("https://www.tiktok.com/@jkt48.official/video/7410000000000000001"))
+        assertNull(SharedPlatformApi.detectBulkProfileTarget("https://www.tiktok.com/@jkt48.official/live"))
+        assertNull(SharedPlatformApi.detectBulkProfileTarget("https://vt.tiktok.com/ZSYabc123/"))
+        assertNull(SharedPlatformApi.detectBulkProfileTarget("https://www.instagram.com/p/C8AbCdEf123/"))
+        assertNull(SharedPlatformApi.detectBulkProfileTarget("https://www.instagram.com/reel/C8AbCdEf123/"))
+        assertNull(SharedPlatformApi.detectBulkProfileTarget("https://www.instagram.com/stories/jkt48.nala/"))
+        assertNull(SharedPlatformApi.detectBulkProfileTarget("https://www.instagram.com/stories/jkt48.nala/341234567890/"))
+        assertNull(SharedPlatformApi.detectBulkProfileTarget("https://www.instagram.com/explore/"))
+    }
+
+    @Test
+    fun instagramFeedItemsPageExtractsGraphQlAndRestPaginationCursors() {
+        val gqlFeed = """
+            {
+              "data": {
+                "xdt_api__v1__feed__user_timeline_graphql_connection": {
+                  "page_info": { "has_next_page": true, "end_cursor": "CUR_GQL_2" },
+                  "edges": [
+                    {
+                      "node": {
+                        "pk": "1001",
+                        "code": "C8Post1",
+                        "media_type": 1,
+                        "taken_at": 1797500000,
+                        "user": { "username": "jkt48.nala" },
+                        "image_versions2": {
+                          "candidates": [ { "url": "https://scontent.cdninstagram.com/p1.jpg", "width": 1080, "height": 1080 } ]
+                        }
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+        """.trimIndent()
+        val page1 = SharedInstagramResolver.parseFeedItemsPage(gqlFeed, "jkt48.nala")
+        assertTrue(page1.hasMore)
+        assertEquals("CUR_GQL_2", page1.nextCursor)
+        assertEquals(listOf("C8Post1"), page1.posts.map { it.id })
+
+        val restFeed = """
+            {
+              "more_available": true,
+              "next_max_id": "MAX_999",
+              "items": [
+                {
+                  "pk": "1002",
+                  "code": "C8Reel2",
+                  "media_type": 2,
+                  "taken_at": 1797400000,
+                  "user": { "username": "jkt48.nala" },
+                  "video_versions": [ { "url": "https://scontent.cdninstagram.com/v2.mp4", "width": 1080, "height": 1920 } ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val page2 = SharedInstagramResolver.parseFeedItemsPage(restFeed, "jkt48.nala")
+        assertTrue(page2.hasMore)
+        assertEquals("MAX_999", page2.nextCursor)
+        assertEquals(1, page2.posts.size)
+        assertFalse(page2.posts[0].isPhoto)
     }
 }

@@ -179,10 +179,13 @@ class MainActivity : ComponentActivity() {
 
         startTab = 0
         tabRequestNonce++
+        val isProfileOnly = id.rakeepsake.shared.net.SharedPlatformApi.detectBulkProfileTarget(link) != null
         if (
-            id.rakeepsake.net.TiktokResolver.isTiktokUrl(link) ||
-            id.rakeepsake.net.TwitterResolver.isTwitterUrl(link) ||
-            id.rakeepsake.net.InstagramResolver.isInstagramUrl(link)
+            !isProfileOnly && (
+                id.rakeepsake.net.TiktokResolver.isTiktokUrl(link) ||
+                    id.rakeepsake.net.TwitterResolver.isTwitterUrl(link) ||
+                    id.rakeepsake.net.InstagramResolver.isInstagramUrl(link)
+                )
         ) {
             pendingLink = null
             appScope.launch(NonCancellable) { enqueue(link) }

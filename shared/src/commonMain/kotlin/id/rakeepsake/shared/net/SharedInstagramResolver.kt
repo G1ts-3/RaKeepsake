@@ -1,7 +1,9 @@
 package id.rakeepsake.shared.net
 
 import id.rakeepsake.net.AccountCheck
+import id.rakeepsake.net.BulkArchiveFetchSummary
 import id.rakeepsake.net.LiveStatus
+import id.rakeepsake.net.MediaArchivePage
 import id.rakeepsake.net.PlatformException
 import id.rakeepsake.net.PostRef
 import id.rakeepsake.net.ResolveException
@@ -10,6 +12,7 @@ import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.shared.util.TextCodec
 import id.rakeepsake.shared.util.TimeUtil
 import id.rakeepsake.shared.util.XmlParser
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.datetime.Instant
@@ -1815,6 +1818,252 @@ object SharedInstagramResolver {
         return collected.values.sortedByDescending { it.createdAt }.take(limit)
     }
 
+    /**
+     * Memindai seluruh postingan Feed, Reels/Video, Carousel, dan Story aktif Instagram
+     * halaman demi halaman (dengan sesi login untuk arsip penuh & akun privat, atau fallback publik).
+     */
+    suspend fun fetchAllMediaPostsPaged(
+        handle: String,
+        sessionCookie: String? = null,
+        maxPages: Int = 250,
+        shouldStop: () -> Boolean = { false },
+        onPage: suspend (pageIndex: Int, page: MediaArchivePage) -> Unit,
+    ): BulkArchiveFetchSummary {
+        val clean = normalizeHandle(handle)
+        if (clean.isBlank()) throw PlatformException("Username Instagram tidak boleh kosong.")
+        val session = parseSession(sessionCookie)
+        val activeSession = if (session != null && !isSessionMarkedExpired(sessionCookie)) {
+            hydrateSession(session)
+        } else null
+
+        val seenIds = HashSet<String>()
+        val seenCursors = HashSet<String>()
+        var pagesFetched = 0
+        var totalPosts = 0
+        var exhausted = false
+        var partialError: String? = null
+        var feedFound = false
+        var source = if (activeSession != null) "ig-graphql" else "ig-public"
+
+        var userId = cacheMutex.withLock { userIdCache[clean.lowercase()] }
+        var embedBackup: EmbedProfileOutcome? = null
+
+        if (userId.isNullOrBlank()) {
+            embedBackup = fetchEmbedProfile(clean)
+            embedBackup?.userId?.takeIf { it.isNotBlank() }?.let { userId = it }
+        }
+        if (userId.isNullOrBlank() && activeSession != null && !isSessionMarkedExpired(sessionCookie)) {
+            userId = resolveUserId(clean, activeSession)
+        }
+
+        // 1. Story aktif 24 jam (bila sesi tersedia & userId ditemukan)
+        if (activeSession != null && !userId.isNullOrBlank() && !isSessionMarkedExpired(sessionCookie) && !shouldStop()) {
+            val stories = runCatchingNonCancel {
+                fetchStoriesForUser(clean, userId!!, activeSession, "https://www.instagram.com/stories/$clean/")
+            }.getOrDefault(emptyList())
+            val uniqueStories = stories.filter { seenIds.add("story_${it.id}") }
+            if (uniqueStories.isNotEmpty()) {
+                pagesFetched++
+                totalPosts += uniqueStories.size
+                onPage(pagesFetched, MediaArchivePage(uniqueStories, hasMore = true, rawItemCount = uniqueStories.size))
+            }
+        }
+
+        // 2. Paginasi GraphQL Timeline Feed (PolarisProfilePostsQuery)
+        if (!isSessionMarkedExpired(sessionCookie) && !shouldStop()) {
+            var afterCursor: String? = null
+            var gqlPages = 0
+            while (pagesFetched < maxPages && !shouldStop()) {
+                val afterJson = afterCursor?.let { JsonPrimitive(it).toString() } ?: "null"
+                val vars = """{"after":$afterJson,"before":null,"data":{"count":12,"include_reel_media_seen_timestamp":true,"include_relationship_info":true,"latest_besties_reel_media":true,"latest_reel_media":true},"first":null,"last":null,"username":"$clean","__relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider":false,"__relay_internal__pv__PolarisMultiCaptionCarouselEnabledrelayprovider":false,"__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider":false,"__relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider":false,"__relay_internal__pv__PolarisSEOIsCrawlerrelayprovider":false,"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider":false,"__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider":false}"""
+                var body: String? = null
+                val delays = longArrayOf(0L, 1500L)
+                for (attempt in delays.indices) {
+                    if (delays[attempt] > 0L) delay(delays[attempt])
+                    if (shouldStop() || isSessionMarkedExpired(sessionCookie)) break
+                    body = queryGraphQl(
+                        docId = DOC_PROFILE_POSTS,
+                        variablesJson = vars,
+                        session = activeSession,
+                        referer = "https://www.instagram.com/$clean/",
+                        friendlyName = "PolarisProfilePostsQuery",
+                    )
+                    if (!body.isNullOrBlank()) break
+                }
+                if (body.isNullOrBlank() || isSessionMarkedExpired(sessionCookie)) {
+                    if (gqlPages > 0) partialError = "Pemindaian Feed IG berhenti sementara pada halaman ${gqlPages + 1}."
+                    break
+                }
+                if (userId.isNullOrBlank()) {
+                    val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+                    val ownerObj = root?.let { findFirstObjectWithKey(it, "username") }
+                    if (ownerObj?.str("username").equals(clean, ignoreCase = true)) {
+                        userId = ownerObj?.str("pk")?.ifBlank { ownerObj.str("id") }?.takeIf { it.isNotBlank() }
+                        if (userId != null) cacheMutex.withLock { userIdCache[clean.lowercase()] = userId!! }
+                    }
+                }
+                val page = parseFeedItemsPage(body, clean)
+                if (page.rawItemCount == 0 && page.posts.isEmpty()) {
+                    if (gqlPages > 0) exhausted = true
+                    break
+                }
+                gqlPages++
+                feedFound = true
+                pagesFetched++
+                val unique = page.posts.filter { seenIds.add(it.id) }
+                totalPosts += unique.size
+                onPage(pagesFetched, page.copy(posts = unique))
+
+                val nextCur = page.nextCursor
+                if (!page.hasMore || nextCur == null || !seenCursors.add("gql_$nextCur")) {
+                    exhausted = true
+                    break
+                }
+                afterCursor = nextCur
+                delay(750L)
+            }
+        }
+
+        // 3. Fallback REST Feed API (/api/v1/feed/user/$userId/) bila GraphQL feed belum menghasilkan item
+        if (!feedFound && activeSession != null && !userId.isNullOrBlank() &&
+            !isSessionMarkedExpired(sessionCookie) &&
+            TimeUtil.currentTimeMillis() >= feedApiRateLimitUntilMs &&
+            !shouldStop()
+        ) {
+            source = "ig-rest-feed"
+            var nextMaxId: String? = null
+            var restPages = 0
+            while (pagesFetched < maxPages && !shouldStop()) {
+                val maxIdParam = nextMaxId?.let { "&max_id=${TextCodec.encodeUrlParam(it)}" }.orEmpty()
+                var page: MediaArchivePage? = null
+                for ((baseUrl, mobUa) in listOf(
+                    "https://www.instagram.com/api/v1/feed/user/$userId/?count=24$maxIdParam" to false,
+                    "https://i.instagram.com/api/v1/feed/user/$userId/?count=24$maxIdParam" to true,
+                )) {
+                    val raw = runCatchingNonCancel {
+                        KtorHttp.getRaw(
+                            baseUrl,
+                            referer = "https://www.instagram.com/$clean/",
+                            headers = buildApiHeaders(activeSession, useMobileAppUa = mobUa),
+                            followRedirects = false,
+                        )
+                    }.getOrNull() ?: continue
+                    val rej = detectAuthRejection(raw)
+                    if (rej != AuthRejectKind.NONE) {
+                        if (rej == AuthRejectKind.RATE_LIMIT) {
+                            feedApiRateLimitUntilMs = TimeUtil.currentTimeMillis() + RATE_LIMIT_COOLDOWN_MS
+                        }
+                        markSessionAuthRejected(activeSession, rej)
+                        break
+                    }
+                    if (raw.isSuccessful && raw.body.isNotBlank()) {
+                        val candidate = parseFeedItemsPage(raw.body, clean)
+                        if (candidate.posts.isNotEmpty() || candidate.rawItemCount > 0) {
+                            page = candidate
+                            break
+                        }
+                    }
+                }
+                if (page == null) {
+                    if (restPages > 0) partialError = "Pemindaian REST Feed IG tertahan sementara."
+                    break
+                }
+                restPages++
+                feedFound = true
+                pagesFetched++
+                val unique = page.posts.filter { seenIds.add(it.id) }
+                totalPosts += unique.size
+                onPage(pagesFetched, page.copy(posts = unique))
+
+                val nextCur = page.nextCursor
+                if (!page.hasMore || nextCur == null || !seenCursors.add("rest_$nextCur")) {
+                    exhausted = true
+                    break
+                }
+                nextMaxId = nextCur
+                delay(750L)
+            }
+        }
+
+        // 4. Paginasi tab Reels (Clips) agar Reels-only yang tidak tampil di grid juga terunduh
+        if (activeSession != null && !userId.isNullOrBlank() && !isSessionMarkedExpired(sessionCookie) &&
+            pagesFetched < maxPages && !shouldStop()
+        ) {
+            var clipsCursor: String? = null
+            var clipsExhausted = false
+            while (pagesFetched < maxPages && !shouldStop() && !isSessionMarkedExpired(sessionCookie)) {
+                val afterJson = clipsCursor?.let { JsonPrimitive(it).toString() } ?: "null"
+                val vars = """{"after":$afterJson,"before":null,"data":{"include_feed_video":true,"page_size":12,"target_user_id":"$userId"},"first":null,"last":null,"__relay_internal__pv__PolarisLinksInMediaEnabledrelayprovider":false,"__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider":false,"__relay_internal__pv__PolarisReelsRecoDebugOverlayEnabledrelayprovider":false,"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider":false,"__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider":false}"""
+                val gqlClips = queryGraphQl(
+                    docId = DOC_CLIPS_PAGINATION,
+                    variablesJson = vars,
+                    session = activeSession,
+                    referer = "https://www.instagram.com/$clean/reels/",
+                    friendlyName = "PolarisClipsTabRootPaginationQuery",
+                )
+                if (gqlClips.isNullOrBlank() || isSessionMarkedExpired(sessionCookie)) break
+                val page = parseFeedItemsPage(gqlClips, clean)
+                if (page.rawItemCount == 0 && page.posts.isEmpty()) {
+                    clipsExhausted = true
+                    break
+                }
+                pagesFetched++
+                val unique = page.posts.filter { seenIds.add(it.id) }
+                totalPosts += unique.size
+                if (unique.isNotEmpty()) {
+                    onPage(pagesFetched, page.copy(posts = unique))
+                }
+                val nextCur = page.nextCursor
+                if (!page.hasMore || nextCur == null || !seenCursors.add("clips_$nextCur")) {
+                    clipsExhausted = true
+                    break
+                }
+                clipsCursor = nextCur
+                delay(750L)
+            }
+            if (feedFound && clipsExhausted) exhausted = true
+        }
+
+        // 5. Fallback /embed/ publik bila belum ada Feed yang termuat
+        if (!feedFound && !shouldStop()) {
+            val embedOutcome = embedBackup ?: fetchEmbedProfile(clean)
+            if (embedOutcome != null && embedOutcome.posts.isNotEmpty()) {
+                val embedRefs = embedOutcome.posts.mapNotNull { item ->
+                    val ref = if (item.needsVideoResolve) item.ref.copy(mediaUrls = emptyList()) else item.ref
+                    if (seenIds.add(ref.id)) ref else null
+                }
+                if (embedRefs.isNotEmpty()) {
+                    pagesFetched++
+                    totalPosts += embedRefs.size
+                    onPage(pagesFetched, MediaArchivePage(embedRefs, hasMore = false, rawItemCount = embedRefs.size))
+                    partialError = if (activeSession == null) {
+                        "Tanpa Session IG aktif, hanya ${embedRefs.size} postingan publik terbaru yang tersedia. Login Instagram di Setelan untuk mengarsipkan seluruh Feed, Reels, & Story."
+                    } else null
+                }
+            }
+        }
+
+        if (totalPosts == 0 && !shouldStop()) {
+            val err = when {
+                session != null && isSessionMarkedExpired(sessionCookie) ->
+                    "Session ID Instagram kedaluwarsa atau logout. Perbarui lewat Login Instagram di Setelan."
+                activeSession == null ->
+                    "Gagal memuat postingan Instagram @$clean. Untuk akun privat, Story, dan arsip lengkap, Login Instagram di Setelan -> Lanjutan."
+                else ->
+                    "Tidak ada postingan foto/video ditemukan untuk Instagram @$clean."
+            }
+            throw PlatformException(err)
+        }
+
+        return BulkArchiveFetchSummary(
+            pagesFetched = pagesFetched,
+            totalMediaPosts = totalPosts,
+            exhausted = exhausted,
+            source = source,
+            partialError = partialError,
+        )
+    }
+
     suspend fun checkLive(handle: String, sessionCookie: String? = null): LiveStatus {
         val clean = normalizeHandle(handle)
         if (clean.isBlank()) return LiveStatus(false)
@@ -2159,16 +2408,47 @@ object SharedInstagramResolver {
         via = via,
     )
 
-    fun parseFeedItemsJson(body: String, expectedHandle: String?): List<PostRef> {
-        val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull() ?: return emptyList()
+    fun parseFeedItemsJson(body: String, expectedHandle: String?): List<PostRef> =
+        parseFeedItemsPage(body, expectedHandle).posts
+
+    fun parseFeedItemsPage(body: String, expectedHandle: String?): MediaArchivePage {
+        val root = runCatching { json.parseToJsonElement(body) as? JsonObject }.getOrNull()
+            ?: return MediaArchivePage(emptyList())
         val dataObj = root["data"] as? JsonObject
+        val clipsConn = dataObj?.get("xdt_api__v1__clips__user__connection_v2") as? JsonObject
+        val feedConn = dataObj?.get("xdt_api__v1__feed__user_timeline_graphql_connection") as? JsonObject
+        val edgeOwnerTimeline = ((dataObj?.get("user") as? JsonObject) ?: (root["user"] as? JsonObject))
+            ?.get("edge_owner_to_timeline_media") as? JsonObject
+
+        if (edgeOwnerTimeline != null && clipsConn == null && feedConn == null && root["items"] == null) {
+            val edges = edgeOwnerTimeline["edges"] as? JsonArray ?: return MediaArchivePage(emptyList())
+            val out = if (expectedHandle != null) {
+                parseGraphTimelineEdges(edgeOwnerTimeline, expectedHandle)
+            } else {
+                edges.mapNotNull { el ->
+                    val node = (el as? JsonObject)?.get("node") as? JsonObject ?: return@mapNotNull null
+                    parseGraphMediaNode(node, null)?.ref
+                }
+            }
+            val pageInfo = edgeOwnerTimeline["page_info"] as? JsonObject
+            val hasNext = pageInfo?.bool("has_next_page") == true
+            val endCur = pageInfo?.str("end_cursor")?.takeIf { it.isNotBlank() }
+            return MediaArchivePage(
+                posts = out.distinctBy { it.id },
+                nextCursor = if (hasNext) endCur else null,
+                hasMore = hasNext && endCur != null && edges.isNotEmpty(),
+                rawItemCount = edges.size,
+            )
+        }
+
         val arr = (root["items"] as? JsonArray)
             ?: ((root["graphql"] as? JsonObject)?.get("shortcode_media")?.let { JsonArray(listOf(it)) })
-            ?: (dataObj?.get("xdt_api__v1__clips__user__connection_v2") as? JsonObject)?.get("edges") as? JsonArray
-            ?: (dataObj?.get("xdt_api__v1__feed__user_timeline_graphql_connection") as? JsonObject)?.get("edges") as? JsonArray
+            ?: (clipsConn?.get("edges") as? JsonArray)
+            ?: (feedConn?.get("edges") as? JsonArray)
             ?: (dataObj?.get("xdt_shortcode_media")?.let { JsonArray(listOf(it)) })
             ?: (dataObj?.get("xdt_api__v1__media__shortcode__web_info") as? JsonObject)?.get("items") as? JsonArray
-            ?: return emptyList()
+            ?: return MediaArchivePage(emptyList())
+
         val out = mutableListOf<PostRef>()
         for (el in arr) {
             val rawObj = el as? JsonObject ?: continue
@@ -2177,7 +2457,24 @@ object SharedInstagramResolver {
             } ?: rawObj
             parseApiMediaItem(item, expectedHandle, isStory = false)?.let { out.add(it) }
         }
-        return out
+
+        val connPageInfo = (feedConn?.get("page_info") as? JsonObject) ?: (clipsConn?.get("page_info") as? JsonObject)
+        val pagingInfo = root["paging_info"] as? JsonObject
+        val hasMoreConn = connPageInfo?.bool("has_next_page") == true
+        val connCursor = connPageInfo?.str("end_cursor")?.takeIf { it.isNotBlank() }
+        val hasMoreRest = root.bool("more_available") == true || pagingInfo?.bool("more_available") == true
+        val restCursor = root.str("next_max_id").ifBlank { pagingInfo?.str("max_id").orEmpty() }.takeIf { it.isNotBlank() }
+
+        val (hasMore, nextCursor) = when {
+            connPageInfo != null -> (hasMoreConn && connCursor != null) to (if (hasMoreConn) connCursor else null)
+            else -> (hasMoreRest && restCursor != null) to (if (hasMoreRest) restCursor else null)
+        }
+        return MediaArchivePage(
+            posts = out.distinctBy { it.id },
+            nextCursor = nextCursor,
+            hasMore = hasMore && arr.isNotEmpty(),
+            rawItemCount = arr.size,
+        )
     }
 
     fun parseStoryItemsJson(body: String, expectedHandle: String, userId: String): List<PostRef> {
@@ -2311,6 +2608,7 @@ object SharedInstagramResolver {
         var needsVideoResolve = false
 
         val sidecar = (node["edge_sidecar_to_children"] as? JsonObject)?.get("edges") as? JsonArray
+        val isTruncatedSidecar = node.str("__typename") == "GraphSidecar" && sidecar.isNullOrEmpty()
         if (sidecar != null && sidecar.isNotEmpty()) {
             for (childEl in sidecar) {
                 val cNode = (childEl as? JsonObject)?.get("node") as? JsonObject ?: continue
@@ -2331,7 +2629,7 @@ object SharedInstagramResolver {
             if (!vUrl.isNullOrBlank()) {
                 urls.add(vUrl)
                 hasVideo = true
-            } else if (hasVideo) {
+            } else if (hasVideo || isTruncatedSidecar) {
                 needsVideoResolve = true
                 pickGraphImageUrl(node)?.let { urls.add(it) }
             } else {

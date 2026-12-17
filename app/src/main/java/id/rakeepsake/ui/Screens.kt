@@ -73,11 +73,15 @@ import id.rakeepsake.data.Post
 import id.rakeepsake.net.InstagramResolver
 import id.rakeepsake.net.TiktokResolver
 import id.rakeepsake.net.TwitterResolver
+import id.rakeepsake.shared.net.SharedPlatformApi
 import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.util.MediaType
 import id.rakeepsake.util.Storage
 import id.rakeepsake.work.DownloadProgress
 import id.rakeepsake.work.DownloadProgressHolder
+import id.rakeepsake.work.MediaBulkProgressHolder
+import id.rakeepsake.work.MediaBulkState
+import id.rakeepsake.work.PlatformArchiveWorker
 import id.rakeepsake.work.PostWatchWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -109,6 +113,7 @@ fun PostScreen(
     var postFilter by rememberSaveable { mutableStateOf("Semua") }
     var showHeaderMenu by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
+    var confirmBulkArchiveTarget by remember { mutableStateOf<Pair<Platform, String>?>(null) }
     var clipboardSuggestion by remember { mutableStateOf<String?>(null) }
     var pendingPostDeleteId by remember { mutableStateOf<Long?>(null) }
     val deletePostLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
@@ -128,7 +133,12 @@ fun PostScreen(
     }
 
     if (pendingLink != null && link.isBlank()) {
-        link = pendingLink
+        val profileTarget = SharedPlatformApi.detectBulkProfileTarget(pendingLink)
+        if (profileTarget != null) {
+            confirmBulkArchiveTarget = profileTarget
+        } else {
+            link = pendingLink
+        }
         onLinkConsumed()
     }
 
@@ -167,8 +177,22 @@ fun PostScreen(
     }
     val progressMap by DownloadProgressHolder.progress.collectAsState()
     val batchProgress by DownloadProgressHolder.batch.collectAsState()
+    val bulkArchive by MediaBulkProgressHolder.state.collectAsState()
     val activePosts = remember(posts) { posts.filter { it.status == "DOWNLOADING" || it.status == "QUEUED" } }
-    val showDownloadBanner = activePosts.isNotEmpty() || progressMap.isNotEmpty()
+    val bulkBannerVisible = bulkArchive != null
+    val nonBulkActivePosts = remember(activePosts, bulkArchive) {
+        val activeBulk = bulkArchive?.takeIf { it.isActive }
+        if (activeBulk != null) {
+            val platPrefix = when (activeBulk.platform) {
+                Platform.TWITTER -> "tw"
+                Platform.INSTAGRAM -> "ig"
+                else -> "tt"
+            }
+            val rowPrefix = "${platPrefix}_${activeBulk.handle}_"
+            activePosts.filterNot { it.postId.startsWith(rowPrefix, ignoreCase = true) }
+        } else activePosts
+    }
+    val showDownloadBanner = nonBulkActivePosts.isNotEmpty() || (progressMap.isNotEmpty() && bulkArchive?.isActive != true)
 
     Column(modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Box(Modifier.fillMaxWidth()) {
@@ -316,8 +340,15 @@ fun PostScreen(
                                 message = "Tautan ini belum didukung. Tempel tautan TikTok, X/Twitter, atau Instagram."
                                 return@Button
                             }
+                            val profileTarget = SharedPlatformApi.detectBulkProfileTarget(link)
+                            if (profileTarget != null) {
+                                confirmBulkArchiveTarget = profileTarget
+                                link = ""
+                                clipboardSuggestion = null
+                                return@Button
+                            }
                             if (isTwitter && TwitterResolver.tweetIdFrom(u) == null && !u.contains("t.co/", ignoreCase = true)) {
-                                message = "Tempel tautan postingan X/Twitter (/status/...) atau daftarkan akun di tab Akun."
+                                message = "Tempel tautan postingan (/status/...) atau profil akun X/Twitter."
                                 return@Button
                             }
                             if (
@@ -327,7 +358,7 @@ fun PostScreen(
                                 !u.contains("/share/", ignoreCase = true) &&
                                 !u.contains("instagr.am", ignoreCase = true)
                             ) {
-                                message = "Tempel tautan postingan, Reels, atau Story Instagram (atau daftarkan akun di tab Akun)."
+                                message = "Tempel tautan postingan, Reels, Story, atau profil Instagram."
                                 return@Button
                             }
                             val initAuthor = when {
@@ -479,7 +510,7 @@ fun PostScreen(
         }
         ScrollCollapsibleBody(
             canCollapse = { hdrPx ->
-                (filteredPosts.isNotEmpty() || showDownloadBanner) && postListState.hasRealOverflow(hdrPx, extraNavPx)
+                (filteredPosts.isNotEmpty() || showDownloadBanner || bulkBannerVisible) && postListState.hasRealOverflow(hdrPx, extraNavPx)
             },
             resetKey = listOf(postFilter, posts.size),
             onAutoResetScroll = {
@@ -525,7 +556,7 @@ fun PostScreen(
                 }
             },
         ) { bottomPadding ->
-            if (filteredPosts.isEmpty() && !showDownloadBanner) {
+            if (filteredPosts.isEmpty() && !showDownloadBanner && !bulkBannerVisible) {
                 Box(Modifier.fillMaxSize().padding(bottom = bottomPadding + bottomNavPadding), contentAlignment = Alignment.Center) {
                     EmptyState(
                         if (postFilter != "Semua") "Tidak ada item untuk filter ini."
@@ -539,12 +570,31 @@ fun PostScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     contentPadding = PaddingValues(start = 16.dp, end = 16.dp, bottom = bottomPadding + bottomNavPadding + 12.dp),
                 ) {
+                    bulkArchive?.let { bulk ->
+                        item(key = "bulk_archive_banner", contentType = "dl_banner") {
+                            val curFile = if (bulk.isActive) {
+                                val platPrefix = when (bulk.platform) {
+                                    Platform.TWITTER -> "tw"
+                                    Platform.INSTAGRAM -> "ig"
+                                    else -> "tt"
+                                }
+                                val rowPrefix = "${platPrefix}_${bulk.handle}_"
+                                progressMap.values.firstOrNull { it.postId.startsWith(rowPrefix, ignoreCase = true) }
+                            } else null
+                            MediaArchiveProgressBanner(
+                                state = bulk,
+                                current = curFile,
+                                onStop = { PlatformArchiveWorker.cancel(container.appContext, bulk.platform, bulk.handle) },
+                                onDismiss = { MediaBulkProgressHolder.dismissIfFinished() },
+                            )
+                        }
+                    }
                     if (showDownloadBanner) {
                         item(key = "dl_batch_banner", contentType = "dl_banner") {
                             DownloadSummaryBanner(
-                                activeCount = activePosts.size,
+                                activeCount = nonBulkActivePosts.size,
                                 batchCompleted = batchProgress.completed,
-                                batchTotal = maxOf(batchProgress.total, activePosts.size),
+                                batchTotal = maxOf(batchProgress.total, nonBulkActivePosts.size),
                                 current = progressMap.values.firstOrNull(),
                             )
                         }
@@ -679,6 +729,166 @@ fun PostScreen(
                 }
             },
         )
+    }
+
+    confirmBulkArchiveTarget?.let { (targetPlatform, targetHandle) ->
+        val matchedAcc = accountByPlatformHandle["${targetPlatform.name}_${targetHandle.lowercase()}"]
+            ?: accountByHandle[targetHandle.lowercase()]?.takeIf { it.platform == targetPlatform.name }
+        MediaArchiveConfirmDialog(
+            platform = targetPlatform,
+            handle = targetHandle,
+            onConfirm = {
+                PlatformArchiveWorker.enqueue(container.appContext, targetPlatform, targetHandle, matchedAcc?.id ?: 0L)
+                confirmBulkArchiveTarget = null
+                message = "Memindai & mengunduh semua postingan foto & video @$targetHandle…"
+            },
+            onDismiss = { confirmBulkArchiveTarget = null },
+        )
+    }
+}
+
+@Composable
+internal fun MediaArchiveConfirmDialog(
+    platform: Platform,
+    handle: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val platformShort = SharedPlatformApi.bulkPlatformShortName(platform)
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = Ra.colors.surfaceAlt,
+        shape = RoundedCornerShape(24.dp),
+        title = {
+            Text("Unduh Semua Postingan $platformShort?", style = MaterialTheme.typography.titleLarge, color = Ra.colors.text)
+        },
+        text = {
+            Text(
+                "Semua postingan foto dan video yang ada pada akun $platformShort @$handle akan dipindai halaman demi halaman dan diunduh ke Pustaka.\n\nPostingan yang sudah tersimpan akan dilewati otomatis.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = Ra.colors.textSecondary,
+            )
+        },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                shape = RoundedCornerShape(12.dp),
+            ) {
+                Text("Unduh Semua")
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Batal", color = Ra.colors.textMuted)
+            }
+        },
+    )
+}
+
+@Composable
+internal fun MediaArchiveProgressBanner(
+    state: MediaBulkState,
+    current: DownloadProgress?,
+    onStop: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val platformShort = SharedPlatformApi.bulkPlatformShortName(state.platform)
+    val borderColor = when (state.phase) {
+        MediaBulkState.Phase.FAILED -> Ra.colors.danger.copy(alpha = 0.65f)
+        MediaBulkState.Phase.COMPLETED -> Ra.colors.postFg.copy(alpha = 0.6f)
+        else -> Ra.colors.sun.copy(alpha = 0.6f)
+    }
+    val bgColor = when (state.phase) {
+        MediaBulkState.Phase.FAILED -> Ra.colors.danger.copy(alpha = 0.12f)
+        else -> Ra.colors.sunDim
+    }
+    val titleColor = when (state.phase) {
+        MediaBulkState.Phase.FAILED -> Ra.colors.danger
+        MediaBulkState.Phase.COMPLETED -> Ra.colors.postFg
+        else -> Ra.colors.sun
+    }
+    val titleText = when (state.phase) {
+        MediaBulkState.Phase.SCANNING -> "Memindai semua $platformShort @${state.handle}…"
+        MediaBulkState.Phase.DOWNLOADING -> "Arsip $platformShort @${state.handle}"
+        MediaBulkState.Phase.PAUSED_WIFI -> "Arsip $platformShort @${state.handle} (Menunggu Wi-Fi)"
+        MediaBulkState.Phase.COMPLETED -> "Arsip $platformShort @${state.handle} selesai"
+        MediaBulkState.Phase.CANCELLED -> "Arsip $platformShort @${state.handle} dihentikan"
+        MediaBulkState.Phase.FAILED -> "Arsip $platformShort @${state.handle} berhenti"
+    }
+    val countsLabel = buildString {
+        append("${state.downloadedCount} diunduh")
+        if (state.skippedCount > 0) append(" · ${state.skippedCount} ada")
+        if (state.failedCount > 0) append(" · ${state.failedCount} gagal")
+        if (state.pagesScanned > 0) append(" · Hal. ${state.pagesScanned}")
+    }
+
+    Surface(
+        color = bgColor,
+        shape = RoundedCornerShape(14.dp),
+        border = BorderStroke(1.dp, borderColor),
+        modifier = Modifier.fillMaxWidth(),
+    ) {
+        Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Box(Modifier.size(8.dp).background(titleColor, CircleShape))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        titleText,
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = titleColor,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        countsLabel,
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Ra.colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (state.isActive) {
+                    TextButton(onClick = onStop, modifier = Modifier.heightIn(min = 36.dp)) {
+                        Text("Hentikan", color = Ra.colors.danger, style = MaterialTheme.typography.labelLarge)
+                    }
+                } else {
+                    IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                        Icon(Icons.Filled.Close, "Tutup", tint = Ra.colors.textMuted, modifier = Modifier.size(16.dp))
+                    }
+                }
+            }
+            if (state.isActive) {
+                val frac = if (current != null && current.totalBytes > 0L) {
+                    (current.bytesRead.toFloat() / current.totalBytes.toFloat()).coerceIn(0f, 1f)
+                } else -1f
+                if (frac >= 0f) {
+                    LinearProgressIndicator(
+                        progress = { frac },
+                        color = Ra.colors.sun,
+                        trackColor = Ra.colors.surfaceHigh,
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(99.dp)),
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        color = Ra.colors.sun,
+                        trackColor = Ra.colors.surfaceHigh,
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(99.dp)),
+                    )
+                }
+            }
+            val subMsg = state.error ?: state.currentCaption
+            if (subMsg.isNotBlank()) {
+                val rightFileMetric = if (current != null && current.currentFile > 0) " · ${formatProgressMetric(current)}" else ""
+                Text(
+                    "$subMsg$rightFileMetric",
+                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                    color = Ra.colors.textSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
     }
 }
 

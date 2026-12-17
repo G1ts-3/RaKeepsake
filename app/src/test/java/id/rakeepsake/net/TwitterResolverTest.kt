@@ -487,4 +487,145 @@ class TwitterResolverTest {
         )
         assertNull(TwitterResolver.parseFxTwitterChannelUser(xml, "other_member"))
     }
+
+    @Test
+    fun parseFxTwitterMediaPage_extractsPhotosVideosCursorAndSkipsNonNativeOrRetweets() {
+        val body = """
+            {
+              "code": 200,
+              "results": [
+                {
+                  "id": "2133180563851001966",
+                  "text": "Foto baru",
+                  "created_timestamp": 1797424853,
+                  "author": { "screen_name": "officialJKT48" },
+                  "media": {
+                    "all": [
+                      { "type": "photo", "url": "https://pbs.twimg.com/media/abc123.jpg" },
+                      { "type": "photo", "url": "https://pbs.twimg.com/media/def456.jpg?name=orig" }
+                    ]
+                  }
+                },
+                {
+                  "id": "2133179433272189187",
+                  "text": "Clip video",
+                  "created_timestamp": 1797420000,
+                  "author": { "screen_name": "officialJKT48" },
+                  "media": {
+                    "all": [
+                      {
+                        "type": "video",
+                        "formats": [
+                          { "container": "m3u8", "url": "https://video.twimg.com/pl.m3u8" },
+                          { "container": "mp4", "bitrate": 832000, "url": "https://video.twimg.com/sd.mp4" },
+                          { "container": "mp4", "bitrate": 10368000, "url": "https://video.twimg.com/1080.mp4" }
+                        ]
+                      }
+                    ]
+                  }
+                },
+                {
+                  "id": "2132468308498895209",
+                  "text": "YouTube external link",
+                  "created_timestamp": 1797255038,
+                  "author": { "screen_name": "officialJKT48" },
+                  "media": { "external": { "type": "video", "url": "https://www.youtube.com/embed/bu6IZytUy90" } }
+                },
+                {
+                  "id": "2132000000000000000",
+                  "text": "Retweeted post",
+                  "created_timestamp": 1797200000,
+                  "reposted_by": { "screen_name": "officialJKT48" },
+                  "author": { "screen_name": "stranger" },
+                  "media": { "all": [ { "type": "photo", "url": "https://pbs.twimg.com/media/rt.jpg" } ] }
+                }
+              ],
+              "cursor": { "top": "TOP_TOK", "bottom": "BOTTOM_CURSOR_1" }
+            }
+        """.trimIndent()
+
+        val page = TwitterResolver.parseFxTwitterMediaPage(body, "officialjkt48")
+        assertNotNull(page)
+        assertTrue(page!!.hasMore)
+        assertEquals("BOTTOM_CURSOR_1", page.nextCursor)
+        assertEquals(4, page.rawItemCount)
+        assertEquals(2, page.posts.size)
+
+        assertEquals("2133180563851001966", page.posts[0].id)
+        assertTrue(page.posts[0].isPhoto)
+        assertEquals(1797424853000L, page.posts[0].createdAt)
+        assertEquals(
+            listOf("https://pbs.twimg.com/media/abc123.jpg?name=orig", "https://pbs.twimg.com/media/def456.jpg?name=orig"),
+            page.posts[0].mediaUrls,
+        )
+
+        assertEquals("2133179433272189187", page.posts[1].id)
+        assertFalse(page.posts[1].isPhoto)
+        assertEquals(listOf("https://video.twimg.com/1080.mp4"), page.posts[1].mediaUrls)
+
+        val emptyEnd = """{"code":200,"results":[],"cursor":{"top":"t","bottom":"DUMMY_EOF"}}"""
+        val eofPage = TwitterResolver.parseFxTwitterMediaPage(emptyEnd, "officialjkt48")
+        assertNotNull(eofPage)
+        assertFalse(eofPage!!.hasMore)
+        assertEquals(0, eofPage.rawItemCount)
+    }
+
+    @Test
+    fun parseGraphQlTimelinePage_extractsBottomCursorAndHandlesProfileHandles() {
+        val gqlBody = """
+            {
+              "data": {
+                "user_result_by_screen_name": {
+                  "result": {
+                    "timeline_v2": {
+                      "timeline": {
+                        "instructions": [
+                          {
+                            "entries": [
+                              {
+                                "entry_id": "tweet-777",
+                                "content": {
+                                  "content": {
+                                    "tweet_results": {
+                                      "result": {
+                                        "rest_id": "777",
+                                        "core": { "user_results": { "result": { "core": { "screen_name": "priv_oshi" } } } },
+                                        "details": { "created_at_ms": 1795887616000, "full_text": "Private clip" },
+                                        "media_entities2": [
+                                          { "type": "photo", "media_url_https": "https://pbs.twimg.com/media/p777.jpg" }
+                                        ]
+                                      }
+                                    }
+                                  }
+                                }
+                              },
+                              {
+                                "entry_id": "cursor-bottom-1",
+                                "content": {
+                                  "entryType": "TimelineTimelineCursor",
+                                  "cursorType": "Bottom",
+                                  "value": "DAAHCgABGQL_CURSOR_NEXT"
+                                }
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
+        """.trimIndent()
+
+        val page = TwitterResolver.parseGraphQlTimelinePage(gqlBody, "priv_oshi")
+        assertTrue(page.hasMore)
+        assertEquals("DAAHCgABGQL_CURSOR_NEXT", page.nextCursor)
+        assertEquals(1, page.posts.size)
+        assertEquals("777", page.posts[0].id)
+
+        assertEquals("officialJKT48", TwitterResolver.extractAuthorHandle("https://x.com/officialJKT48/media"))
+        assertNull(TwitterResolver.extractAuthorHandle("https://x.com/i/bookmarks"))
+        assertNull(TwitterResolver.extractAuthorHandle("https://x.com/explore"))
+    }
 }

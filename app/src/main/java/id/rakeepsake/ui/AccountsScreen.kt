@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.MoreVert
@@ -811,6 +812,15 @@ private fun AccountDetailSheet(
     val scope = rememberCoroutineScope()
     var isChecking by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var showDownloadAllConfirm by remember { mutableStateOf(false) }
+    val bulkPlatform = remember(account.platform) {
+        runCatching { Platform.valueOf(account.platform.uppercase()) }.getOrNull()
+            ?.takeIf { id.rakeepsake.shared.net.SharedPlatformApi.supportsBulkArchive(it) }
+    }
+    val bulkState by id.rakeepsake.work.MediaBulkProgressHolder.state.collectAsState()
+    val accountBulk = bulkState?.takeIf {
+        bulkPlatform != null && it.platform == bulkPlatform && it.handle.equals(account.handle, ignoreCase = true)
+    }
 
     LaunchedEffect(account.id) {
         if (PlatformApi.isAvatarUrlExpiredOrBlank(account.avatarUrl)) {
@@ -986,6 +996,29 @@ private fun AccountDetailSheet(
                         }
                     }
 
+                    if (bulkPlatform != null) {
+                        if (accountBulk != null) {
+                            MediaArchiveProgressBanner(
+                                state = accountBulk,
+                                current = null,
+                                onStop = { id.rakeepsake.work.PlatformArchiveWorker.cancel(context, bulkPlatform, account.handle) },
+                                onDismiss = { id.rakeepsake.work.MediaBulkProgressHolder.dismissIfFinished() },
+                            )
+                        }
+                        if (accountBulk?.isActive != true) {
+                            OutlinedButton(
+                                onClick = { showDownloadAllConfirm = true },
+                                border = BorderStroke(1.dp, Ra.colors.sun.copy(alpha = 0.6f)),
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                            ) {
+                                Icon(Icons.Filled.Download, null, tint = Ra.colors.sun, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Unduh Semua Postingan", color = Ra.colors.sun, style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+                    }
+
                     SectionLabel("PENGATURAN PANTAUAN", Modifier.padding(horizontal = 0.dp))
                     Surface(
                         color = Ra.colors.surface,
@@ -1063,6 +1096,19 @@ private fun AccountDetailSheet(
                 }
             }
         }
+    }
+
+    if (showDownloadAllConfirm && bulkPlatform != null) {
+        MediaArchiveConfirmDialog(
+            platform = bulkPlatform,
+            handle = account.handle,
+            onConfirm = {
+                showDownloadAllConfirm = false
+                id.rakeepsake.work.PlatformArchiveWorker.enqueue(context, bulkPlatform, account.handle, account.id)
+                Toast.makeText(context, "Memulai unduhan semua postingan @${account.handle}…", Toast.LENGTH_SHORT).show()
+            },
+            onDismiss = { showDownloadAllConfirm = false },
+        )
     }
 
     if (showDeleteConfirm) {

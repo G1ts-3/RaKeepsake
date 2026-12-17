@@ -27,6 +27,23 @@ data class PostRef(
     val mediaCookies: String? = null,
 )
 
+/** Satu halaman hasil pemindaian media berpaginasi untuk fitur arsip penuh. */
+data class MediaArchivePage(
+    val posts: List<PostRef>,
+    val nextCursor: String? = null,
+    val hasMore: Boolean = false,
+    val rawItemCount: Int = posts.size,
+)
+
+/** Ringkasan hasil pemindaian penuh arsip sebuah akun. */
+data class BulkArchiveFetchSummary(
+    val pagesFetched: Int,
+    val totalMediaPosts: Int,
+    val exhausted: Boolean,
+    val source: String,
+    val partialError: String? = null,
+)
+
 /** Hasil resolusi akun otomatis dari username atau URL profil. */
 data class ResolvedAccountInfo(
     val platform: Platform,

@@ -83,8 +83,14 @@ object TwitterResolver {
         GraphQlTweet(it.id, it.author, it.caption, it.createdAtMs, it.photoUrls, it.videoUrls, it.isRetweet)
     }
 
+    internal fun parseFxTwitterMediaPage(body: String, expectedHandle: String): MediaArchivePage? =
+        SharedTwitterResolver.parseFxTwitterMediaPage(body, expectedHandle)
+
     internal fun parseGraphQlTimeline(body: String, expectedHandle: String): List<PlatformApi.PostRef> =
         SharedTwitterResolver.parseGraphQlTimeline(body, expectedHandle).map { PlatformApi.PostRef.fromCore(it) }
+
+    internal fun parseGraphQlTimelinePage(body: String, expectedHandle: String): MediaArchivePage =
+        SharedTwitterResolver.parseGraphQlTimelinePage(body, expectedHandle)
 
     internal fun extractSsrTimelinePosts(html: String, expectedHandle: String): List<PlatformApi.PostRef> =
         SharedTwitterResolver.extractSsrTimelinePosts(html, expectedHandle).map { PlatformApi.PostRef.fromCore(it) }
@@ -96,6 +102,22 @@ object TwitterResolver {
     ): List<PlatformApi.PostRef> =
         runBlocking { SharedTwitterResolver.fetchRecentMediaPosts(handle, limit, sessionCookie) }
             .map { PlatformApi.PostRef.fromCore(it) }
+
+    suspend fun fetchAllMediaPostsPaged(
+        handle: String,
+        sessionCookie: String? = null,
+        maxPages: Int = 250,
+        shouldStop: () -> Boolean = { false },
+        onPage: suspend (pageIndex: Int, posts: List<PlatformApi.PostRef>, hasMore: Boolean) -> Unit,
+    ): BulkArchiveFetchSummary =
+        SharedTwitterResolver.fetchAllMediaPostsPaged(
+            handle = handle,
+            sessionCookie = sessionCookie,
+            maxPages = maxPages,
+            shouldStop = shouldStop,
+        ) { pageIndex, page ->
+            onPage(pageIndex, page.posts.map { PlatformApi.PostRef.fromCore(it) }, page.hasMore)
+        }
 
     internal fun fetchRssChannelUser(handle: String): AccountCheck? =
         runBlocking { SharedTwitterResolver.fetchRssChannelUser(handle) }

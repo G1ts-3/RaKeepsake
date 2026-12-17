@@ -42,6 +42,7 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.unit.dp
 import id.rakeepsake.shared.SharedAppController
 import id.rakeepsake.shared.SharedUpdateState
+import id.rakeepsake.shared.net.SharedPlatformApi
 
 @Composable
 fun RaSharedApp(controller: SharedAppController) {
@@ -80,7 +81,12 @@ fun RaSharedApp(controller: SharedAppController) {
         LaunchedEffect(pendingUrl) {
             val u = pendingUrl ?: return@LaunchedEffect
             tabIdx = 1 // Langsung pindah ke tab Postingan untuk menempel / memproses tautan
-            controller.enqueueManualUrl(u)
+            val profileTarget = SharedPlatformApi.detectBulkProfileTarget(u)
+            if (profileTarget != null) {
+                controller.requestBulkArchiveConfirm(profileTarget.first, profileTarget.second)
+            } else {
+                controller.enqueueManualUrl(u)
+            }
             controller.consumePendingIncomingUrl()
         }
 

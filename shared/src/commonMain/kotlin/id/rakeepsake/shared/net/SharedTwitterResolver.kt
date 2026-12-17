@@ -1,6 +1,8 @@
 package id.rakeepsake.shared.net
 
 import id.rakeepsake.net.AccountCheck
+import id.rakeepsake.net.BulkArchiveFetchSummary
+import id.rakeepsake.net.MediaArchivePage
 import id.rakeepsake.net.PlatformException
 import id.rakeepsake.net.PostRef
 import id.rakeepsake.net.ResolveException
@@ -119,6 +121,9 @@ object SharedTwitterResolver {
     )
     private val RESERVED_PATHS = setOf(
         "home", "explore", "notifications", "messages", "search", "settings", "i", "intent", "compose", "hashtag",
+        "status", "statuses", "tos", "privacy", "login", "signup", "logout", "share", "download",
+        "bookmarks", "lists", "communities", "premium", "verified", "following", "followers", "likes", "media",
+        "highlights", "articles", "jobs", "grok",
     )
 
     data class GraphQlTweet(
@@ -309,20 +314,30 @@ object SharedTwitterResolver {
         return round(raw * 1e6).toLong().toString(36).replace("0", "").ifBlank { "4c" }
     }
 
-    fun parseFxTwitterTweet(body: String, fallbackTweetId: String): ResolvedMedia {
-        val root = json.parseToJsonElement(body).jsonObject
-        val code = root["code"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
-        if (code != null && code != 200) {
-            throw ResolveException(root["message"]?.jsonPrimitive?.contentOrNull ?: "Status FxTwitter $code")
-        }
-        val tweet = root["tweet"] as? JsonObject
-            ?: throw ResolveException("Data tweet tidak ditemukan pada respons.")
-        val id = tweet["id"]?.jsonPrimitive?.contentOrNull ?: fallbackTweetId
+    private fun extractFxTwitterTweetObject(
+        tweet: JsonObject,
+        fallbackTweetId: String = "",
+        includeQuoteFallback: Boolean = false,
+    ): GraphQlTweet? {
+        val id = tweet["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: fallbackTweetId
+        if (id.isBlank()) return null
         val author = (tweet["author"] as? JsonObject)?.get("screen_name")?.jsonPrimitive?.contentOrNull
             ?.takeIf { it.isNotBlank() } ?: "twitter"
         val text = tweet["text"]?.jsonPrimitive?.contentOrNull.orEmpty().trim()
+        val repostedBy = tweet["reposted_by"]
+        val retweetedTweet = tweet["retweeted_tweet"]
+        val isRetweet = (repostedBy != null && repostedBy !is JsonNull) ||
+            (retweetedTweet != null && retweetedTweet !is JsonNull) ||
+            text.startsWith("RT @")
+
+        val createdTimestampSec = tweet["created_timestamp"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
+        val createdAtMs = when {
+            createdTimestampSec != null && createdTimestampSec > 0L -> createdTimestampSec * 1000L
+            else -> tweet["created_at"]?.jsonPrimitive?.contentOrNull?.let { TimeUtil.parseTwitterLegacyDate(it) } ?: 0L
+        }
+
         val mediaObj = (tweet["media"] as? JsonObject)
-            ?: ((tweet["quote"] as? JsonObject)?.get("media") as? JsonObject)
+            ?: if (includeQuoteFallback) ((tweet["quote"] as? JsonObject)?.get("media") as? JsonObject) else null
 
         val photoUrls = mutableListOf<String>()
         val videoUrls = mutableListOf<String>()
@@ -333,15 +348,15 @@ object SharedTwitterResolver {
                     val item = el as? JsonObject ?: continue
                     val itemType = item["type"]?.jsonPrimitive?.contentOrNull.orEmpty().lowercase()
                     if (itemType == "photo") {
-                        item["url"]?.jsonPrimitive?.contentOrNull?.takeIf { it.startsWith("http") }?.let { photoUrls.add(it) }
-                    } else if (itemType == "video" || itemType == "gif") {
+                        normalizePhotoOrigUrl(item["url"]?.jsonPrimitive?.contentOrNull)?.let { photoUrls.add(it) }
+                    } else if (itemType == "video" || itemType == "gif" || itemType == "animated_gif") {
                         pickBestMp4Variant(item)?.let { videoUrls.add(it) }
                     }
                 }
             } else {
                 (mediaObj["photos"] as? JsonArray)?.forEach { el ->
                     val u = (el as? JsonObject)?.get("url")?.jsonPrimitive?.contentOrNull
-                    if (!u.isNullOrBlank() && u.startsWith("http")) photoUrls.add(u)
+                    normalizePhotoOrigUrl(u)?.let { photoUrls.add(it) }
                 }
                 (mediaObj["videos"] as? JsonArray)?.forEach { el ->
                     val obj = el as? JsonObject ?: return@forEach
@@ -350,17 +365,78 @@ object SharedTwitterResolver {
             }
         }
 
-        val allUrls = (photoUrls + videoUrls).distinct()
-        if (allUrls.isEmpty()) throw ResolveException("Postingan ini tidak memiliki media foto/video.")
-        val onlyPhotos = photoUrls.isNotEmpty() && videoUrls.isEmpty()
-        return ResolvedMedia(
-            postId = id,
+        return GraphQlTweet(
+            id = id,
             author = author,
             caption = text.ifBlank { "Postingan @$author" },
+            createdAtMs = createdAtMs,
+            photoUrls = photoUrls.distinct(),
+            videoUrls = videoUrls.distinct(),
+            isRetweet = isRetweet,
+        )
+    }
+
+    fun parseFxTwitterTweet(body: String, fallbackTweetId: String): ResolvedMedia {
+        val root = json.parseToJsonElement(body).jsonObject
+        val code = root["code"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        if (code != null && code != 200) {
+            throw ResolveException(root["message"]?.jsonPrimitive?.contentOrNull ?: "Status FxTwitter $code")
+        }
+        val tweet = root["tweet"] as? JsonObject
+            ?: throw ResolveException("Data tweet tidak ditemukan pada respons.")
+        val parsed = extractFxTwitterTweetObject(tweet, fallbackTweetId, includeQuoteFallback = true)
+            ?: throw ResolveException("Data tweet tidak valid pada respons.")
+        val allUrls = parsed.allMediaUrls
+        if (allUrls.isEmpty()) throw ResolveException("Postingan ini tidak memiliki media foto/video.")
+        val onlyPhotos = parsed.onlyPhotos
+        return ResolvedMedia(
+            postId = parsed.id,
+            author = parsed.author,
+            caption = parsed.caption,
             mediaUrls = allUrls,
             audioUrl = null,
             extension = if (onlyPhotos) "jpg" else "mp4",
-            via = if (onlyPhotos) "fxtwitter-photo" else if (photoUrls.isNotEmpty()) "fxtwitter-mixed" else "fxtwitter-video",
+            via = if (onlyPhotos) "fxtwitter-photo" else if (parsed.photoUrls.isNotEmpty()) "fxtwitter-mixed" else "fxtwitter-video",
+        )
+    }
+
+    fun parseFxTwitterMediaPage(body: String, expectedHandle: String): MediaArchivePage? {
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
+        val code = root["code"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        if (code != null && code != 200) return null
+        val results = root["results"] as? JsonArray ?: return null
+        val bottomCursor = (root["cursor"] as? JsonObject)
+            ?.get("bottom")
+            ?.jsonPrimitive
+            ?.contentOrNull
+            ?.trim()
+            ?.takeIf { it.isNotBlank() }
+
+        val cleanExpected = expectedHandle.removePrefix("@").trim()
+        val out = mutableListOf<PostRef>()
+        for (el in results) {
+            val tweetObj = el as? JsonObject ?: continue
+            val parsed = extractFxTwitterTweetObject(tweetObj, includeQuoteFallback = false) ?: continue
+            if (parsed.isRetweet) continue
+            if (!parsed.author.equals(cleanExpected, ignoreCase = true)) continue
+            val urls = parsed.allMediaUrls
+            if (urls.isEmpty()) continue
+            out.add(
+                PostRef(
+                    id = parsed.id,
+                    caption = parsed.caption.ifBlank { "Postingan @$cleanExpected" },
+                    createdAt = parsed.createdAtMs,
+                    isStory = false,
+                    isPhoto = parsed.onlyPhotos,
+                    mediaUrls = urls,
+                ),
+            )
+        }
+        return MediaArchivePage(
+            posts = out.distinctBy { it.id },
+            nextCursor = bottomCursor,
+            hasMore = results.isNotEmpty() && bottomCursor != null,
+            rawItemCount = results.size,
         )
     }
 
@@ -526,12 +602,16 @@ object SharedTwitterResolver {
         return photos to videos
     }
 
-    fun parseGraphQlTimeline(body: String, expectedHandle: String): List<PostRef> {
-        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
-        val data = root["data"] as? JsonObject ?: return emptyList()
+    fun parseGraphQlTimeline(body: String, expectedHandle: String): List<PostRef> =
+        parseGraphQlTimelinePage(body, expectedHandle).posts
+
+    fun parseGraphQlTimelinePage(body: String, expectedHandle: String): MediaArchivePage {
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
+            ?: return MediaArchivePage(emptyList())
+        val data = root["data"] as? JsonObject ?: return MediaArchivePage(emptyList())
         val userResult = ((data["user_result_by_screen_name"] as? JsonObject)?.get("result") as? JsonObject)
             ?: ((data["user"] as? JsonObject)?.get("result") as? JsonObject)
-            ?: return emptyList()
+            ?: return MediaArchivePage(emptyList())
 
         val timelineContainers = listOfNotNull(
             (userResult["profile_user_originals_timeline"] as? JsonObject)?.get("timeline") as? JsonObject,
@@ -543,13 +623,19 @@ object SharedTwitterResolver {
         )
 
         val rawTweets = mutableListOf<JsonObject>()
+        var bottomCursor: String? = null
         for (tl in timelineContainers) {
             val instructions = tl["instructions"] as? JsonArray ?: continue
             for (insEl in instructions) {
                 val ins = insEl as? JsonObject ?: continue
-                (ins["entry"] as? JsonObject)?.let { collectTweetObjectsFromEntry(it, rawTweets) }
+                (ins["entry"] as? JsonObject)?.let { entry ->
+                    extractBottomCursorFromEntry(entry)?.let { bottomCursor = it }
+                    collectTweetObjectsFromEntry(entry, rawTweets)
+                }
                 (ins["entries"] as? JsonArray)?.forEach { eEl ->
-                    (eEl as? JsonObject)?.let { collectTweetObjectsFromEntry(it, rawTweets) }
+                    val entry = eEl as? JsonObject ?: return@forEach
+                    extractBottomCursorFromEntry(entry)?.let { bottomCursor = it }
+                    collectTweetObjectsFromEntry(entry, rawTweets)
                 }
                 (ins["moduleItems"] as? JsonArray)?.forEach { mEl ->
                     val mObj = mEl as? JsonObject ?: return@forEach
@@ -576,7 +662,29 @@ object SharedTwitterResolver {
                 ),
             )
         }
-        return out.distinctBy { it.id }
+        return MediaArchivePage(
+            posts = out.distinctBy { it.id },
+            nextCursor = bottomCursor,
+            hasMore = rawTweets.isNotEmpty() && bottomCursor != null,
+            rawItemCount = rawTweets.size,
+        )
+    }
+
+    private fun extractBottomCursorFromEntry(entry: JsonObject): String? {
+        val content = entry["content"] as? JsonObject ?: return null
+        val candidates = listOfNotNull(
+            content,
+            content["itemContent"] as? JsonObject,
+            content["item_content"] as? JsonObject,
+        )
+        for (c in candidates) {
+            val cursorType = c["cursorType"]?.jsonPrimitive?.contentOrNull
+                ?: c["cursor_type"]?.jsonPrimitive?.contentOrNull
+            if (cursorType.equals("Bottom", ignoreCase = true)) {
+                return c["value"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() }
+            }
+        }
+        return null
     }
 
     private fun collectTweetObjectsFromEntry(entry: JsonObject, out: MutableList<JsonObject>) {
@@ -672,10 +780,18 @@ object SharedTwitterResolver {
         return authPosts.distinctBy { it.id }.sortedByDescending { it.createdAt }.take(limit)
     }
 
-    private suspend inline fun <T> fetchFromMediaRss(handle: String, parse: (String) -> T?): T? {
+    private suspend inline fun <T> fetchFromMediaRss(
+        handle: String,
+        count: Int? = null,
+        parse: (String) -> T?,
+    ): T? {
         val clean = handle.removePrefix("@").trim()
         if (clean.isBlank()) return null
-        val feedUrls = listOf("https://fxtwitter.com/$clean/media.xml", "https://fixupx.com/$clean/media.xml")
+        val suffix = if (count != null && count > 0) "?count=$count" else ""
+        val feedUrls = listOf(
+            "https://fxtwitter.com/$clean/media.xml$suffix",
+            "https://fixupx.com/$clean/media.xml$suffix",
+        )
         for (feedUrl in feedUrls) {
             for (attempt in 0 until 2) {
                 val body = runCatching {
@@ -695,6 +811,217 @@ object SharedTwitterResolver {
             }
         }
         return null
+    }
+
+    private suspend fun fetchFxTwitterProfileMediaPage(
+        handle: String,
+        cursor: String?,
+        count: Int = 100,
+    ): MediaArchivePage? {
+        val encodedCursor = cursor?.takeIf { it.isNotBlank() }?.let { "&cursor=${TextCodec.encodeUrlParam(it)}" }.orEmpty()
+        val url = "https://api.fxtwitter.com/2/profile/$handle/media?count=$count$encodedCursor"
+        val backoffMs = longArrayOf(0L, 1000L, 2400L)
+        for (attempt in backoffMs.indices) {
+            if (backoffMs[attempt] > 0L) delay(backoffMs[attempt])
+            val resp = runCatching {
+                KtorHttp.getRaw(
+                    url,
+                    referer = "https://x.com/",
+                    headers = mapOf(
+                        "User-Agent" to KtorHttp.UA_WEB,
+                        "Accept" to "application/json",
+                    ),
+                )
+            }.getOrNull() ?: continue
+
+            if (resp.statusCode == 404 || resp.statusCode == 401 || resp.statusCode == 403) {
+                return null
+            }
+            if (resp.isSuccessful && resp.body.isNotBlank()) {
+                val parsed = parseFxTwitterMediaPage(resp.body, handle)
+                if (parsed != null) return parsed
+                val jsonCode = runCatching {
+                    json.parseToJsonElement(resp.body).jsonObject["code"]?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+                }.getOrNull()
+                if (jsonCode == 404 || jsonCode == 401 || jsonCode == 403) return null
+            }
+        }
+        return null
+    }
+
+    private suspend fun fetchAuthenticatedTimelinePage(
+        handle: String,
+        session: TwitterSession,
+        cursor: String? = null,
+    ): MediaArchivePage? {
+        val vars = linkedMapOf<String, Any?>(
+            "screenName" to handle,
+            "count" to 40,
+            "cursor" to cursor,
+            "sortByMostLiked" to null,
+            "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider" to true,
+            "__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider" to false,
+            "__relay_internal__pv__replydownvoteenabledrelayprovider" to false,
+            "__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider" to false,
+            "__relay_internal__pv__liveeventpostcontextenabledrelayprovider" to false,
+            "__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider" to false,
+            "__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider" to false,
+            "__relay_internal__pv__postctafetchenabledrelayprovider" to false,
+            "__relay_internal__pv__timelineuserbioautotranslationrelayprovider" to false,
+        )
+
+        val gqlPage = runCatching {
+            val body = callGraphQl(OP_USER_TWEETS, session, vars)
+            parseGraphQlTimelinePage(body, handle)
+        }.getOrElse { err ->
+            if (err.message?.contains("Session ID X/Twitter", ignoreCase = true) == true) throw err
+            null
+        }
+        if (gqlPage != null && (gqlPage.rawItemCount > 0 || gqlPage.posts.isNotEmpty() || cursor != null)) {
+            return gqlPage
+        }
+        if (cursor != null) return null
+
+        val cachedCt0 = cacheMutex.withLock { ct0Cache[session.authToken] }
+        val activeCt0 = cachedCt0 ?: session.ct0 ?: randomCsrfToken()
+        val ssrPosts = runCatching {
+            val raw = KtorHttp.getRaw(
+                "https://x.com/$handle",
+                headers = mapOf(
+                    "User-Agent" to KtorHttp.UA_WEB,
+                    "Cookie" to session.cookieHeader(activeCt0),
+                    "Accept" to "text/html,application/xhtml+xml",
+                ),
+            )
+            if (!raw.isSuccessful) emptyList() else extractSsrTimelinePosts(raw.body, handle)
+        }.getOrDefault(emptyList())
+        return if (ssrPosts.isNotEmpty()) MediaArchivePage(posts = ssrPosts, hasMore = false) else null
+    }
+
+    /**
+     * Memindai dan mengalirkan seluruh postingan foto maupun video akun X/Twitter halaman demi halaman
+     * menggunakan API publik FxTwitter (tanpa batas 24 jam) serta fallback GraphQL terautentikasi
+     * (untuk akun privat) dan feed RSS 100 item terbaru.
+     */
+    suspend fun fetchAllMediaPostsPaged(
+        handle: String,
+        sessionCookie: String? = null,
+        maxPages: Int = 250,
+        shouldStop: () -> Boolean = { false },
+        onPage: suspend (pageIndex: Int, page: MediaArchivePage) -> Unit,
+    ): BulkArchiveFetchSummary {
+        val clean = handle.removePrefix("@").trim()
+        if (clean.isBlank()) throw PlatformException("Username Twitter / X tidak boleh kosong.")
+        val session = parseTwitterSession(sessionCookie)
+        val seenIds = HashSet<String>()
+        val seenCursors = HashSet<String>()
+
+        var pagesFetched = 0
+        var totalMedia = 0
+        var source = "fxtwitter-api"
+        var cursor: String? = null
+        var exhausted = false
+        var partialError: String? = null
+
+        val firstFxPage = fetchFxTwitterProfileMediaPage(clean, cursor = null, count = 100)
+        if (firstFxPage != null) {
+            var currentPage: MediaArchivePage? = firstFxPage
+            var consecutiveNoMedia = 0
+            while (currentPage != null && !shouldStop()) {
+                pagesFetched++
+                val uniquePosts = currentPage.posts.filter { seenIds.add(it.id) }
+                totalMedia += uniquePosts.size
+                onPage(
+                    pagesFetched,
+                    currentPage.copy(posts = uniquePosts),
+                )
+                if (uniquePosts.isEmpty() && currentPage.rawItemCount > 0) consecutiveNoMedia++ else consecutiveNoMedia = 0
+
+                val nextCur = currentPage.nextCursor
+                if (!currentPage.hasMore || nextCur == null || !seenCursors.add(nextCur) || consecutiveNoMedia >= 4) {
+                    exhausted = true
+                    break
+                }
+                if (pagesFetched >= maxPages) {
+                    exhausted = false
+                    break
+                }
+                cursor = nextCur
+                delay(550L)
+                if (shouldStop()) break
+                val nextPage = fetchFxTwitterProfileMediaPage(clean, cursor = cursor, count = 100)
+                if (nextPage == null) {
+                    partialError = "Pengambilan halaman berikutnya tertahan sementara pada halaman ${pagesFetched + 1}."
+                    break
+                }
+                currentPage = nextPage
+            }
+            return BulkArchiveFetchSummary(
+                pagesFetched = pagesFetched,
+                totalMediaPosts = totalMedia,
+                exhausted = exhausted,
+                source = source,
+                partialError = partialError,
+            )
+        }
+
+        if (session != null) {
+            source = "x-graphql"
+            var currentPage = fetchAuthenticatedTimelinePage(clean, session, cursor = null)
+            var consecutiveEmptyMedia = 0
+            while (currentPage != null && !shouldStop()) {
+                pagesFetched++
+                val uniquePosts = currentPage.posts.filter { seenIds.add(it.id) }
+                totalMedia += uniquePosts.size
+                onPage(pagesFetched, currentPage.copy(posts = uniquePosts))
+                if (uniquePosts.isEmpty()) consecutiveEmptyMedia++ else consecutiveEmptyMedia = 0
+
+                val nextCur = currentPage.nextCursor
+                if (!currentPage.hasMore || nextCur == null || !seenCursors.add(nextCur) || consecutiveEmptyMedia >= 6) {
+                    exhausted = true
+                    break
+                }
+                if (pagesFetched >= maxPages) break
+                delay(650L)
+                if (shouldStop()) break
+                val nextPage = fetchAuthenticatedTimelinePage(clean, session, cursor = nextCur)
+                if (nextPage == null) {
+                    partialError = "Timeline X berhenti sementara pada halaman ${pagesFetched + 1}."
+                    break
+                }
+                currentPage = nextPage
+            }
+            if (pagesFetched > 0) {
+                return BulkArchiveFetchSummary(
+                    pagesFetched = pagesFetched,
+                    totalMediaPosts = totalMedia,
+                    exhausted = exhausted,
+                    source = source,
+                    partialError = partialError,
+                )
+            }
+        }
+
+        // Fallback terakhir: RSS media.xml (maks 100 item terbaru)
+        val rssPosts = fetchFromMediaRss(clean, count = 100) { body ->
+            parseFxTwitterMediaRss(body, clean).distinctBy { it.id }.takeIf { it.isNotEmpty() }
+        }.orEmpty()
+        if (rssPosts.isNotEmpty()) {
+            onPage(1, MediaArchivePage(posts = rssPosts, nextCursor = null, hasMore = false, rawItemCount = rssPosts.size))
+            return BulkArchiveFetchSummary(
+                pagesFetched = 1,
+                totalMediaPosts = rssPosts.size,
+                exhausted = true,
+                source = "fxtwitter-rss",
+            )
+        }
+
+        val hint = if (session == null) {
+            " Jika @$clean akun privat, isi Session ID X di Setelan -> Lanjutan terlebih dahulu."
+        } else {
+            " Pastikan @${clean} benar dan sudah menyetujui follow jika akun privat."
+        }
+        throw PlatformException("Gagal memuat daftar postingan X/Twitter @$clean.$hint")
     }
 
     suspend fun fetchRssChannelUser(handle: String): AccountCheck? =
@@ -717,44 +1044,8 @@ object SharedTwitterResolver {
         parseGraphQlUserByScreenName(body, handle)
     }.getOrNull()
 
-    private suspend fun fetchAuthenticatedTimeline(handle: String, session: TwitterSession): List<PostRef> {
-        val vars = linkedMapOf<String, Any?>(
-            "screenName" to handle,
-            "count" to 20,
-            "cursor" to null,
-            "sortByMostLiked" to null,
-            "__relay_internal__pv__xclientsfeaturesappviewerisloggedinrelayprovider" to true,
-            "__relay_internal__pv__xclientsfeaturestranslationgroktranslatedpostenabledrelayprovider" to false,
-            "__relay_internal__pv__replydownvoteenabledrelayprovider" to false,
-            "__relay_internal__pv__xclientsfeaturestweetcomponentsgrokanalyzepostrelayprovider" to false,
-            "__relay_internal__pv__liveeventpostcontextenabledrelayprovider" to false,
-            "__relay_internal__pv__xclientsfeaturestweetsportspostcontextenabledrelayprovider" to false,
-            "__relay_internal__pv__xclientsfeaturestranslationnoteautotranslationenabledrelayprovider" to false,
-            "__relay_internal__pv__postctafetchenabledrelayprovider" to false,
-            "__relay_internal__pv__timelineuserbioautotranslationrelayprovider" to false,
-        )
-
-        val gqlPosts = runCatching {
-            val body = callGraphQl(OP_USER_TWEETS, session, vars)
-            parseGraphQlTimeline(body, handle)
-        }.getOrDefault(emptyList())
-        if (gqlPosts.isNotEmpty()) return gqlPosts
-
-        val cachedCt0 = cacheMutex.withLock { ct0Cache[session.authToken] }
-        val activeCt0 = cachedCt0 ?: session.ct0 ?: randomCsrfToken()
-        return runCatching {
-            val raw = KtorHttp.getRaw(
-                "https://x.com/$handle",
-                headers = mapOf(
-                    "User-Agent" to KtorHttp.UA_WEB,
-                    "Cookie" to session.cookieHeader(activeCt0),
-                    "Accept" to "text/html,application/xhtml+xml",
-                ),
-            )
-            if (!raw.isSuccessful) return@runCatching emptyList()
-            extractSsrTimelinePosts(raw.body, handle)
-        }.getOrDefault(emptyList())
-    }
+    private suspend fun fetchAuthenticatedTimeline(handle: String, session: TwitterSession): List<PostRef> =
+        fetchAuthenticatedTimelinePage(handle, session, cursor = null)?.posts.orEmpty()
 
     private fun tweetDetailVars(tweetId: String, isLoggedIn: Boolean): LinkedHashMap<String, Any?> = linkedMapOf(
         "restId" to tweetId,

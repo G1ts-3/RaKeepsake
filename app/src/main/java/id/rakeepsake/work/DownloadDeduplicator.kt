@@ -80,21 +80,98 @@ object DownloadDeduplicator {
         }
     }
 
+    class ExistingPostIndex(
+        private val doneKeys: MutableSet<String>,
+        private val doneUrls: MutableSet<String>,
+        private val activeKeys: MutableSet<String>,
+        private val activeUrls: MutableSet<String>,
+        private val rowsByPostId: Map<String, Post>,
+    ) {
+        fun existingRow(postId: String): Post? = rowsByPostId[postId]
+
+        fun isDoneOrActive(canonicalKey: String?, candidateUrl: String): Boolean {
+            if (canonicalKey != null && (canonicalKey in doneKeys || canonicalKey in activeKeys)) return true
+            val norm = MediaUrlUtil.canonicalizePostUrl(candidateUrl)
+            if (norm.isNotBlank() && (norm in doneUrls || norm in activeUrls)) return true
+            return false
+        }
+
+        fun markDone(canonicalKey: String?, candidateUrl: String) {
+            if (canonicalKey != null) doneKeys.add(canonicalKey)
+            val norm = MediaUrlUtil.canonicalizePostUrl(candidateUrl)
+            if (norm.isNotBlank()) doneUrls.add(norm)
+        }
+    }
+
+    suspend fun buildExistingPostIndex(context: Context, db: AppDatabase): ExistingPostIndex {
+        val libEntries = runCatching { Storage.queryLibrary(context) }.getOrDefault(emptyList())
+        val libUris = libEntries.mapTo(HashSet(libEntries.size)) { it.uri.toString() }
+        val libNamesLower = libEntries.mapTo(HashSet(libEntries.size)) { it.name.lowercase() }
+
+        val allRows = db.posts().allOnce()
+        val rowsByPostId = HashMap<String, Post>(allRows.size)
+        val doneKeys = HashSet<String>()
+        val doneUrls = HashSet<String>()
+        val activeKeys = HashSet<String>()
+        val activeUrls = HashSet<String>()
+
+        for (row in allRows) {
+            rowsByPostId[row.postId] = row
+            if (row.status == "DELETED") continue
+            val key = extractDbRowCanonicalKey(row)
+            val url = MediaUrlUtil.canonicalizePostUrl(row.sourceUrl)
+            when (row.status) {
+                "DONE" -> {
+                    if (hasAnyExistingMediaFileFast(row.filePaths, libUris, libNamesLower)) {
+                        if (key != null) doneKeys.add(key)
+                        if (url.isNotBlank()) doneUrls.add(url)
+                    } else {
+                        db.posts().markDeleted(row.id)
+                    }
+                }
+                "QUEUED", "DOWNLOADING" -> {
+                    if (isWorkActivelyScheduled(context, row.postId)) {
+                        if (key != null) activeKeys.add(key)
+                        if (url.isNotBlank()) activeUrls.add(url)
+                    }
+                }
+            }
+        }
+        return ExistingPostIndex(doneKeys, doneUrls, activeKeys, activeUrls, rowsByPostId)
+    }
+
+    internal fun hasAnyExistingMediaFileFast(
+        filePathsRaw: String,
+        existingUris: Set<String>,
+        existingNamesLower: Set<String>,
+    ): Boolean {
+        if (filePathsRaw.isBlank()) return false
+        val lines = filePathsRaw.split('\n').map { it.trim() }.filter { it.isNotBlank() }
+        if (lines.isEmpty()) return false
+        val uris = lines.filter { it.startsWith("content://", ignoreCase = true) || it.startsWith("file://", ignoreCase = true) }
+        for (u in uris) {
+            if (u in existingUris) return true
+        }
+        if (uris.isEmpty()) {
+            for (path in lines) {
+                if (path.startsWith("/") && File(path).exists()) return true
+            }
+        }
+        return lines.any { it.lowercase() in existingNamesLower }
+    }
+
     fun hasAnyExistingMediaFile(context: Context, filePathsRaw: String): Boolean {
         if (filePathsRaw.isBlank()) return false
         val lines = filePathsRaw.split('\n').map { it.trim() }.filter { it.isNotBlank() }
         if (lines.isEmpty()) return false
-        val existingNames by lazy {
-            runCatching {
-                Storage.queryLibrary(context).map { it.name.lowercase() }.toSet()
-            }.getOrNull() ?: emptySet()
-        }
+        val libEntries by lazy { runCatching { Storage.queryLibrary(context) }.getOrDefault(emptyList()) }
+        val existingNames by lazy { libEntries.mapTo(HashSet()) { it.name.lowercase() } }
         val uris = lines.filter { it.startsWith("content://", ignoreCase = true) || it.startsWith("file://", ignoreCase = true) }
         for (u in uris) {
             val ok = runCatching {
                 val uri = Uri.parse(u)
                 context.contentResolver.openFileDescriptor(uri, "r")?.use { true } == true ||
-                    Storage.queryLibrary(context).any { it.uri.toString() == u }
+                    libEntries.any { it.uri.toString() == u }
             }.getOrDefault(false)
             if (ok) return true
         }

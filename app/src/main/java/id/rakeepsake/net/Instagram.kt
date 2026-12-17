@@ -91,6 +91,9 @@ object InstagramResolver {
     internal fun parseFeedItemsJson(body: String, expectedHandle: String?): List<PlatformApi.PostRef> =
         SharedInstagramResolver.parseFeedItemsJson(body, expectedHandle).map { PlatformApi.PostRef.fromCore(it) }
 
+    internal fun parseFeedItemsPage(body: String, expectedHandle: String?): MediaArchivePage =
+        SharedInstagramResolver.parseFeedItemsPage(body, expectedHandle)
+
     internal fun parseStoryItemsJson(body: String, expectedHandle: String, userId: String): List<PlatformApi.PostRef> =
         SharedInstagramResolver.parseStoryItemsJson(body, expectedHandle, userId).map { PlatformApi.PostRef.fromCore(it) }
 

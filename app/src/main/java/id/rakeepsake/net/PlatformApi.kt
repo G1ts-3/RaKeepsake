@@ -94,6 +94,44 @@ object PlatformApi {
         runBlocking { SharedPlatformApi.twitterRecentPosts(handle, limit, sessionCookie) }
             .map { PostRef.fromCore(it) }
 
+    suspend fun twitterAllMediaPostsPaged(
+        handle: String,
+        sessionCookie: String? = null,
+        maxPages: Int = 250,
+        shouldStop: () -> Boolean = { false },
+        onPage: suspend (pageIndex: Int, posts: List<PostRef>, hasMore: Boolean) -> Unit,
+    ) = SharedPlatformApi.twitterAllMediaPostsPaged(
+        handle = handle,
+        sessionCookie = sessionCookie,
+        maxPages = maxPages,
+        shouldStop = shouldStop,
+    ) { pageIndex, page ->
+        onPage(pageIndex, page.posts.map { PostRef.fromCore(it) }, page.hasMore)
+    }
+
+    suspend fun allMediaPostsPaged(
+        platform: Platform,
+        handle: String,
+        tiktokCookie: String? = null,
+        twitterCookie: String? = null,
+        instagramCookie: String? = null,
+        relayUrl: String = "",
+        maxPages: Int = 250,
+        shouldStop: () -> Boolean = { false },
+        onPage: suspend (pageIndex: Int, posts: List<PostRef>, hasMore: Boolean) -> Unit,
+    ): BulkArchiveFetchSummary = SharedPlatformApi.allMediaPostsPaged(
+        platform = platform,
+        handle = handle,
+        tiktokCookie = tiktokCookie,
+        twitterCookie = twitterCookie,
+        instagramCookie = instagramCookie,
+        relayUrl = relayUrl,
+        maxPages = maxPages,
+        shouldStop = shouldStop,
+    ) { pageIndex, page ->
+        onPage(pageIndex, page.posts.map { PostRef.fromCore(it) }, page.hasMore)
+    }
+
     fun instagramCheck(handle: String, sessionCookie: String? = null): AccountCheck =
         runBlocking { SharedPlatformApi.instagramCheck(handle, sessionCookie) }
 

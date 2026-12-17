@@ -43,6 +43,19 @@ sealed interface SharedUpdateState {
     data class Error(val message: String) : SharedUpdateState
 }
 
+data class SharedBulkArchiveState(
+    val platform: String,
+    val handle: String,
+    val running: Boolean = false,
+    val pagesScanned: Int = 0,
+    val discovered: Int = 0,
+    val downloaded: Int = 0,
+    val skipped: Int = 0,
+    val failed: Int = 0,
+    val message: String = "",
+    val error: String? = null,
+)
+
 /**
  * Pengontrol aplikasi inti lintas platform (dipakai penuh pada iPhone/iOS melalui UI Compose Multiplatform).
  */
@@ -97,8 +110,16 @@ class SharedAppController(
     private val _pendingIncomingUrl = MutableStateFlow<String?>(null)
     val pendingIncomingUrl: StateFlow<String?> = _pendingIncomingUrl.asStateFlow()
 
+    private val _pendingBulkTarget = MutableStateFlow<Pair<Platform, String>?>(null)
+    val pendingBulkTarget: StateFlow<Pair<Platform, String>?> = _pendingBulkTarget.asStateFlow()
+
+    private val _bulkArchiveState = MutableStateFlow<SharedBulkArchiveState?>(null)
+    val bulkArchiveState: StateFlow<SharedBulkArchiveState?> = _bulkArchiveState.asStateFlow()
+
     private var monitorLoopJob: Job? = null
     private var postWatchLoopJob: Job? = null
+    private var bulkArchiveJob: Job? = null
+    private var bulkArchiveCancelRequested = false
 
     init {
         refreshLibrary()
@@ -136,6 +157,14 @@ class SharedAppController(
             else -> trimmed
         }
         _pendingIncomingUrl.value = extracted
+    }
+
+    fun requestBulkArchiveConfirm(platform: Platform, handle: String) {
+        _pendingBulkTarget.value = platform to handle
+    }
+
+    fun consumePendingBulkTarget() {
+        _pendingBulkTarget.value = null
     }
 
     fun consumePendingIncomingUrl() {
@@ -617,6 +646,253 @@ class SharedAppController(
         }
     }
 
+    private suspend fun resolveForPlatform(platform: String, sourceUrl: String): ResolvedMedia {
+        val s = _settings.value
+        return when (platform.uppercase()) {
+            Platform.INSTAGRAM.name -> SharedInstagramResolver.resolve(sourceUrl, s.instagramSession)
+            Platform.TWITTER.name -> SharedTwitterResolver.resolve(sourceUrl, s.twitterSession)
+            else -> SharedTiktokResolver.resolve(sourceUrl, s.relayUrl, s.tiktokCookie)
+        }
+    }
+
+    private suspend fun savePostRefIfNeeded(
+        accountId: Long,
+        platform: String,
+        handle: String,
+        ref: PostRef,
+        key: String,
+        sourceUrl: String,
+    ): Boolean {
+        val id = upsertPost(
+            SharedPost(
+                postId = key,
+                accountId = accountId,
+                author = handle,
+                caption = ref.caption,
+                remoteCreatedAt = ref.createdAt,
+                sourceUrl = sourceUrl,
+                platform = platform,
+                isStory = ref.isStory,
+                type = if (ref.isStory) "STORY" else if (ref.isPhoto) "PHOTO" else "VIDEO",
+                status = "DOWNLOADING",
+            ),
+        )
+        return runCatching {
+            val directResolved = if (ref.mediaUrls.isNotEmpty()) {
+                ResolvedMedia(
+                    postId = ref.id,
+                    author = handle,
+                    caption = ref.caption,
+                    mediaUrls = MediaUrlUtil.dedupeMediaUrls(ref.mediaUrls),
+                    audioUrl = ref.audioUrl,
+                    extension = if (ref.isPhoto) "jpg" else "mp4",
+                    mediaCookies = ref.mediaCookies,
+                )
+            } else null
+
+            val resolvedAndPaths: Pair<ResolvedMedia, List<String>> = if (directResolved != null) {
+                runCatching {
+                    directResolved to saveResolvedMediaFiles(key, platform, handle, ref.isStory, directResolved)
+                }.getOrElse {
+                    val fb = resolveForPlatform(platform, sourceUrl).let {
+                        it.copy(mediaUrls = MediaUrlUtil.dedupeMediaUrls(it.mediaUrls))
+                    }
+                    fb to saveResolvedMediaFiles(key, platform, handle, ref.isStory, fb)
+                }
+            } else {
+                val fb = resolveForPlatform(platform, sourceUrl).let {
+                    it.copy(mediaUrls = MediaUrlUtil.dedupeMediaUrls(it.mediaUrls))
+                }
+                fb to saveResolvedMediaFiles(key, platform, handle, ref.isStory, fb)
+            }
+
+            val (usedResolved, paths) = resolvedAndPaths
+            updatePostById(id) {
+                it.copy(
+                    author = usedResolved.author.ifBlank { handle },
+                    caption = usedResolved.caption.ifBlank { ref.caption },
+                    status = "DONE",
+                    downloadedAt = TimeUtil.currentTimeMillis(),
+                    filePaths = paths.joinToString("\n"),
+                    error = null,
+                )
+            }
+            true
+        }.onFailure { err ->
+            updatePostById(id) { it.copy(status = "FAILED", error = err.message) }
+        }.getOrDefault(false)
+    }
+
+    private fun postStorageKey(platform: Platform, ref: PostRef): String = when (platform) {
+        Platform.INSTAGRAM -> if (ref.isStory) "ig_story_${ref.id.removePrefix("story_")}" else "ig_${ref.id}"
+        Platform.TWITTER -> "tw_${ref.id}"
+        else -> if (ref.isStory) "tt_story_${ref.id}" else ref.id
+    }
+
+    private fun postCanonicalSourceUrl(platform: Platform, handle: String, ref: PostRef): String = when (platform) {
+        Platform.INSTAGRAM -> if (ref.isStory) {
+            "https://www.instagram.com/stories/$handle/${ref.id.removePrefix("story_")}/"
+        } else {
+            "https://www.instagram.com/p/${ref.id}/"
+        }
+        Platform.TWITTER -> "https://x.com/$handle/status/${ref.id}"
+        else -> if (ref.isStory) {
+            "https://www.tiktok.com/@$handle/story/${ref.id}"
+        } else {
+            "https://www.tiktok.com/@$handle/video/${ref.id}"
+        }
+    }
+
+    fun startBulkArchive(platform: Platform, rawHandle: String, accountId: Long = 0L) {
+        if (!SharedPlatformApi.supportsBulkArchive(platform)) {
+            showBanner("Unduh semua postingan hanya mendukung TikTok, X, dan Instagram.")
+            return
+        }
+        val cleanHandle = rawHandle.removePrefix("@").trim()
+        if (cleanHandle.isBlank()) return
+        val platName = platform.name
+        val platShort = SharedPlatformApi.bulkPlatformShortName(platform)
+        if (bulkArchiveJob?.isActive == true) {
+            val active = _bulkArchiveState.value
+            val activeLabel = active?.let { SharedPlatformApi.bulkPlatformShortName(it.platform) } ?: platShort
+            showBanner("Arsip semua postingan $activeLabel untuk @${active?.handle ?: cleanHandle} masih berjalan.")
+            return
+        }
+        val matchedAccountId = if (accountId > 0L) accountId else {
+            _accounts.value.firstOrNull {
+                it.platform.equals(platName, ignoreCase = true) &&
+                    it.handle.equals(cleanHandle, ignoreCase = true)
+            }?.id ?: 0L
+        }
+        bulkArchiveCancelRequested = false
+        bulkArchiveJob = scope.launch {
+            val doneRows = _posts.value.filter { it.status == "DONE" && it.filePaths.isNotBlank() }
+            val existingPostIds = doneRows.mapTo(HashSet()) { it.postId }
+            val existingCanonKeys = doneRows.mapNotNullTo(HashSet()) {
+                MediaUrlUtil.extractCanonicalPostKey(it.sourceUrl, it.platform)
+            }
+            var pages = 0
+            var discovered = 0
+            var downloaded = 0
+            var skipped = 0
+            var failed = 0
+            _bulkArchiveState.value = SharedBulkArchiveState(
+                platform = platName,
+                handle = cleanHandle,
+                running = true,
+                message = "Memindai postingan $platShort @$cleanHandle…",
+            )
+            runCatching {
+                val s = _settings.value
+                val summary = SharedPlatformApi.allMediaPostsPaged(
+                    platform = platform,
+                    handle = cleanHandle,
+                    tiktokCookie = s.tiktokCookie,
+                    twitterCookie = s.twitterSession,
+                    instagramCookie = s.instagramSession,
+                    relayUrl = s.relayUrl,
+                    shouldStop = { bulkArchiveCancelRequested },
+                ) { pageIndex, page ->
+                    pages = pageIndex
+                    discovered += page.posts.size
+                    _bulkArchiveState.value = SharedBulkArchiveState(
+                        platform = platName,
+                        handle = cleanHandle,
+                        running = true,
+                        pagesScanned = pages,
+                        discovered = discovered,
+                        downloaded = downloaded,
+                        skipped = skipped,
+                        failed = failed,
+                        message = "Halaman $pages · Mengunduh media…",
+                    )
+                    for (ref in page.posts) {
+                        if (bulkArchiveCancelRequested) break
+                        val key = postStorageKey(platform, ref)
+                        val sourceUrl = postCanonicalSourceUrl(platform, cleanHandle, ref)
+                        val canonKey = MediaUrlUtil.extractCanonicalPostKey(sourceUrl, platName)
+                        if (key in existingPostIds || (canonKey != null && canonKey in existingCanonKeys)) {
+                            skipped++
+                            continue
+                        }
+                        val ok = savePostRefIfNeeded(
+                            accountId = matchedAccountId,
+                            platform = platName,
+                            handle = cleanHandle,
+                            ref = ref,
+                            key = key,
+                            sourceUrl = sourceUrl,
+                        )
+                        if (ok) {
+                            downloaded++
+                            existingPostIds.add(key)
+                            if (canonKey != null) existingCanonKeys.add(canonKey)
+                            if (downloaded % 4 == 0) refreshLibrary()
+                        } else {
+                            failed++
+                        }
+                        _bulkArchiveState.value = SharedBulkArchiveState(
+                            platform = platName,
+                            handle = cleanHandle,
+                            running = true,
+                            pagesScanned = pages,
+                            discovered = discovered,
+                            downloaded = downloaded,
+                            skipped = skipped,
+                            failed = failed,
+                            message = ref.caption.ifBlank { "@$cleanHandle" }.take(60),
+                        )
+                    }
+                }
+                refreshLibrary()
+                val stopped = bulkArchiveCancelRequested
+                val endMsg = when {
+                    stopped -> "Dihentikan: $downloaded diunduh, $skipped sudah ada"
+                    summary.partialError != null -> "${summary.partialError} ($downloaded diunduh)"
+                    else -> "Selesai: $downloaded diunduh, $skipped sudah ada"
+                }
+                _bulkArchiveState.value = SharedBulkArchiveState(
+                    platform = platName,
+                    handle = cleanHandle,
+                    running = false,
+                    pagesScanned = pages,
+                    discovered = discovered,
+                    downloaded = downloaded,
+                    skipped = skipped,
+                    failed = failed,
+                    message = endMsg,
+                )
+                bridge.notify("Arsip $platShort @$cleanHandle", endMsg)
+            }.onFailure { err ->
+                if (err is CancellationException) return@onFailure
+                val msg = err.message ?: "Gagal mengunduh semua postingan $platShort."
+                _bulkArchiveState.value = SharedBulkArchiveState(
+                    platform = platName,
+                    handle = cleanHandle,
+                    running = false,
+                    pagesScanned = pages,
+                    discovered = discovered,
+                    downloaded = downloaded,
+                    skipped = skipped,
+                    failed = failed,
+                    message = msg,
+                    error = msg,
+                )
+                showBanner(msg)
+            }
+        }
+    }
+
+    fun cancelBulkArchive() {
+        bulkArchiveCancelRequested = true
+    }
+
+    fun dismissBulkBanner() {
+        if (_bulkArchiveState.value?.running != true) {
+            _bulkArchiveState.value = null
+        }
+    }
+
     suspend fun checkAccountPostsNow(account: SharedAccount): Int {
         val s = _settings.value
         val refs: List<PostRef> = when (account.platform.uppercase()) {
@@ -647,41 +923,7 @@ class SharedAppController(
                 else -> "https://www.tiktok.com/@${account.handle}/video/${ref.id}"
             }
 
-            if (ref.mediaUrls.isNotEmpty()) {
-                val id = upsertPost(
-                    SharedPost(
-                        postId = key,
-                        accountId = account.id,
-                        author = account.handle,
-                        caption = ref.caption,
-                        remoteCreatedAt = ref.createdAt,
-                        sourceUrl = sourceUrl,
-                        platform = account.platform,
-                        isStory = ref.isStory,
-                        type = if (ref.isStory) "STORY" else if (ref.isPhoto) "PHOTO" else "VIDEO",
-                        status = "DOWNLOADING",
-                    ),
-                )
-                runCatching {
-                    val rm = ResolvedMedia(
-                        postId = ref.id,
-                        author = account.handle,
-                        caption = ref.caption,
-                        mediaUrls = ref.mediaUrls,
-                        audioUrl = ref.audioUrl,
-                        extension = if (ref.isPhoto) "jpg" else "mp4",
-                        mediaCookies = ref.mediaCookies,
-                    )
-                    val paths = saveResolvedMediaFiles(key, account.platform, account.handle, ref.isStory, rm)
-                    updatePostById(id) {
-                        it.copy(status = "DONE", downloadedAt = TimeUtil.currentTimeMillis(), filePaths = paths.joinToString("\n"))
-                    }
-                    newlySaved++
-                }.onFailure { err ->
-                    updatePostById(id) { it.copy(status = "FAILED", error = err.message) }
-                }
-            } else {
-                downloadSingleUrl(sourceUrl, isManual = false)
+            if (savePostRefIfNeeded(account.id, account.platform, account.handle, ref, key, sourceUrl)) {
                 newlySaved++
             }
         }

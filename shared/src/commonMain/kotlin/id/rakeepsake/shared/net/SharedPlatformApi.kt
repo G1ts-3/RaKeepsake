@@ -2,10 +2,13 @@ package id.rakeepsake.shared.net
 
 import id.rakeepsake.data.Platform
 import id.rakeepsake.net.AccountCheck
+import id.rakeepsake.net.BulkArchiveFetchSummary
 import id.rakeepsake.net.LiveStatus
+import id.rakeepsake.net.MediaArchivePage
 import id.rakeepsake.net.PlatformException
 import id.rakeepsake.net.PostRef
 import id.rakeepsake.net.ResolvedAccountInfo
+import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.shared.util.TextCodec
 import id.rakeepsake.shared.util.TimeUtil
 import id.rakeepsake.shared.util.XmlParser
@@ -693,6 +696,108 @@ object SharedPlatformApi {
         }
     }
 
+    internal fun parseTikTokCreatorItemListPage(
+        body: String,
+        expectedHandle: String,
+        isStory: Boolean = false,
+        mediaCookies: String? = null,
+    ): MediaArchivePage? {
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
+        val statusCode = (root["statusCode"] ?: root["status_code"])?.jsonPrimitive?.contentOrNull?.toIntOrNull()
+        if (statusCode != null && statusCode != 0) return null
+        val itemList = root["itemList"] as? JsonArray ?: return null
+
+        val cleanHandle = expectedHandle.removePrefix("@").trim()
+        val posts = mutableListOf<PostRef>()
+        var minCreateTimeSec = Long.MAX_VALUE
+        for (el in itemList) {
+            val obj = el as? JsonObject ?: continue
+            val createSec = obj["createTime"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
+            if (createSec > 0L && createSec < minCreateTimeSec) minCreateTimeSec = createSec
+
+            val authorUniqueId = (obj["author"] as? JsonObject)?.get("uniqueId")?.jsonPrimitive?.contentOrNull
+            if (authorUniqueId != null && !authorUniqueId.equals(cleanHandle, ignoreCase = true)) continue
+            val postId = obj["id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
+            val desc = obj["desc"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val imgPost = obj["imagePost"] as? JsonObject
+            val isPhoto = imgPost != null
+            val mediaUrls = extractTikTokItemMediaUrls(obj, imgPost, isPhoto)
+            val audioUrl = (obj["music"] as? JsonObject)?.get("playUrl")?.jsonPrimitive?.contentOrNull
+            val fallbackCap = if (isStory) "Story @$cleanHandle" else "Postingan @$cleanHandle"
+            posts.add(
+                PostRef(
+                    id = postId,
+                    caption = desc.ifBlank { fallbackCap },
+                    createdAt = if (createSec > 0L) createSec * 1000L else 0L,
+                    isStory = isStory,
+                    isPhoto = isPhoto,
+                    mediaUrls = mediaUrls,
+                    audioUrl = audioUrl,
+                    mediaCookies = mediaCookies,
+                ),
+            )
+        }
+        val hasMorePrev = root["hasMorePrevious"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true ||
+            root["hasMore"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
+        val nextCursor = if (hasMorePrev && minCreateTimeSec in 2L until Long.MAX_VALUE) {
+            ((minCreateTimeSec - 1L) * 1000L).toString()
+        } else null
+        return MediaArchivePage(
+            posts = posts.distinctBy { it.id },
+            nextCursor = nextCursor,
+            hasMore = itemList.isNotEmpty() && nextCursor != null,
+            rawItemCount = itemList.size,
+        )
+    }
+
+    internal fun parseTikWmUserPostsPage(body: String, expectedHandle: String): MediaArchivePage? {
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return null
+        val code = root["code"]?.jsonPrimitive?.contentOrNull?.toIntOrNull() ?: -1
+        if (code != 0) return null
+        val data = root["data"] as? JsonObject ?: return null
+        val videos = data["videos"] as? JsonArray ?: return null
+        val cleanHandle = expectedHandle.removePrefix("@").trim()
+
+        val posts = mutableListOf<PostRef>()
+        for (el in videos) {
+            val v = el as? JsonObject ?: continue
+            val authorUniqueId = (v["author"] as? JsonObject)?.get("unique_id")?.jsonPrimitive?.contentOrNull
+            if (authorUniqueId != null && !authorUniqueId.equals(cleanHandle, ignoreCase = true)) continue
+            val id = v["video_id"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() } ?: continue
+            val caption = v["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            val createTime = (v["create_time"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L) * 1000L
+            val images = runCatching {
+                (v["images"] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull?.takeIf { u -> u.isNotBlank() } }
+            }.getOrNull().orEmpty()
+            val playUrl = v["play"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val musicUrl = v["music"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+            val mediaUrls = when {
+                images.isNotEmpty() -> MediaUrlUtil.dedupeMediaUrls(images)
+                playUrl != null -> listOf(playUrl)
+                else -> emptyList()
+            }
+            posts.add(
+                PostRef(
+                    id = id,
+                    caption = caption.ifBlank { "Postingan @$cleanHandle" },
+                    createdAt = createTime,
+                    isStory = false,
+                    isPhoto = images.isNotEmpty(),
+                    mediaUrls = mediaUrls,
+                    audioUrl = musicUrl,
+                ),
+            )
+        }
+        val hasMore = data["hasMore"]?.jsonPrimitive?.contentOrNull?.toBooleanStrictOrNull() == true
+        val nextCursor = data["cursor"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotBlank() && it != "0" }
+        return MediaArchivePage(
+            posts = posts.distinctBy { it.id },
+            nextCursor = if (hasMore) nextCursor else null,
+            hasMore = hasMore && videos.isNotEmpty() && nextCursor != null,
+            rawItemCount = videos.size,
+        )
+    }
+
     suspend fun tiktokRecentPosts(handle: String, limit: Int = 15, cookie: String? = null): List<PostRef> {
         val h = handle.removePrefix("@").trim()
         val cacheKey = h.lowercase()
@@ -720,19 +825,8 @@ object SharedPlatformApi {
                 val storyHeaders = buildTikTokApiHeaders("https://www.tiktok.com/@$h", cookieHeader.orEmpty())
                 val storyFetched = KtorHttp.getTextWithCookies(storyUrl, referer = "https://www.tiktok.com/@$h", headers = storyHeaders)
                 val storyCookies = KtorHttp.mergeCookies(webChainCookies, storyFetched.cookies).ifBlank { null }
-                val itemList = json.parseToJsonElement(storyFetched.body).jsonObject["itemList"] as? JsonArray
-                itemList?.forEach { el ->
-                    val obj = el as? JsonObject ?: return@forEach
-                    val authorUniqueId = (obj["author"] as? JsonObject)?.get("uniqueId")?.jsonPrimitive?.content
-                    if (authorUniqueId != null && !authorUniqueId.equals(h, ignoreCase = true)) return@forEach
-                    val storyId = obj["id"]?.jsonPrimitive?.content ?: return@forEach
-                    val desc = obj["desc"]?.jsonPrimitive?.content ?: ""
-                    val createTime = (obj["createTime"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0) * 1000
-                    val imgPost = obj["imagePost"] as? JsonObject
-                    val isPhoto = imgPost != null
-                    val mediaUrls = extractTikTokItemMediaUrls(obj, imgPost, isPhoto)
-                    val audioUrl = (obj["music"] as? JsonObject)?.get("playUrl")?.jsonPrimitive?.content
-                    items.add(PostRef(storyId, if (desc.isNotBlank()) desc else "Story @$h", createTime, true, isPhoto, mediaUrls, audioUrl, storyCookies))
+                parseTikTokCreatorItemListPage(storyFetched.body, h, isStory = true, mediaCookies = storyCookies)?.posts?.let {
+                    items.addAll(it)
                 }
             }
         }
@@ -746,19 +840,8 @@ object SharedPlatformApi {
                 val creatorHeaders = buildTikTokApiHeaders("https://www.tiktok.com/@$h", cookieHeader.orEmpty())
                 val respFetched = KtorHttp.getTextWithCookies(creatorUrl, referer = "https://www.tiktok.com/@$h", headers = creatorHeaders)
                 val creatorCookies = KtorHttp.mergeCookies(webChainCookies, respFetched.cookies).ifBlank { null }
-                val itemList = json.parseToJsonElement(respFetched.body).jsonObject["itemList"] as? JsonArray
-                itemList?.forEach { el ->
-                    val obj = el as? JsonObject ?: return@forEach
-                    val authorUniqueId = (obj["author"] as? JsonObject)?.get("uniqueId")?.jsonPrimitive?.content
-                    if (authorUniqueId != null && !authorUniqueId.equals(h, ignoreCase = true)) return@forEach
-                    val postId = obj["id"]?.jsonPrimitive?.content ?: return@forEach
-                    val desc = obj["desc"]?.jsonPrimitive?.content ?: ""
-                    val createTime = (obj["createTime"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0) * 1000
-                    val imgPost = obj["imagePost"] as? JsonObject
-                    val isPhoto = imgPost != null
-                    val mediaUrls = extractTikTokItemMediaUrls(obj, imgPost, isPhoto)
-                    val audioUrl = (obj["music"] as? JsonObject)?.get("playUrl")?.jsonPrimitive?.content
-                    items.add(PostRef(postId, if (desc.isNotBlank()) desc else "Postingan @$h", createTime, false, isPhoto, mediaUrls, audioUrl, creatorCookies))
+                parseTikTokCreatorItemListPage(respFetched.body, h, isStory = false, mediaCookies = creatorCookies)?.posts?.let {
+                    items.addAll(it)
                 }
             }
         }
@@ -766,21 +849,147 @@ object SharedPlatformApi {
         if (items.none { !it.isStory }) {
             runCatching {
                 val body = KtorHttp.getText("https://www.tikwm.com/api/user/posts?unique_id=$h&count=$limit", referer = "https://www.tikwm.com/")
-                val root = json.parseToJsonElement(body).jsonObject
-                if ((root["code"]?.jsonPrimitive?.content?.toIntOrNull() ?: -1) == 0) {
-                    val videos = root["data"]?.jsonObject?.get("videos") as? JsonArray
-                    videos?.forEach { el ->
-                        val v = el as? JsonObject ?: return@forEach
-                        val authorUniqueId = (v["author"] as? JsonObject)?.get("unique_id")?.jsonPrimitive?.content
-                        if (authorUniqueId != null && !authorUniqueId.equals(h, ignoreCase = true)) return@forEach
-                        val id = v["video_id"]?.jsonPrimitive?.content ?: return@forEach
-                        items.add(PostRef(id, v["title"]?.jsonPrimitive?.content ?: "", (v["create_time"]?.jsonPrimitive?.content?.toLongOrNull() ?: 0) * 1000))
-                    }
-                }
+                parseTikWmUserPostsPage(body, h)?.posts?.let { items.addAll(it) }
             }
         }
 
         return items.distinctBy { it.id }.sortedByDescending { it.createdAt }
+    }
+
+    /**
+     * Memindai dan mengalirkan seluruh postingan foto (slideshow), video, serta story aktif akun TikTok
+     * halaman demi halaman lewat `/api/creator/item_list/` dengan fallback `/api/user/posts`.
+     */
+    suspend fun tiktokAllMediaPostsPaged(
+        handle: String,
+        cookie: String? = null,
+        relayUrl: String = "",
+        maxPages: Int = 250,
+        shouldStop: () -> Boolean = { false },
+        onPage: suspend (pageIndex: Int, page: MediaArchivePage) -> Unit,
+    ): BulkArchiveFetchSummary {
+        val clean = handle.removePrefix("@").trim()
+        if (clean.isBlank()) throw PlatformException("Username TikTok tidak boleh kosong.")
+
+        val cookieHeader = cookie?.let { c -> if (c.contains("=")) c else "sessionid=$c; sessionid_ss=$c; sid_tt=$c" }
+        val (webRes, scrapedCookies) = fetchTikTokWebProfile(clean, cookieHeader, allowCookieFallback = true)
+        val webChainCookies = KtorHttp.mergeCookies(cookieHeader, scrapedCookies)
+        val cached = cacheMutex.withLock { tiktokUserCache[clean.lowercase()] }
+        val userId = webRes.profile?.userId ?: cached?.first
+        val secUid = webRes.profile?.secUid ?: cached?.second
+
+        val seenIds = HashSet<String>()
+        val seenCursors = HashSet<String>()
+        var pagesFetched = 0
+        var totalPosts = 0
+        var exhausted = false
+        var partialError: String? = null
+
+        val storyPosts = if (!userId.isNullOrBlank() && !shouldStop()) {
+            runCatching {
+                val storyUrl = "https://www.tiktok.com/api/story/item_list/?aid=1988&app_language=en&app_name=tiktok_web" +
+                    "&device_platform=web_pc&cursor=0&authorId=$userId&loadBackward=false&count=20"
+                val storyHeaders = buildTikTokApiHeaders("https://www.tiktok.com/@$clean", webChainCookies)
+                val storyFetched = KtorHttp.getTextWithCookies(storyUrl, referer = "https://www.tiktok.com/@$clean", headers = storyHeaders)
+                val storyCookies = KtorHttp.mergeCookies(webChainCookies, storyFetched.cookies).ifBlank { null }
+                parseTikTokCreatorItemListPage(storyFetched.body, clean, isStory = true, mediaCookies = storyCookies)?.posts.orEmpty()
+            }.getOrDefault(emptyList())
+        } else emptyList()
+
+        if (storyPosts.isNotEmpty() && !shouldStop()) {
+            val uniqueStories = storyPosts.filter { seenIds.add("story_${it.id}") }
+            if (uniqueStories.isNotEmpty()) {
+                pagesFetched++
+                totalPosts += uniqueStories.size
+                onPage(pagesFetched, MediaArchivePage(uniqueStories, hasMore = true, rawItemCount = uniqueStories.size))
+            }
+        }
+
+        if (!secUid.isNullOrBlank() && !shouldStop()) {
+            val rndDeviceId = (7000000000000000000L..7999999999999999999L).random().toString()
+            var cursor = TimeUtil.currentTimeMillis().toString()
+            var creatorSuccess = false
+            while (pagesFetched < maxPages && !shouldStop()) {
+                var page: MediaArchivePage? = null
+                val backoffs = longArrayOf(0L, 1000L, 2200L)
+                for (attempt in backoffs.indices) {
+                    if (backoffs[attempt] > 0L) delay(backoffs[attempt])
+                    if (shouldStop()) break
+                    page = runCatching {
+                        val creatorUrl = "https://www.tiktok.com/api/creator/item_list/?aid=1988&app_language=en&app_name=tiktok_web" +
+                            "&count=15&cursor=$cursor&device_id=$rndDeviceId&device_platform=web_pc&secUid=$secUid&type=1"
+                        val creatorHeaders = buildTikTokApiHeaders("https://www.tiktok.com/@$clean", webChainCookies)
+                        val respFetched = KtorHttp.getTextWithCookies(creatorUrl, referer = "https://www.tiktok.com/@$clean", headers = creatorHeaders)
+                        val creatorCookies = KtorHttp.mergeCookies(webChainCookies, respFetched.cookies).ifBlank { null }
+                        parseTikTokCreatorItemListPage(respFetched.body, clean, isStory = false, mediaCookies = creatorCookies)
+                    }.getOrNull()
+                    if (page != null) break
+                }
+                if (page == null) {
+                    if (creatorSuccess) {
+                        partialError = "Pemindaian TikTok tertahan sementara pada halaman ${pagesFetched + 1}."
+                    }
+                    break
+                }
+                creatorSuccess = true
+                pagesFetched++
+                val unique = page.posts.filter { seenIds.add(it.id) }
+                totalPosts += unique.size
+                onPage(pagesFetched, page.copy(posts = unique))
+
+                val nextCur = page.nextCursor
+                if (!page.hasMore || nextCur == null || !seenCursors.add(nextCur) || page.rawItemCount == 0) {
+                    exhausted = true
+                    break
+                }
+                cursor = nextCur
+                delay(550L)
+            }
+            if (creatorSuccess) {
+                return BulkArchiveFetchSummary(
+                    pagesFetched = pagesFetched,
+                    totalMediaPosts = totalPosts,
+                    exhausted = exhausted,
+                    source = "tiktok-creator-api",
+                    partialError = partialError,
+                )
+            }
+        }
+
+        // Fallback paginasi lewat relay atau tikwm /api/user/posts
+        val baseUrl = if (relayUrl.isNotBlank()) relayUrl.removeSuffix("/") else "https://www.tikwm.com"
+        var tikwmCursor = "0"
+        var tikwmPages = 0
+        while (pagesFetched < maxPages && !shouldStop()) {
+            val page = runCatching {
+                val url = "$baseUrl/api/user/posts?unique_id=${TextCodec.encodeUrlParam(clean)}&count=30&cursor=${TextCodec.encodeUrlParam(tikwmCursor)}"
+                val body = KtorHttp.getText(url, referer = "$baseUrl/")
+                parseTikWmUserPostsPage(body, clean)
+            }.getOrNull() ?: break
+            tikwmPages++
+            pagesFetched++
+            val unique = page.posts.filter { seenIds.add(it.id) }
+            totalPosts += unique.size
+            onPage(pagesFetched, page.copy(posts = unique))
+
+            val nextCur = page.nextCursor
+            if (!page.hasMore || nextCur == null || !seenCursors.add(nextCur) || page.rawItemCount == 0) {
+                exhausted = true
+                break
+            }
+            tikwmCursor = nextCur
+            delay(750L)
+        }
+        if (tikwmPages > 0 || totalPosts > 0) {
+            return BulkArchiveFetchSummary(
+                pagesFetched = pagesFetched,
+                totalMediaPosts = totalPosts,
+                exhausted = exhausted,
+                source = if (tikwmPages > 0) "tikwm-api" else "tiktok-story",
+                partialError = partialError,
+            )
+        }
+        throw PlatformException("Gagal memuat daftar postingan TikTok @$clean. Pastikan akun tidak privat atau isi Session TikTok di Setelan.")
     }
 
     private fun extractTikTokItemMediaUrls(obj: JsonObject, imgPost: JsonObject?, isPhoto: Boolean): List<String> {
@@ -901,11 +1110,126 @@ object SharedPlatformApi {
     suspend fun twitterRecentPosts(handle: String, limit: Int = 12, sessionCookie: String? = null): List<PostRef> =
         SharedTwitterResolver.fetchRecentMediaPosts(handle, limit, sessionCookie)
 
+    suspend fun twitterAllMediaPostsPaged(
+        handle: String,
+        sessionCookie: String? = null,
+        maxPages: Int = 250,
+        shouldStop: () -> Boolean = { false },
+        onPage: suspend (pageIndex: Int, page: MediaArchivePage) -> Unit,
+    ): BulkArchiveFetchSummary =
+        SharedTwitterResolver.fetchAllMediaPostsPaged(
+            handle = handle,
+            sessionCookie = sessionCookie,
+            maxPages = maxPages,
+            shouldStop = shouldStop,
+            onPage = onPage,
+        )
+
     suspend fun instagramCheck(handle: String, sessionCookie: String? = null): AccountCheck =
         SharedInstagramAccount.check(handle, sessionCookie)
 
     suspend fun instagramRecentPosts(handle: String, limit: Int = 15, sessionCookie: String? = null): List<PostRef> =
         SharedInstagramResolver.fetchRecentMedia(handle, limit, sessionCookie)
+
+    suspend fun instagramAllMediaPostsPaged(
+        handle: String,
+        sessionCookie: String? = null,
+        maxPages: Int = 250,
+        shouldStop: () -> Boolean = { false },
+        onPage: suspend (pageIndex: Int, page: MediaArchivePage) -> Unit,
+    ): BulkArchiveFetchSummary =
+        SharedInstagramResolver.fetchAllMediaPostsPaged(
+            handle = handle,
+            sessionCookie = sessionCookie,
+            maxPages = maxPages,
+            shouldStop = shouldStop,
+            onPage = onPage,
+        )
+
+    suspend fun allMediaPostsPaged(
+        platform: Platform,
+        handle: String,
+        tiktokCookie: String? = null,
+        twitterCookie: String? = null,
+        instagramCookie: String? = null,
+        relayUrl: String = "",
+        maxPages: Int = 250,
+        shouldStop: () -> Boolean = { false },
+        onPage: suspend (pageIndex: Int, page: MediaArchivePage) -> Unit,
+    ): BulkArchiveFetchSummary = when (platform) {
+        Platform.TWITTER -> twitterAllMediaPostsPaged(handle, twitterCookie, maxPages, shouldStop, onPage)
+        Platform.TIKTOK -> tiktokAllMediaPostsPaged(handle, tiktokCookie, relayUrl, maxPages, shouldStop, onPage)
+        Platform.INSTAGRAM -> instagramAllMediaPostsPaged(handle, instagramCookie, maxPages, shouldStop, onPage)
+        else -> throw PlatformException("Unduh semua postingan tidak didukung untuk ${platform.label}.")
+    }
+
+    fun supportsBulkArchive(platform: Platform): Boolean =
+        platform == Platform.TWITTER || platform == Platform.TIKTOK || platform == Platform.INSTAGRAM
+
+    fun supportsBulkArchive(platformName: String): Boolean =
+        runCatching { supportsBulkArchive(Platform.valueOf(platformName.uppercase())) }.getOrDefault(false)
+
+    fun bulkPlatformShortName(platform: Platform): String = when (platform) {
+        Platform.TWITTER -> "X"
+        Platform.TIKTOK -> "TikTok"
+        Platform.INSTAGRAM -> "Instagram"
+        else -> platform.label
+    }
+
+    fun bulkPlatformShortName(platformName: String): String =
+        runCatching { bulkPlatformShortName(Platform.valueOf(platformName.uppercase())) }.getOrDefault(platformName)
+
+    /** Mendeteksi tautan profil kreator X, TikTok, atau Instagram (bukan tautan postingan/story/live). */
+    fun detectBulkProfileTarget(rawUrl: String): Pair<Platform, String>? {
+        val raw = rawUrl.trim()
+        if (raw.isBlank()) return null
+        if (SharedTwitterResolver.isTwitterUrl(raw)) {
+            val u = SharedTwitterResolver.extractUrl(raw)
+            val lower = u.lowercase()
+            if (SharedTwitterResolver.tweetIdFrom(u) == null &&
+                !lower.contains("/status/") &&
+                !lower.contains("/statuses/") &&
+                !lower.contains("t.co/") &&
+                !u.substringBefore('?').trimEnd('/').endsWith("/live", ignoreCase = true)
+            ) {
+                SharedTwitterResolver.extractAuthorHandle(u)?.let { return Platform.TWITTER to it }
+            }
+            return null
+        }
+        if (SharedTiktokResolver.isTiktokUrl(raw)) {
+            val u = SharedTiktokResolver.extractUrl(raw)
+            val lower = u.lowercase()
+            if (!SharedTiktokResolver.isShortlinkUrl(u) &&
+                SharedTiktokResolver.videoIdFrom(u) == null &&
+                !lower.contains("/video/") &&
+                !lower.contains("/photo/") &&
+                !lower.contains("/story/") &&
+                !u.substringBefore('?').trimEnd('/').endsWith("/live", ignoreCase = true)
+            ) {
+                SharedTiktokResolver.extractAuthorHandle(u)?.let { return Platform.TIKTOK to it }
+            }
+            return null
+        }
+        if (SharedInstagramResolver.isInstagramUrl(raw)) {
+            val u = SharedInstagramResolver.extractUrl(raw)
+            val lower = u.lowercase()
+            if (SharedInstagramResolver.shortcodeFrom(u) == null &&
+                SharedInstagramResolver.storyIdFrom(u) == null &&
+                !lower.contains("/p/") &&
+                !lower.contains("/reel/") &&
+                !lower.contains("/tv/") &&
+                !lower.contains("/stories/") &&
+                !lower.contains("/highlights/") &&
+                !lower.contains("/share/") &&
+                !lower.contains("instagr.am") &&
+                !u.substringBefore('?').trimEnd('/').endsWith("/live", ignoreCase = true)
+            ) {
+                SharedInstagramResolver.extractAuthorHandle(u)?.let { return Platform.INSTAGRAM to it }
+            }
+            return null
+        }
+        return null
+    }
 
     suspend fun instagramLive(handle: String, sessionCookie: String? = null): LiveStatus =
         SharedInstagramResolver.checkLive(handle, sessionCookie)

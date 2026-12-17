@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Groups
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
@@ -43,6 +44,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -289,10 +291,15 @@ fun SharedAccountsTab(
         )
     }
 
+    val bulkArchive by controller.bulkArchiveState.collectAsState()
     detailAccount?.let { acc ->
         val fresh = accounts.firstOrNull { it.id == acc.id } ?: acc
         SharedAccountDetailDialog(
             account = fresh,
+            bulkState = bulkArchive?.takeIf {
+                it.platform.equals(fresh.platform, ignoreCase = true) &&
+                    it.handle.equals(fresh.handle, ignoreCase = true)
+            },
             onUpdate = { controller.updateAccount(it) },
             onCheckPosts = {
                 scope.launch {
@@ -300,6 +307,13 @@ fun SharedAccountsTab(
                     controller.showBanner(if (added > 0) "$added postingan/story baru diunduh." else "Tidak ada postingan/story baru.")
                 }
             },
+            onDownloadAllMedia = {
+                runCatching { Platform.valueOf(fresh.platform.uppercase()) }.getOrNull()?.let { plat ->
+                    controller.startBulkArchive(plat, fresh.handle, fresh.id)
+                    controller.showBanner("Mengunduh semua postingan foto & video @${fresh.handle}…")
+                }
+            },
+            onCancelDownloadAllMedia = { controller.cancelBulkArchive() },
             onOpenProfile = {
                 val url = when (fresh.platform) {
                     Platform.TIKTOK.name -> "https://www.tiktok.com/@${fresh.handle}"
@@ -559,12 +573,17 @@ private fun firstPlatformForMember(m: SharedRosterTransfer.MemberEntry, current:
 @Composable
 private fun SharedAccountDetailDialog(
     account: SharedAccount,
+    bulkState: id.rakeepsake.shared.SharedBulkArchiveState?,
     onUpdate: (SharedAccount) -> Unit,
     onCheckPosts: () -> Unit,
+    onDownloadAllMedia: () -> Unit,
+    onCancelDownloadAllMedia: () -> Unit,
     onOpenProfile: () -> Unit,
     onDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
+    var confirmBulkAll by remember { mutableStateOf(false) }
+    val platformShort = SharedPlatformApi.bulkPlatformShortName(account.platform)
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Ra.colors.surface,
@@ -593,7 +612,36 @@ private fun SharedAccountDetailDialog(
                 }
                 if (account.platform in listOf(Platform.TIKTOK.name, Platform.TWITTER.name, Platform.INSTAGRAM.name)) {
                     OutlinedButton(onClick = onCheckPosts, modifier = Modifier.fillMaxWidth()) {
-                        Text("Cek Postingan & Story Sekarang")
+                        Text(if (account.platform == Platform.TWITTER.name) "Cek Postingan Terbaru" else "Cek Postingan & Story Sekarang")
+                    }
+                }
+                if (SharedPlatformApi.supportsBulkArchive(account.platform)) {
+                    if (bulkState?.running == true) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                "Mengunduh semua (${bulkState.downloaded} selesai · Hal. ${bulkState.pagesScanned})",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Ra.colors.sun,
+                            )
+                            LinearProgressIndicator(
+                                color = Ra.colors.sun,
+                                trackColor = Ra.colors.surfaceAlt,
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            OutlinedButton(onClick = onCancelDownloadAllMedia, modifier = Modifier.fillMaxWidth()) {
+                                Text("Hentikan Unduh Semua", color = Ra.colors.danger)
+                            }
+                        }
+                    } else {
+                        Button(
+                            onClick = { confirmBulkAll = true },
+                            colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Unduh Semua Postingan")
+                        }
                     }
                 }
                 OutlinedButton(onClick = onOpenProfile, modifier = Modifier.fillMaxWidth()) {
@@ -612,6 +660,33 @@ private fun SharedAccountDetailDialog(
             TextButton(onClick = onDismiss) { Text("Tutup") }
         },
     )
+    if (confirmBulkAll) {
+        AlertDialog(
+            onDismissRequest = { confirmBulkAll = false },
+            containerColor = Ra.colors.surface,
+            title = { Text("Unduh Semua Postingan $platformShort?", color = Ra.colors.text) },
+            text = {
+                Text(
+                    "Semua foto & video milik @${account.handle} akan dipindai dan diunduh secara bertahap (postingan yang sudah tersimpan akan dilewati).",
+                    color = Ra.colors.textSecondary,
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        confirmBulkAll = false
+                        onDownloadAllMedia()
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                ) {
+                    Text("Unduh Semua")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmBulkAll = false }) { Text("Batal") }
+            },
+        )
+    }
 }
 
 @Composable

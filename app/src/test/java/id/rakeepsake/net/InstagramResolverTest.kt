@@ -564,4 +564,18 @@ class InstagramResolverTest {
         assertTrue(status!!.live)
         assertTrue(status.streamUrl.orEmpty().startsWith("<?xml"))
     }
+
+    @Test
+    fun parseProfileEmbedHtml_marksTruncatedGraphSidecarForFullCarouselResolve() {
+        val innerContext = """{"context":{"username":"jkt48.nala","owner_id":"63367504599","full_name":"Nala","graphql_media":[{"shortcode_media":{"__typename":"GraphSidecar","shortcode":"C9CarouselX","taken_at_timestamp":1797450000,"display_url":"https://scontent.cdninstagram.com/cover.jpg","owner":{"username":"jkt48.nala"}}},{"shortcode_media":{"__typename":"GraphImage","shortcode":"C9SingleImg","taken_at_timestamp":1797440000,"display_url":"https://scontent.cdninstagram.com/single.jpg","owner":{"username":"jkt48.nala"}}}]}}"""
+        val escaped = innerContext.replace("\"", "\\\"")
+        val html = """<html><body><script>"contextJSON":"$escaped"</script></body></html>"""
+        val out = InstagramResolver.parseProfileEmbedHtml(html, "jkt48.nala")
+        assertNotNull(out)
+        assertEquals(2, out!!.posts.size)
+        assertEquals("C9CarouselX", out.posts[0].ref.id)
+        assertTrue(out.posts[0].needsVideoResolve)
+        assertEquals("C9SingleImg", out.posts[1].ref.id)
+        assertFalse(out.posts[1].needsVideoResolve)
+    }
 }
