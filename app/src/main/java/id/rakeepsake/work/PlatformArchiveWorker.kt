@@ -423,7 +423,7 @@ class PlatformArchiveWorker(appContext: Context, params: WorkerParameters) :
         } catch (e: Exception) {
             if (!igCookie.isNullOrBlank()) {
                 InstagramResolver.lastSessionAuthWarning(igCookie)?.let { warn ->
-                    LiveStateHolder.setIgSessionWarning(warn)
+                    LiveStateHolder.setIgSessionWarning(warn, forSession = igCookie)
                 }
             }
             throw e

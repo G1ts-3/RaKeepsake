@@ -277,6 +277,7 @@ fun SharedPostsTab(
     val pendingBulk by controller.pendingBulkTarget.collectAsState()
     var inputUrl by remember { mutableStateOf("") }
     var confirmBulkTarget by remember { mutableStateOf<Pair<Platform, String>?>(null) }
+    val failedCount = remember(posts) { posts.count { it.status == "FAILED" } }
 
     LaunchedEffect(pendingBulk) {
         val target = pendingBulk ?: return@LaunchedEffect
@@ -425,6 +426,38 @@ fun SharedPostsTab(
                 )
             }
         } else {
+            if (failedCount > 0) {
+                item(key = "retry_all_failed_banner") {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(14.dp),
+                        color = Ra.colors.danger.copy(alpha = 0.12f),
+                        border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.5f)),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Text(
+                                "$failedCount unduhan gagal",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Ra.colors.danger,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Button(
+                                onClick = { controller.retryAllFailedPosts() },
+                                shape = RoundedCornerShape(10.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                            ) {
+                                Icon(Icons.Rounded.Refresh, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Coba Lagi Semua")
+                            }
+                        }
+                    }
+                }
+            }
             item { SharedSectionLabel("Riwayat (${posts.size})") }
             items(posts, key = { it.id }) { post ->
                 Surface(

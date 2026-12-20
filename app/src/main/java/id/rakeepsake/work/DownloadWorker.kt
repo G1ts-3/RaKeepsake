@@ -230,7 +230,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 android.util.Log.w(LOG_TAG, "resolve gagal utk $postId: ${e.message}")
                 if (isInstagram && !instagramCookie.isNullOrBlank() && settings.instagramSession.first() == instagramCookie) {
                     InstagramResolver.lastSessionAuthWarning(instagramCookie)?.let { warn ->
-                        LiveStateHolder.setIgSessionWarning(warn)
+                        LiveStateHolder.setIgSessionWarning(warn, forSession = instagramCookie)
                     }
                 }
                 val errMsg = if (e.watermarkOnly) "Hanya versi ber-watermark tersedia. Belum disimpan (kebijakan tanpa watermark)."

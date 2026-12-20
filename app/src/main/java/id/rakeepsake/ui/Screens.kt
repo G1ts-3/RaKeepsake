@@ -4,7 +4,9 @@ import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -162,6 +164,33 @@ fun PostScreen(
     }
 
     val posts by container.recentPostsFlow.collectAsState()
+    val totalFailedCount by container.failedPostsCountFlow.collectAsState()
+    var retryingAll by remember { mutableStateOf(false) }
+
+    fun triggerRetryAllFailed() {
+        if (retryingAll) return
+        retryingAll = true
+        if (postFilter == "Gagal") postFilter = "Semua"
+        scope.launch(Dispatchers.IO) {
+            val res = PostWatchWorker.retryAllFailedPosts(
+                context = container.appContext,
+                db = container.db,
+                audioOnly = audioOnly,
+            )
+            kotlinx.coroutines.withContext(Dispatchers.Main) {
+                retryingAll = false
+                message = when {
+                    res.queuedCount > 0 && res.skippedCount > 0 ->
+                        "Mengantrekan ulang ${res.queuedCount} unduhan (${res.skippedCount} tautan tidak tersedia)."
+                    res.queuedCount > 0 ->
+                        "Mengantrekan ulang ${res.queuedCount} unduhan yang gagal…"
+                    res.totalFailed > 0 ->
+                        "Tautan asli tidak tersimpan pada ${res.totalFailed} item yang gagal."
+                    else -> "Tidak ada unduhan gagal untuk dicoba lagi."
+                }
+            }
+        }
+    }
     val accounts by container.accountsFlow.collectAsState()
     val (accountById, accountByPlatformHandle, accountByHandle) = remember(accounts) {
         val byId = HashMap<Long, Account>(accounts.size)
@@ -219,6 +248,16 @@ fun PostScreen(
                         onDismissRequest = { showHeaderMenu = false },
                         containerColor = Ra.colors.surfaceHigh,
                     ) {
+                        if (totalFailedCount > 0) {
+                            DropdownMenuItem(
+                                text = { Text("Coba Lagi Semua Gagal ($totalFailedCount)", color = Ra.colors.sun) },
+                                leadingIcon = { Icon(Icons.Filled.Refresh, null, tint = Ra.colors.sun) },
+                                onClick = {
+                                    showHeaderMenu = false
+                                    triggerRetryAllFailed()
+                                },
+                            )
+                        }
                         DropdownMenuItem(
                             text = { Text("Bersihkan Riwayat Unduhan", color = Ra.colors.danger) },
                             leadingIcon = { Icon(Icons.Filled.Delete, null, tint = Ra.colors.danger) },
@@ -470,19 +509,20 @@ fun PostScreen(
             }
 
             if (igSessionWarning != null && settings.instagramSession.isNotBlank()) {
-                Surface(
-                    color = Ra.colors.danger.copy(alpha = 0.14f),
-                    shape = RoundedCornerShape(12.dp),
-                    border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.5f)),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    Text(
-                        igSessionWarning!!,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Ra.colors.danger,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    )
-                }
+                DismissibleNoticeBanner(
+                    text = igSessionWarning!!,
+                    accentColor = Ra.colors.danger,
+                    onDismiss = {
+                        val curSession = settings.instagramSession
+                        id.rakeepsake.monitor.LiveStateHolder.dismissIgSessionWarning(curSession)
+                        id.rakeepsake.work.Notifier.cancel(container.appContext, 998)
+                        scope.launch {
+                            container.settings.setDismissedIgWarningDigest(
+                                id.rakeepsake.monitor.LiveStateHolder.sessionDigest(curSession),
+                            )
+                        }
+                    },
+                )
             }
         }
 
@@ -492,6 +532,7 @@ fun PostScreen(
         }
         val filteredPosts = remember(posts, postFilter) {
             when (postFilter) {
+                "Gagal" -> posts.filter { it.status == "FAILED" }
                 "Story" -> posts.filter { it.type == "STORY" }
                 "Postingan" -> posts.filter { it.type != "STORY" }
                 else -> posts
@@ -545,12 +586,66 @@ fun PostScreen(
                     }
 
                     Row(
-                        Modifier.fillMaxWidth(),
+                        Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
                         RaChip("Semua (${posts.size})", active = postFilter == "Semua") { postFilter = "Semua" }
+                        if (totalFailedCount > 0 || postFilter == "Gagal") {
+                            RaChip("Gagal ($totalFailedCount)", active = postFilter == "Gagal") { postFilter = "Gagal" }
+                        }
                         RaChip("Story ($storyCount)", active = postFilter == "Story") { postFilter = "Story" }
                         RaChip("Postingan ($feedCount)", active = postFilter == "Postingan") { postFilter = "Postingan" }
+                    }
+                    if (totalFailedCount > 0) {
+                        Surface(
+                            color = Ra.colors.danger.copy(alpha = 0.12f),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = "$totalFailedCount unduhan gagal",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = Ra.colors.danger,
+                                    )
+                                    Text(
+                                        text = "Ketuk untuk mengantrekan ulang semuanya",
+                                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
+                                        color = Ra.colors.textSecondary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Button(
+                                    enabled = !retryingAll,
+                                    onClick = { triggerRetryAllFailed() },
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Ra.colors.sun,
+                                        contentColor = Ra.colors.onSun,
+                                    ),
+                                    modifier = Modifier.heightIn(min = 40.dp),
+                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                ) {
+                                    Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        if (retryingAll) "Mengantre…" else "Coba Lagi Semua",
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
+                                }
+                            }
+                        }
                     }
                     Spacer(Modifier.height(2.dp))
                 }
@@ -629,31 +724,17 @@ fun PostScreen(
                         } else null,
                         onRetry = if (post.status == "FAILED") {
                             {
-                                val url = resolvePostShareUrl(post)
-                                val retryPlatform = when {
-                                    isTwitterPost || TwitterResolver.isTwitterUrl(url) -> Platform.TWITTER.name
-                                    isInstagramPost || InstagramResolver.isInstagramUrl(url) -> Platform.INSTAGRAM.name
-                                    else -> Platform.TIKTOK.name
-                                }
-                                if (url.isBlank()) {
-                                    Toast.makeText(context, "Tautan asli tidak tersimpan, silakan tempel ulang di atas", Toast.LENGTH_SHORT).show()
-                                } else {
-                                    scope.launch(Dispatchers.IO) {
-                                        container.db.posts().setStatus(post.postId, "QUEUED")
-                                        PostWatchWorker.enqueueDownload(
-                                            container.appContext,
-                                            postId = post.postId,
-                                            url = url,
-                                            author = post.author,
-                                            caption = post.caption,
-                                            accountId = post.accountId,
-                                            type = post.type,
-                                            ext = if (post.type == "PHOTO") "jpg" else "mp4",
-                                            audioOnly = audioOnly && retryPlatform != Platform.TWITTER.name,
-                                            sourceUrl = url,
-                                            platform = retryPlatform,
-                                            replaceExisting = true,
-                                        )
+                                scope.launch(Dispatchers.IO) {
+                                    val queued = PostWatchWorker.retryFailedPost(
+                                        context = container.appContext,
+                                        db = container.db,
+                                        post = post,
+                                        audioOnly = audioOnly,
+                                    )
+                                    if (!queued) {
+                                        kotlinx.coroutines.withContext(Dispatchers.Main) {
+                                            Toast.makeText(context, "Tautan asli tidak tersimpan, silakan tempel ulang di atas", Toast.LENGTH_SHORT).show()
+                                        }
                                     }
                                 }
                             }
@@ -971,38 +1052,8 @@ private fun formatProgressMetric(p: DownloadProgress): String {
     return if (p.bytesRead > 0L) formatBytes(p.bytesRead) else p.stage
 }
 
-internal fun resolvePostShareUrl(post: Post): String {
-    val canonicalStored = MediaUrlUtil.canonicalizePostUrl(post.sourceUrl).ifBlank { post.sourceUrl.trim() }
-    if (canonicalStored.isNotBlank() && (
-        TiktokResolver.isTiktokUrl(canonicalStored) ||
-            TwitterResolver.isTwitterUrl(canonicalStored) ||
-            InstagramResolver.isInstagramUrl(canonicalStored)
-        )
-    ) {
-        return canonicalStored
-    }
-    val isTwitterPost = post.postId.startsWith("tw_") || post.postId.startsWith("manual_tw_")
-    val isInstagramPost = post.postId.startsWith("ig_") || post.postId.startsWith("manual_ig_")
-    val rawTwId = post.postId.removePrefix("tw_${post.author}_")
-    val rawIgId = post.postId.removePrefix("ig_${post.author}_")
-    val rawTtId = post.postId.removePrefix("tt_${post.author}_")
-    val isStory = !isTwitterPost && (post.type == "STORY" || post.caption.contains("story", ignoreCase = true))
-    return when {
-        TwitterResolver.isTwitterUrl(post.caption) -> TwitterResolver.extractUrl(post.caption)
-        InstagramResolver.isInstagramUrl(post.caption) -> InstagramResolver.extractUrl(post.caption)
-        TiktokResolver.isTiktokUrl(post.caption) -> TiktokResolver.extractUrl(post.caption)
-        isTwitterPost && rawTwId.all { it.isDigit() } && rawTwId.isNotBlank() ->
-            "https://x.com/${post.author}/status/$rawTwId"
-        isInstagramPost && rawIgId.startsWith("story_") ->
-            "https://www.instagram.com/stories/${post.author}/${rawIgId.removePrefix("story_")}/"
-        isInstagramPost && rawIgId.isNotBlank() ->
-            "https://www.instagram.com/p/$rawIgId/"
-        !post.postId.startsWith("manual_") && rawTtId.all { it.isDigit() } && rawTtId.isNotBlank() ->
-            if (isStory) "https://www.tiktok.com/@${post.author}/story/$rawTtId"
-            else "https://www.tiktok.com/@${post.author}/video/$rawTtId"
-        else -> canonicalStored
-    }
-}
+internal fun resolvePostShareUrl(post: Post): String =
+    PostWatchWorker.resolvePostShareUrl(post)
 
 @Composable
 private fun PostCard(

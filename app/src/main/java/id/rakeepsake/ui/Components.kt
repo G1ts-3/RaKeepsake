@@ -58,6 +58,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.MusicNote
@@ -1127,6 +1128,47 @@ fun ScrollCollapsibleBody(
         layout(constraints.maxWidth, constraints.maxHeight) {
             contentPlaceables.forEach { it.placeRelative(0, 0) }
             headerPlaceables.forEach { it.placeRelative(0, 0) }
+        }
+    }
+}
+
+/** Banner pemberitahuan dengan tombol silang (`×`) agar pengguna dapat menutup peringatan. */
+@Composable
+fun DismissibleNoticeBanner(
+    text: String,
+    accentColor: Color,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        color = accentColor.copy(alpha = 0.14f),
+        shape = RoundedCornerShape(12.dp),
+        border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f)),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 12.dp, top = 6.dp, bottom = 6.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodySmall,
+                color = accentColor,
+                modifier = Modifier.weight(1f),
+            )
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier.size(40.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Close,
+                    contentDescription = "Tutup notifikasi",
+                    tint = accentColor,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
     }
 }

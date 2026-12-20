@@ -569,4 +569,75 @@ class SharedCoreTest {
         assertEquals(1, page2.posts.size)
         assertFalse(page2.posts[0].isPhoto)
     }
+
+    @Test
+    fun instagramGooglebotScriptAndHtmlFallbackHandleGtAndModernVersions() {
+        val htmlWithGt = """
+            <html><head><title>IG</title></head><body>
+            <script type="application/json">{"require":[["ScheduledServerJS","handle",null,[{"pre":"a > b -> c","xdt_api__v1__media__shortcode__web_info":{"items":[{"pk":"9001","code":"DgSKOUDk4lh","media_type":2,"taken_at":1797400000,"caption":{"text":"Mantap > banget"},"user":{"username":"jkt48.official"},"video_versions":[{"url":"https://scontent.cdninstagram.com/v/reel_hd.mp4","width":1080,"height":1920}]}]}}]]]}</script>
+            </body></html>
+        """.trimIndent()
+        val parsedXdt = SharedInstagramResolver.parseGooglebotShortcodeHtml(htmlWithGt, "DgSKOUDk4lh")
+        assertNotNull(parsedXdt)
+        assertEquals("jkt48.official", parsedXdt.author)
+        assertEquals(listOf("https://scontent.cdninstagram.com/v/reel_hd.mp4"), parsedXdt.mediaUrls)
+        assertEquals("mp4", parsedXdt.extension)
+
+        val fallbackVersionsHtml = """
+            <html><head>
+            <meta property="og:image" content="https://static.cdninstagram.com/rsrc.php/v4/yx/r/login_icon.png" />
+            </head><body><script>
+            var d = {"username":"jkt48.nala","video_versions":[{"width":480,"height":854,"url":"https:\/\/scontent.cdninstagram.com\/v\/sd.mp4"},{"width":1080,"height":1920,"url":"https:\/\/scontent.cdninstagram.com\/v\/hd.mp4"}]};
+            </script></body></html>
+        """.trimIndent()
+        val parsedVideo = SharedInstagramResolver.parsePostHtmlFallback(fallbackVersionsHtml, "DhIr8keymZO")
+        assertNotNull(parsedVideo)
+        assertEquals("jkt48.nala", parsedVideo.author)
+        assertEquals("mp4", parsedVideo.extension)
+        assertEquals(listOf("https://scontent.cdninstagram.com/v/hd.mp4"), parsedVideo.mediaUrls)
+
+        val loginWallIconOnlyHtml = """
+            <html><head>
+            <meta property="og:image" content="https://static.cdninstagram.com/rsrc.php/v4/yx/r/login_icon.png" />
+            </head><body>Login wall</body></html>
+        """.trimIndent()
+        assertNull(SharedInstagramResolver.parsePostHtmlFallback(loginWallIconOnlyHtml, "NoMedia123"))
+
+        val photoCandidatesHtml = """
+            <html><body><script>
+            var d = {"username":"jkt48.gita","image_versions2":{"candidates":[{"width":320,"height":320,"url":"https:\/\/scontent.cdninstagram.com\/p\/low.jpg"},{"width":1080,"height":1350,"url":"https:\/\/scontent.cdninstagram.com\/p\/hi.jpg"}]}};
+            </script></body></html>
+        """.trimIndent()
+        val parsedPhoto = SharedInstagramResolver.parsePostHtmlFallback(photoCandidatesHtml, "PhotoCode1")
+        assertNotNull(parsedPhoto)
+        assertEquals("jpg", parsedPhoto.extension)
+        assertEquals(listOf("https://scontent.cdninstagram.com/p/hi.jpg"), parsedPhoto.mediaUrls)
+    }
+
+    @Test
+    fun instagramShareAndLoginNextHelpersExtractPostTargets() {
+        assertEquals(
+            "https://www.instagram.com/p/DgSKOUDk4lh/",
+            SharedInstagramResolver.extractRedirectTargetFromLoginUrl(
+                "https://www.instagram.com/accounts/login/?next=%2Fp%2FDgSKOUDk4lh%2F%3Figsh%3Dxyz123",
+            ),
+        )
+        assertEquals(
+            "https://www.instagram.com/reel/DhIr8keymZO/",
+            SharedInstagramResolver.extractRedirectTargetFromLoginUrl(
+                "https://www.instagram.com/accounts/login/?next=https%253A%252F%252Fwww.instagram.com%252Freel%252FDhIr8keymZO%252F%253Figsh%253Dabc",
+            ),
+        )
+        assertNull(
+            SharedInstagramResolver.extractRedirectTargetFromLoginUrl(
+                "https://www.instagram.com/accounts/login/?next=%2Fexplore%2F",
+            ),
+        )
+        assertEquals(
+            "https://www.instagram.com/reel/DhIr8keymZO/",
+            SharedInstagramResolver.extractCanonicalPostUrlFromHtml(
+                """<html><head><link href="/accounts/login/" rel="canonical"></head><body>{"canonical_url":"https:\/\/www.instagram.com\/reel\/DhIr8keymZO\/?igsh=123"}</body></html>""",
+            ),
+        )
+    }
 }

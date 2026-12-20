@@ -149,6 +149,7 @@ fun SettingsScreen(
     var instagramSessionField by remember(instagramSession) { mutableStateOf(instagramSession) }
     var revealInstagramSession by remember { mutableStateOf(false) }
     val igSessionWarning by LiveStateHolder.igSessionWarning.collectAsState()
+    val dismissedIgWarningDigest by LiveStateHolder.dismissedIgWarningDigest.collectAsState()
     var igSessionStatus by remember { mutableStateOf<InstagramSessionStatus?>(null) }
     var igChecking by remember { mutableStateOf(false) }
 
@@ -160,12 +161,15 @@ fun SettingsScreen(
         )
         scope.launch {
             val clean = InstagramResolver.normalizeSessionInput(raw)
+            LiveStateHolder.clearDismissedIgWarning()
+            container.settings.setDismissedIgWarningDigest("")
             if (persist) {
                 container.settings.setInstagramSession(clean)
             }
             if (clean.isBlank()) {
                 igSessionStatus = null
-                LiveStateHolder.setIgSessionWarning(null)
+                LiveStateHolder.clearDismissedIgWarning()
+                id.rakeepsake.work.Notifier.cancel(context, 998)
                 Toast.makeText(context, "Session ID Instagram dikosongkan", Toast.LENGTH_SHORT).show()
                 return@launch
             }
@@ -173,9 +177,9 @@ fun SettingsScreen(
             igChecking = true
             val res = withContext(Dispatchers.IO) { InstagramResolver.verifySession(clean) }
             igSessionStatus = res
-            LiveStateHolder.setIgSessionWarning(
-                if (res.expired || res.challengeRequired) res.message else null,
-            )
+            val nextWarn = if (res.expired || res.challengeRequired) res.message else null
+            LiveStateHolder.setIgSessionWarning(nextWarn, forSession = clean, force = true)
+            if (nextWarn == null) id.rakeepsake.work.Notifier.cancel(context, 998)
             igChecking = false
             Toast.makeText(context, res.message, if (longToast) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
         }
@@ -897,51 +901,42 @@ fun SettingsScreen(
                                 "Cookie sesi akun Instagram (`sessionid` atau string cookie lengkap) dipakai agar aplikasi bisa mengunduh Story, merekam Live, dan mengambil postingan akun privat yang sudah Anda follow dan disetujui (acc). Gunakan tombol Login Instagram agar lebih praktis atau tempel nilai cookie dari instagram.com, dan jaga kerahasiaannya seperti kata sandi."
                         },
                     )
+                    val curSessionDigest = remember(instagramSessionField, settings.instagramSession) {
+                        LiveStateHolder.sessionDigest(instagramSessionField.ifBlank { settings.instagramSession })
+                    }
+                    val igDangerDismissed = dismissedIgWarningDigest.isNotBlank() &&
+                        dismissedIgWarningDigest == curSessionDigest
                     val activeDangerBanner = igSessionWarning
-                        ?: igSessionStatus?.takeIf { !it.valid && (it.expired || it.challengeRequired) }?.message
+                        ?: igSessionStatus?.takeIf { !it.valid && (it.expired || it.challengeRequired) && !igDangerDismissed }?.message
                     val activeSoftWarn = igSessionStatus?.takeIf { !it.valid && !it.expired && !it.challengeRequired }?.message
                     if (activeDangerBanner != null && instagramSessionField.isNotBlank()) {
-                        Surface(
-                            color = Ra.colors.danger.copy(alpha = 0.14f),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.55f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                activeDangerBanner,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Ra.colors.danger,
-                                modifier = Modifier.padding(10.dp),
-                            )
-                        }
+                        DismissibleNoticeBanner(
+                            text = activeDangerBanner,
+                            accentColor = Ra.colors.danger,
+                            onDismiss = {
+                                val curSession = instagramSessionField.ifBlank { settings.instagramSession }
+                                igSessionStatus = null
+                                LiveStateHolder.dismissIgSessionWarning(curSession)
+                                id.rakeepsake.work.Notifier.cancel(context, 998)
+                                scope.launch {
+                                    container.settings.setDismissedIgWarningDigest(
+                                        LiveStateHolder.sessionDigest(curSession),
+                                    )
+                                }
+                            },
+                        )
                     } else if (activeSoftWarn != null && instagramSessionField.isNotBlank()) {
-                        Surface(
-                            color = Ra.colors.sun.copy(alpha = 0.12f),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, Ra.colors.sun.copy(alpha = 0.55f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                activeSoftWarn,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Ra.colors.sun,
-                                modifier = Modifier.padding(10.dp),
-                            )
-                        }
+                        DismissibleNoticeBanner(
+                            text = activeSoftWarn,
+                            accentColor = Ra.colors.sun,
+                            onDismiss = { igSessionStatus = null },
+                        )
                     } else if (igSessionStatus?.valid == true) {
-                        Surface(
-                            color = Ra.colors.postFg.copy(alpha = 0.12f),
-                            shape = RoundedCornerShape(12.dp),
-                            border = BorderStroke(1.dp, Ra.colors.postFg.copy(alpha = 0.5f)),
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Text(
-                                igSessionStatus!!.message,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Ra.colors.postFg,
-                                modifier = Modifier.padding(10.dp),
-                            )
-                        }
+                        DismissibleNoticeBanner(
+                            text = igSessionStatus!!.message,
+                            accentColor = Ra.colors.postFg,
+                            onDismiss = { igSessionStatus = null },
+                        )
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),

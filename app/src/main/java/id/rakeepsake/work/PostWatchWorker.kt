@@ -8,12 +8,16 @@ import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import id.rakeepsake.RaApp
+import id.rakeepsake.data.Account
 import id.rakeepsake.data.AppContainer
+import id.rakeepsake.data.AppDatabase
 import id.rakeepsake.data.Platform
 import id.rakeepsake.data.Post
+import id.rakeepsake.net.InstagramResolver
 import id.rakeepsake.net.PlatformApi
+import id.rakeepsake.net.TiktokResolver
+import id.rakeepsake.net.TwitterResolver
 import id.rakeepsake.shared.util.MediaUrlUtil
-import id.rakeepsake.data.Account
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -213,11 +217,14 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 jobs.awaitAll()
                 val latestIgCookie = runCatching { container.settings.instagramSession.first() }.getOrNull()
                 if (latestIgCookie == igCookie) {
+                    val savedDigest = runCatching { container.settings.dismissedIgWarningDigest.first() }.getOrNull().orEmpty()
+                    id.rakeepsake.monitor.LiveStateHolder.seedDismissedIgWarningDigest(savedDigest)
                     val igWarn = if (!igCookie.isNullOrBlank()) {
                         id.rakeepsake.shared.net.SharedInstagramResolver.lastSessionAuthWarning(igCookie)
                     } else null
-                    id.rakeepsake.monitor.LiveStateHolder.setIgSessionWarning(igWarn)
-                    if (igWarn != null && id.rakeepsake.monitor.LiveStateHolder.lastIgWarningNotified != igWarn) {
+                    id.rakeepsake.monitor.LiveStateHolder.setIgSessionWarning(igWarn, forSession = igCookie)
+                    val suppressed = id.rakeepsake.monitor.LiveStateHolder.shouldSuppressIgWarning(igCookie)
+                    if (!suppressed && igWarn != null && id.rakeepsake.monitor.LiveStateHolder.lastIgWarningNotified != igWarn) {
                         id.rakeepsake.monitor.LiveStateHolder.lastIgWarningNotified = igWarn
                         Notifier.notify(
                             context,
@@ -275,6 +282,140 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 "dl-$postId",
                 if (replaceExisting) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
                 request,
+            )
+        }
+
+        data class RetryCandidate(
+            val post: Post,
+            val url: String,
+            val platform: String,
+        )
+
+        data class FailedRetryPlan(
+            val retryable: List<RetryCandidate>,
+            val skippedCount: Int,
+        )
+
+        data class RetryAllResult(
+            val totalFailed: Int,
+            val queuedCount: Int,
+            val skippedCount: Int,
+        )
+
+        fun resolvePostShareUrl(post: Post): String {
+            val canonicalStored = MediaUrlUtil.canonicalizePostUrl(post.sourceUrl).ifBlank { post.sourceUrl.trim() }
+            if (canonicalStored.isNotBlank() && (
+                TiktokResolver.isTiktokUrl(canonicalStored) ||
+                    TwitterResolver.isTwitterUrl(canonicalStored) ||
+                    InstagramResolver.isInstagramUrl(canonicalStored)
+                )
+            ) {
+                return canonicalStored
+            }
+            val isTwitterPost = post.postId.startsWith("tw_") || post.postId.startsWith("manual_tw_")
+            val isInstagramPost = post.postId.startsWith("ig_") || post.postId.startsWith("manual_ig_")
+            val rawTwId = post.postId.removePrefix("tw_${post.author}_")
+            val rawIgId = post.postId.removePrefix("ig_${post.author}_")
+            val rawTtId = post.postId.removePrefix("tt_${post.author}_")
+            val isStory = !isTwitterPost && (post.type == "STORY" || post.caption.contains("story", ignoreCase = true))
+            return when {
+                TwitterResolver.isTwitterUrl(post.caption) -> TwitterResolver.extractUrl(post.caption)
+                InstagramResolver.isInstagramUrl(post.caption) -> InstagramResolver.extractUrl(post.caption)
+                TiktokResolver.isTiktokUrl(post.caption) -> TiktokResolver.extractUrl(post.caption)
+                isTwitterPost && !post.postId.startsWith("manual_") && rawTwId.all { it.isDigit() } && rawTwId.isNotBlank() ->
+                    "https://x.com/${post.author}/status/$rawTwId"
+                isInstagramPost && !post.postId.startsWith("manual_") && rawIgId != post.postId && rawIgId.startsWith("story_") ->
+                    "https://www.instagram.com/stories/${post.author}/${rawIgId.removePrefix("story_")}/"
+                isInstagramPost && !post.postId.startsWith("manual_") && rawIgId != post.postId && rawIgId.isNotBlank() ->
+                    "https://www.instagram.com/p/$rawIgId/"
+                !post.postId.startsWith("manual_") && rawTtId.all { it.isDigit() } && rawTtId.isNotBlank() ->
+                    if (isStory) "https://www.tiktok.com/@${post.author}/story/$rawTtId"
+                    else "https://www.tiktok.com/@${post.author}/video/$rawTtId"
+                else -> canonicalStored
+            }
+        }
+
+        fun detectPostPlatform(post: Post, resolvedUrl: String = post.sourceUrl): String = when {
+            post.postId.startsWith("tw_") ||
+                post.postId.startsWith("manual_tw_") ||
+                TwitterResolver.isTwitterUrl(post.sourceUrl) ||
+                TwitterResolver.isTwitterUrl(resolvedUrl) -> Platform.TWITTER.name
+            post.postId.startsWith("ig_") ||
+                post.postId.startsWith("manual_ig_") ||
+                InstagramResolver.isInstagramUrl(post.sourceUrl) ||
+                InstagramResolver.isInstagramUrl(resolvedUrl) -> Platform.INSTAGRAM.name
+            else -> Platform.TIKTOK.name
+        }
+
+        fun buildFailedRetryPlan(posts: List<Post>): FailedRetryPlan {
+            val failed = posts.filter { it.status == "FAILED" }
+            val retryable = ArrayList<RetryCandidate>(failed.size)
+            var skipped = 0
+            for (post in failed) {
+                val url = resolvePostShareUrl(post)
+                if (url.isBlank()) {
+                    skipped++
+                } else {
+                    retryable.add(RetryCandidate(post, url, detectPostPlatform(post, url)))
+                }
+            }
+            return FailedRetryPlan(retryable, skipped)
+        }
+
+        private fun enqueueRetryCandidate(
+            context: Context,
+            candidate: RetryCandidate,
+            audioOnly: Boolean,
+        ) {
+            val post = candidate.post
+            enqueueDownload(
+                context = context,
+                postId = post.postId,
+                url = candidate.url,
+                author = post.author,
+                caption = post.caption,
+                accountId = post.accountId,
+                type = post.type,
+                ext = if (post.type == "PHOTO") "jpg" else "mp4",
+                audioOnly = audioOnly && candidate.platform != Platform.TWITTER.name,
+                sourceUrl = candidate.url,
+                platform = candidate.platform,
+                replaceExisting = true,
+            )
+        }
+
+        suspend fun retryFailedPost(
+            context: Context,
+            db: AppDatabase,
+            post: Post,
+            audioOnly: Boolean,
+        ): Boolean {
+            val url = resolvePostShareUrl(post)
+            if (url.isBlank()) return false
+            val candidate = RetryCandidate(post, url, detectPostPlatform(post, url))
+            db.posts().requeueForRetry(listOf(post.postId))
+            enqueueRetryCandidate(context, candidate, audioOnly)
+            return true
+        }
+
+        suspend fun retryAllFailedPosts(
+            context: Context,
+            db: AppDatabase,
+            audioOnly: Boolean,
+        ): RetryAllResult {
+            val failed = db.posts().byStatus("FAILED")
+            if (failed.isEmpty()) return RetryAllResult(0, 0, 0)
+            val plan = buildFailedRetryPlan(failed)
+            plan.retryable.map { it.post.postId }.chunked(200).forEach { batch ->
+                db.posts().requeueForRetry(batch)
+            }
+            for (candidate in plan.retryable) {
+                enqueueRetryCandidate(context, candidate, audioOnly)
+            }
+            return RetryAllResult(
+                totalFailed = failed.size,
+                queuedCount = plan.retryable.size,
+                skippedCount = plan.skippedCount,
             )
         }
 

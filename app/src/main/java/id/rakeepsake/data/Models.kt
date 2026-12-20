@@ -176,6 +176,9 @@ interface PostDao {
     @Query("SELECT * FROM posts WHERE status = :status")
     suspend fun byStatus(status: String): List<Post>
 
+    @Query("SELECT COUNT(*) FROM posts WHERE status = 'FAILED'")
+    fun countFailedFlow(): Flow<Int>
+
     @Insert(onConflict = OnConflictStrategy.IGNORE)
     suspend fun insert(post: Post): Long
 
@@ -190,6 +193,9 @@ interface PostDao {
 
     @Query("UPDATE posts SET status = :status WHERE postId = :postId")
     suspend fun setStatus(postId: String, status: String)
+
+    @Query("UPDATE posts SET status = 'QUEUED', error = NULL WHERE postId IN (:postIds)")
+    suspend fun requeueForRetry(postIds: List<String>)
 
     @Query("DELETE FROM posts WHERE postId = :postId")
     suspend fun deleteByPostId(postId: String)
@@ -310,6 +316,9 @@ class AppContainer(context: Context) {
 
     val recentPostsFlow: StateFlow<List<Post>> = db.posts().recent(300)
         .stateIn(ioScope, SharingStarted.Eagerly, emptyList())
+
+    val failedPostsCountFlow: StateFlow<Int> = db.posts().countFailedFlow()
+        .stateIn(ioScope, SharingStarted.Eagerly, 0)
 
     val settingsFlow: StateFlow<SettingsStore.Snapshot> = settings.snapshotFlow
         .stateIn(ioScope, SharingStarted.Eagerly, SettingsStore.Snapshot())

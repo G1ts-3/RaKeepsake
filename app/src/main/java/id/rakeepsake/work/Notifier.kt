@@ -99,6 +99,13 @@ object Notifier {
         }
         runCatching { nm.notify(id, builder.build()) }
     }
+
+    fun cancel(context: Context, id: Int) {
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.cancel(id)
+        }
+    }
 }
 
 object Scheduling {

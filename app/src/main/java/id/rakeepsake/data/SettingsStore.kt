@@ -137,6 +137,7 @@ class SettingsStore(private val context: Context) {
         val TIKTOK_SESSION = stringPreferencesKey("tiktok_session")
         val TWITTER_SESSION = stringPreferencesKey("twitter_session")
         val INSTAGRAM_SESSION = stringPreferencesKey("instagram_session")
+        val DISMISSED_IG_WARNING_DIGEST = stringPreferencesKey("dismissed_ig_warning_digest")
 
         // Preferensi UI & Kenangan (Favorit Pustaka, Mode Tampilan, Keamanan Layar)
         val FAVORITE_MEDIA = stringSetPreferencesKey("favorite_media")
@@ -222,6 +223,7 @@ class SettingsStore(private val context: Context) {
     val tiktokSession: Flow<String> = secretsFlow.map { it.tiktokSession }
     val twitterSession: Flow<String> = secretsFlow.map { it.twitterSession }
     val instagramSession: Flow<String> = secretsFlow.map { it.instagramSession }
+    val dismissedIgWarningDigest: Flow<String> = context.dataStore.data.map { it[Keys.DISMISSED_IG_WARNING_DIGEST] ?: "" }
     val favoriteMedia: Flow<Set<String>> = context.dataStore.data.map { it[Keys.FAVORITE_MEDIA] ?: emptySet() }
     val libraryViewMode: Flow<String> = context.dataStore.data.map { it[Keys.LIBRARY_VIEW_MODE] ?: "LIST" }
     val libraryGroupMode: Flow<String> = context.dataStore.data.map { it[Keys.LIBRARY_GROUP_MODE] ?: "DATE" }
@@ -252,6 +254,7 @@ class SettingsStore(private val context: Context) {
         tiktokSession = secrets.tiktokSession,
         twitterSession = secrets.twitterSession,
         instagramSession = secrets.instagramSession,
+        dismissedIgWarningDigest = p[Keys.DISMISSED_IG_WARNING_DIGEST] ?: "",
         favoriteMedia = p[Keys.FAVORITE_MEDIA] ?: emptySet(),
         libraryViewMode = p[Keys.LIBRARY_VIEW_MODE] ?: "LIST",
         libraryGroupMode = p[Keys.LIBRARY_GROUP_MODE] ?: "DATE",
@@ -291,6 +294,7 @@ class SettingsStore(private val context: Context) {
         val tiktokSession: String = "",
         val twitterSession: String = "",
         val instagramSession: String = "",
+        val dismissedIgWarningDigest: String = "",
         val favoriteMedia: Set<String> = emptySet(),
         val libraryViewMode: String = "LIST",
         val libraryGroupMode: String = "DATE",
@@ -331,11 +335,15 @@ class SettingsStore(private val context: Context) {
 
     suspend fun setTiktokSession(v: String) = updateSecrets { it.copy(tiktokSession = v.trim()) }
     suspend fun setTwitterSession(v: String) = updateSecrets { it.copy(twitterSession = v.trim()) }
+    suspend fun setDismissedIgWarningDigest(digest: String) =
+        context.dataStore.edit { it[Keys.DISMISSED_IG_WARNING_DIGEST] = digest.trim() }
+
     suspend fun setInstagramSession(v: String) {
         val cleaned = id.rakeepsake.shared.net.SharedInstagramResolver.normalizeSessionInput(v)
         updateSecrets { it.copy(instagramSession = cleaned) }
+        context.dataStore.edit { it[Keys.DISMISSED_IG_WARNING_DIGEST] = "" }
         id.rakeepsake.shared.net.SharedInstagramResolver.clearExpiredSessionCache(null)
-        id.rakeepsake.monitor.LiveStateHolder.setIgSessionWarning(null)
+        id.rakeepsake.monitor.LiveStateHolder.clearDismissedIgWarning()
     }
 
     suspend fun toggleFavoriteMedia(key: String) = context.dataStore.edit { prefs ->

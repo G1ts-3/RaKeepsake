@@ -10,6 +10,7 @@ import id.rakeepsake.work.Notifier
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.io.File
 
 class RaApp : Application(), ImageLoaderFactory {
@@ -24,6 +25,12 @@ class RaApp : Application(), ImageLoaderFactory {
         Notifier.ensureChannels(this)
         id.rakeepsake.shared.net.SharedInstagramResolver.diagLogger = { msg ->
             android.util.Log.d("RaIg", msg)
+        }
+        appScope.launch {
+            runCatching {
+                val digest = container.settings.snapshot().dismissedIgWarningDigest
+                id.rakeepsake.monitor.LiveStateHolder.seedDismissedIgWarningDigest(digest)
+            }
         }
     }
 

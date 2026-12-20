@@ -25,6 +25,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -440,6 +443,32 @@ class SharedAppController(
         scope.launch {
             updatePost(post.copy(status = "QUEUED", error = null))
             downloadSingleUrl(post.sourceUrl, existingPostId = post.id, isManual = true)
+        }
+    }
+
+    fun retryAllFailedPosts() {
+        val targets = _posts.value.filter { it.status == "FAILED" && it.sourceUrl.isNotBlank() }
+        if (targets.isEmpty()) {
+            showBanner("Tidak ada unduhan gagal bertautan valid untuk dicoba lagi.")
+            return
+        }
+        val targetIds = targets.map { it.id }.toSet()
+        scope.launch {
+            stateMutex.withLock {
+                val updated = _posts.value.map { post ->
+                    if (post.id in targetIds) post.copy(status = "QUEUED", error = null) else post
+                }
+                _posts.value = updated
+                bridge.savePosts(updated)
+            }
+            showBanner("Mengantrekan ulang ${targets.size} unduhan yang gagal…")
+            targets.chunked(2).forEach { batch ->
+                coroutineScope {
+                    batch.map { post ->
+                        async { downloadSingleUrl(post.sourceUrl, existingPostId = post.id, isManual = true) }
+                    }.awaitAll()
+                }
+            }
         }
     }
 

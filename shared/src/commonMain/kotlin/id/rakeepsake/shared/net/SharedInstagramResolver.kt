@@ -437,7 +437,12 @@ object SharedInstagramResolver {
                 followRedirects = false,
             )
         }.getOrNull()
-        if (authBoot != null && classifyAuthResponse(authBoot) == AuthRejectKind.NONE) {
+        val bootRej = authBoot?.let { classifyAuthResponse(it) } ?: AuthRejectKind.NONE
+        if (bootRej == AuthRejectKind.EXPIRED || bootRej == AuthRejectKind.CHALLENGE) {
+            markSessionAuthRejected(session, bootRej)
+            return session
+        }
+        if (authBoot != null && bootRej == AuthRejectKind.NONE) {
             extractWebGraphTokensFromHtml(authBoot.body)?.let { toks ->
                 cacheMutex.withLock { webTokensCache[canon] = toks }
             }
@@ -835,43 +840,88 @@ object SharedInstagramResolver {
         return resolveRedirectUrlClean(url) ?: url
     }
 
-    private suspend fun resolveRedirectUrlClean(startUrl: String): String? {
-        var currentUrl = startUrl
-        for (hop in 0 until 6) {
-            val res = runCatchingNonCancel {
-                val raw = KtorHttp.getRaw(
-                    currentUrl,
-                    referer = "https://www.instagram.com/",
-                    headers = mapOf(
-                        "User-Agent" to KtorHttp.UA_MOBILE,
-                        "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                        "Accept-Language" to "id-ID,id;q=0.9,en-US;q=0.8",
-                    ),
-                    followRedirects = false,
-                )
-                raw
-            }.getOrNull() ?: break
-            val loc = res.location.trim()
-            if (res.statusCode in setOf(301, 302, 303, 307, 308) && loc.isNotBlank()) {
-                val nextUrl = TextCodec.resolveUri(currentUrl, loc)
-                if (nextUrl.contains("/accounts/login", ignoreCase = true)) break
-                currentUrl = nextUrl
-                if (shortcodeFrom(currentUrl) != null || STORY_URL_REGEX.containsMatchIn(currentUrl)) {
-                    return currentUrl.substringBefore("?igsh=").substringBefore("&igsh=")
-                }
-                continue
-            }
-            if (res.isSuccessful && res.body.isNotBlank()) {
-                val canonical = Regex("""<link[^>]+rel="canonical"[^>]+href="([^"]+)"""", RegexOption.IGNORE_CASE)
-                    .find(res.body)?.groupValues?.getOrNull(1)
-                    ?: TextCodec.extractMetaContent(res.body, "og:url")
-                if (!canonical.isNullOrBlank() && (shortcodeFrom(canonical) != null || STORY_URL_REGEX.containsMatchIn(canonical))) {
-                    return canonical.substringBefore("?igsh=").substringBefore("&igsh=")
-                }
-            }
-            break
+    internal fun extractRedirectTargetFromLoginUrl(url: String): String? {
+        if (!url.contains("/accounts/login", ignoreCase = true)) return null
+        val rawNext = Regex("""[?&]next=([^&#]+)""", RegexOption.IGNORE_CASE)
+            .find(url)?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() } ?: return null
+        var decoded = TextCodec.decodeUrlParam(rawNext).trim()
+        if (decoded.startsWith("%2F", ignoreCase = true) || decoded.startsWith("https%3A", ignoreCase = true)) {
+            decoded = TextCodec.decodeUrlParam(decoded).trim()
         }
-        return currentUrl.takeIf { isInstagramUrl(it) }?.substringBefore("?igsh=")?.substringBefore("&igsh=")
+        val resolved = TextCodec.resolveUri("https://www.instagram.com/", decoded)
+        if (shortcodeFrom(resolved) == null && !STORY_URL_REGEX.containsMatchIn(resolved)) return null
+        return resolved.substringBefore("?igsh=").substringBefore("&igsh=").ifBlank { resolved }
+    }
+
+    internal fun extractCanonicalPostUrlFromHtml(html: String): String? {
+        if (html.isBlank()) return null
+        val unescaped = html.replace("\\u0026", "&").replace("\\/", "/")
+        val candidates = buildList {
+            Regex("""<link[^>]+rel=["']canonical["'][^>]+href=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.let { add(it) }
+            Regex("""<link[^>]+href=["']([^"']+)["'][^>]+rel=["']canonical["']""", RegexOption.IGNORE_CASE)
+                .find(html)?.groupValues?.getOrNull(1)?.let { add(it) }
+            TextCodec.extractMetaContent(html, "og:url")?.let { add(it) }
+            for (m in Regex(""""(?:canonical_url|permalink)"\s*:\s*"([^"]+)"""").findAll(unescaped)) {
+                add(m.groupValues[1])
+            }
+            for (m in Regex("""https?://(?:www\.|m\.)?instagram\.com/(?:p|reel|reels|tv)/[A-Za-z0-9_-]{5,32}/?""", RegexOption.IGNORE_CASE).findAll(unescaped)) {
+                add(m.value)
+            }
+        }
+        for (rawCand in candidates) {
+            val decoded = XmlParser.decodeXmlEntities(rawCand).trim()
+            if (decoded.isBlank() || decoded.contains("/accounts/login", ignoreCase = true)) continue
+            val resolved = TextCodec.resolveUri("https://www.instagram.com/", decoded)
+            if (shortcodeFrom(resolved) != null || STORY_URL_REGEX.containsMatchIn(resolved)) {
+                return resolved.substringBefore("?igsh=").substringBefore("&igsh=").ifBlank { resolved }
+            }
+        }
+        return null
+    }
+
+    private suspend fun resolveRedirectUrlClean(startUrl: String): String? {
+        extractRedirectTargetFromLoginUrl(startUrl)?.let { return it }
+        var bestFallback: String? = null
+        val uas = listOf(CRAWLER_UA, KtorHttp.UA_GOOGLEBOT_MOBILE, KtorHttp.UA_MOBILE, KtorHttp.UA_WEB)
+        for (ua in uas) {
+            var currentUrl = startUrl
+            for (hop in 0 until 6) {
+                val res = runCatchingNonCancel {
+                    KtorHttp.getRaw(
+                        currentUrl,
+                        referer = "https://www.instagram.com/",
+                        headers = mapOf(
+                            "User-Agent" to ua,
+                            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                            "Accept-Language" to "id-ID,id;q=0.9,en-US;q=0.8",
+                        ),
+                        followRedirects = false,
+                    )
+                }.getOrNull() ?: break
+                val loc = res.location.trim()
+                if (res.statusCode in setOf(301, 302, 303, 307, 308) && loc.isNotBlank()) {
+                    val nextUrl = TextCodec.resolveUri(currentUrl, loc)
+                    if (nextUrl.contains("/accounts/login", ignoreCase = true)) {
+                        extractRedirectTargetFromLoginUrl(nextUrl)?.let { return it }
+                        break
+                    }
+                    currentUrl = nextUrl
+                    if (isInstagramUrl(currentUrl)) {
+                        bestFallback = currentUrl.substringBefore("?igsh=").substringBefore("&igsh=")
+                    }
+                    if (shortcodeFrom(currentUrl) != null || STORY_URL_REGEX.containsMatchIn(currentUrl)) {
+                        return currentUrl.substringBefore("?igsh=").substringBefore("&igsh=")
+                    }
+                    continue
+                }
+                if (res.isSuccessful && res.body.isNotBlank()) {
+                    extractCanonicalPostUrlFromHtml(res.body)?.let { return it }
+                }
+                break
+            }
+        }
+        return bestFallback
     }
 
     fun parseSession(rawCookie: String?): InstagramSession? {
@@ -1019,10 +1069,21 @@ object SharedInstagramResolver {
         val url = "$baseUrl/api/v1/users/web_profile_info/?username=$enc"
         return try {
             val isMobileApiHost = baseUrl.contains("i.instagram.com", ignoreCase = true)
+            val anonBoot = if (session == null && !isMobileApiHost) ensureAnonBootstrap() else null
+            val headers = buildApiHeaders(session, useMobileAppUa = isMobileApiHost).toMutableMap()
+            if (session == null && anonBoot != null) {
+                val anonCookie = KtorHttp.mergeCookies(
+                    anonBoot.csrfToken.takeIf { it.isNotBlank() }?.let { "csrftoken=$it" },
+                    anonBoot.mid.takeIf { it.isNotBlank() }?.let { "mid=$it" },
+                    anonBoot.igDid.takeIf { it.isNotBlank() }?.let { "ig_did=$it" },
+                )
+                if (anonCookie.isNotBlank()) headers["Cookie"] = anonCookie
+                if (anonBoot.csrfToken.isNotBlank()) headers["X-CSRFToken"] = anonBoot.csrfToken
+            }
             val raw = KtorHttp.getRaw(
                 url,
                 referer = "https://www.instagram.com/$handle/",
-                headers = buildApiHeaders(session, useMobileAppUa = isMobileApiHost),
+                headers = headers,
                 followRedirects = false,
             )
             if (session != null) {
@@ -1386,7 +1447,12 @@ object SharedInstagramResolver {
         while (out.size < 6) {
             val idx = html.indexOf(marker, searchFrom)
             if (idx < 0) break
-            val openTagEnd = html.lastIndexOf('>', idx)
+            val scriptStart = html.lastIndexOf("<script", idx, ignoreCase = true)
+            val openTagEnd = if (scriptStart >= 0) html.indexOf('>', scriptStart) else -1
+            if (openTagEnd < 0 || openTagEnd >= idx) {
+                searchFrom = idx + marker.length
+                continue
+            }
             val scriptEnd = html.indexOf("</script>", idx, ignoreCase = true)
             if (openTagEnd >= 0 && scriptEnd > openTagEnd) {
                 val rawJson = html.substring(openTagEnd + 1, scriptEnd).trim()
@@ -1400,7 +1466,7 @@ object SharedInstagramResolver {
     }
 
     private fun findFirstObjectWithKey(el: JsonElement, key: String, depth: Int = 0): JsonObject? {
-        if (depth > 14) return null
+        if (depth > 28) return null
         when (el) {
             is JsonObject -> {
                 if (el.containsKey(key)) return el
@@ -1444,6 +1510,38 @@ object SharedInstagramResolver {
         return null
     }
 
+    private suspend fun fetchHtmlFollowingPublicRedirects(
+        startUrl: String,
+        userAgent: String,
+        cookieHeader: String? = null,
+    ): HttpRawResponse? {
+        var currentUrl = startUrl
+        for (hop in 0 until 4) {
+            val raw = KtorHttp.getRaw(
+                currentUrl,
+                referer = "https://www.instagram.com/",
+                headers = buildMap {
+                    put("User-Agent", userAgent)
+                    put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                    put("Accept-Language", "id-ID,id;q=0.9,en-US;q=0.8")
+                    if (!cookieHeader.isNullOrBlank() && !currentUrl.contains("/embed")) {
+                        put("Cookie", cookieHeader)
+                    }
+                },
+                followRedirects = false,
+            )
+            val loc = raw.location.trim()
+            if (raw.statusCode in setOf(301, 302, 303, 307, 308) && loc.isNotBlank()) {
+                val nextUrl = TextCodec.resolveUri(currentUrl, loc)
+                if (nextUrl.contains("/accounts/login", ignoreCase = true) || !isInstagramUrl(nextUrl)) return null
+                currentUrl = nextUrl
+                continue
+            }
+            return raw
+        }
+        return null
+    }
+
     private suspend fun fetchPostGooglebotWebInfo(urlHint: String, shortcode: String): ResolvedMedia? {
         val targetUrls = buildList {
             if (urlHint.isNotBlank() && shortcodeFrom(urlHint) == shortcode && !urlHint.contains("/embed", true)) {
@@ -1455,17 +1553,10 @@ object SharedInstagramResolver {
         for (targetUrl in targetUrls) {
             for (ua in listOf(KtorHttp.UA_GOOGLEBOT_MOBILE, KtorHttp.UA_GOOGLEBOT)) {
                 val resolved = runCatchingNonCancel {
-                    val raw = KtorHttp.getRaw(
-                        targetUrl,
-                        headers = mapOf(
-                            "User-Agent" to ua,
-                            "Accept" to "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                            "Accept-Language" to "id-ID,id;q=0.9,en-US;q=0.8",
-                        ),
-                        followRedirects = false,
-                    )
+                    val raw = fetchHtmlFollowingPublicRedirects(targetUrl, ua) ?: return@runCatchingNonCancel null
                     if (!raw.isSuccessful || raw.body.isBlank()) return@runCatchingNonCancel null
                     parseGooglebotShortcodeHtml(raw.body, shortcode)
+                        ?: parsePostHtmlFallback(raw.body, shortcode)
                 }.getOrNull()
                 if (resolved != null && resolved.mediaUrls.isNotEmpty()) return resolved
             }
@@ -1815,6 +1906,25 @@ object SharedInstagramResolver {
             }
         }
 
+        if (collected.isEmpty()) {
+            val anonProf = fetchWebProfileInfo(clean, "https://www.instagram.com", null)
+            diag("anonWebProfile(@$clean) uid=${anonProf.userId} posts=${anonProf.timelinePosts.size} loginReq=${anonProf.loginRequired}")
+            if (!anonProf.userId.isNullOrBlank()) userId = anonProf.userId
+            for (p in anonProf.timelinePosts) {
+                val finalRef = if (p.mediaUrls.isEmpty()) {
+                    val enriched = fetchPostGooglebotWebInfo("", p.id)
+                    if (enriched != null && enriched.mediaUrls.isNotEmpty()) {
+                        p.copy(
+                            caption = enriched.caption.ifBlank { p.caption },
+                            mediaUrls = enriched.mediaUrls,
+                            isPhoto = enriched.extension == "jpg",
+                        )
+                    } else p
+                } else p
+                mergePost(finalRef)
+            }
+        }
+
         return collected.values.sortedByDescending { it.createdAt }.take(limit)
     }
 
@@ -1870,7 +1980,7 @@ object SharedInstagramResolver {
         }
 
         // 2. Paginasi GraphQL Timeline Feed (PolarisProfilePostsQuery)
-        if (!isSessionMarkedExpired(sessionCookie) && !shouldStop()) {
+        if (activeSession != null && !isSessionMarkedExpired(sessionCookie) && !shouldStop()) {
             var afterCursor: String? = null
             var gqlPages = 0
             while (pagesFetched < maxPages && !shouldStop()) {
@@ -2024,22 +2134,30 @@ object SharedInstagramResolver {
             if (feedFound && clipsExhausted) exhausted = true
         }
 
-        // 5. Fallback /embed/ publik bila belum ada Feed yang termuat
+        // 5. Fallback publik (/embed/ + anonymous web_profile_info) bila belum ada Feed yang termuat
         if (!feedFound && !shouldStop()) {
             val embedOutcome = embedBackup ?: fetchEmbedProfile(clean)
+            val publicRefs = mutableListOf<PostRef>()
             if (embedOutcome != null && embedOutcome.posts.isNotEmpty()) {
-                val embedRefs = embedOutcome.posts.mapNotNull { item ->
+                for (item in embedOutcome.posts) {
                     val ref = if (item.needsVideoResolve) item.ref.copy(mediaUrls = emptyList()) else item.ref
-                    if (seenIds.add(ref.id)) ref else null
+                    if (seenIds.add(ref.id)) publicRefs.add(ref)
                 }
-                if (embedRefs.isNotEmpty()) {
-                    pagesFetched++
-                    totalPosts += embedRefs.size
-                    onPage(pagesFetched, MediaArchivePage(embedRefs, hasMore = false, rawItemCount = embedRefs.size))
-                    partialError = if (activeSession == null) {
-                        "Tanpa Session IG aktif, hanya ${embedRefs.size} postingan publik terbaru yang tersedia. Login Instagram di Setelan untuk mengarsipkan seluruh Feed, Reels, & Story."
-                    } else null
+            }
+            if (publicRefs.isEmpty()) {
+                val anonProf = fetchWebProfileInfo(clean, "https://www.instagram.com", null)
+                if (!anonProf.userId.isNullOrBlank() && userId.isNullOrBlank()) userId = anonProf.userId
+                for (ref in anonProf.timelinePosts) {
+                    if (seenIds.add(ref.id)) publicRefs.add(ref)
                 }
+            }
+            if (publicRefs.isNotEmpty()) {
+                pagesFetched++
+                totalPosts += publicRefs.size
+                onPage(pagesFetched, MediaArchivePage(publicRefs, hasMore = false, rawItemCount = publicRefs.size))
+                partialError = if (activeSession == null) {
+                    "Tanpa Session IG aktif, hanya ${publicRefs.size} postingan publik terbaru yang tersedia. Login Instagram di Setelan untuk mengarsipkan seluruh Feed, Reels, & Story."
+                } else null
             }
         }
 
@@ -2275,25 +2393,28 @@ object SharedInstagramResolver {
             }
         }
 
-        val htmlSession = if (!isSessionMarkedExpired(sessionCookie)) activeSession else null
-        val embedUrls = listOf(
+        val publicUrls = listOf(
             "https://www.instagram.com/p/$shortcode/embed/captioned/",
             "https://www.instagram.com/reel/$shortcode/",
             "https://www.instagram.com/p/$shortcode/",
         )
-        for (targetUrl in embedUrls) {
-            for (ua in listOf(KtorHttp.UA_EMBED, KtorHttp.UA_GOOGLEBOT_MOBILE, KtorHttp.UA_WEB)) {
+        for (targetUrl in publicUrls) {
+            for (ua in listOf(CRAWLER_UA, KtorHttp.UA_EMBED, KtorHttp.UA_GOOGLEBOT_MOBILE, KtorHttp.UA_WEB)) {
                 val parsed = runCatchingNonCancel {
-                    val raw = KtorHttp.getRaw(
-                        targetUrl,
-                        referer = "https://www.instagram.com/",
-                        headers = buildMap {
-                            put("User-Agent", ua)
-                            put("Accept", "text/html,application/xhtml+xml")
-                            if (htmlSession != null && !targetUrl.contains("/embed")) put("Cookie", htmlSession.cookieHeader())
-                        },
-                        followRedirects = false,
-                    )
+                    val raw = fetchHtmlFollowingPublicRedirects(targetUrl, ua) ?: return@runCatchingNonCancel null
+                    if (!raw.isSuccessful || raw.body.isBlank()) null
+                    else parseGooglebotShortcodeHtml(raw.body, shortcode) ?: parsePostHtmlFallback(raw.body, shortcode)
+                }.getOrNull()
+                if (parsed != null && parsed.mediaUrls.isNotEmpty()) return parsed
+            }
+        }
+
+        val htmlSession = if (!isSessionMarkedExpired(sessionCookie)) activeSession else null
+        if (htmlSession != null) {
+            for (targetUrl in listOf("https://www.instagram.com/reel/$shortcode/", "https://www.instagram.com/p/$shortcode/")) {
+                val parsed = runCatchingNonCancel {
+                    val raw = fetchHtmlFollowingPublicRedirects(targetUrl, KtorHttp.UA_WEB, htmlSession.cookieHeader())
+                        ?: return@runCatchingNonCancel null
                     if (!raw.isSuccessful || raw.body.isBlank()) null
                     else parseGooglebotShortcodeHtml(raw.body, shortcode) ?: parsePostHtmlFallback(raw.body, shortcode)
                 }.getOrNull()
@@ -2303,9 +2424,9 @@ object SharedInstagramResolver {
 
         val hint = when {
             session == null ->
-                "Pastikan tautan valid. Untuk postingan akun privat atau Story, isi Instagram Session ID di Setelan -> Lanjutan."
+                "Tautan Instagram tidak dapat diakses secara publik (akun privat, postingan terhapus, atau dibatasi). Untuk akun privat/Story, login Instagram di Setelan -> Lanjutan."
             isSessionMarkedExpired(sessionCookie) ->
-                "Session ID Instagram sudah kedaluwarsa atau logout. Perbarui via Setelan -> Lanjutan."
+                "Postingan tidak tersedia di jalur publik dan Session ID Instagram kedaluwarsa. Perbarui sesi di Setelan -> Lanjutan bila perlu."
             else ->
                 "Gagal mengambil media Instagram (pastikan tautan publik valid atau Anda sudah mem-follow akun privat tersebut)."
         }
@@ -2684,37 +2805,83 @@ object SharedInstagramResolver {
         return out
     }
 
+    private fun isLikelyMediaCdnUrl(url: String): Boolean {
+        if (!url.startsWith("http", ignoreCase = true)) return false
+        val lower = url.lowercase()
+        if (lower.contains("/rsrc.php") ||
+            lower.contains("static.cdninstagram.com/rsrc") ||
+            lower.contains("/images/ico/") ||
+            lower.contains("favicon")
+        ) return false
+        return true
+    }
+
+    private fun pickBestVersionUrlFromJsonArray(arrayText: String): String? {
+        val arr = runCatching { json.parseToJsonElement(arrayText) as? JsonArray }.getOrNull() ?: return null
+        return arr.mapNotNull { el ->
+            val obj = el as? JsonObject ?: return@mapNotNull null
+            val url = obj.str("url").takeIf { isLikelyMediaCdnUrl(it) } ?: return@mapNotNull null
+            val w = obj.long("width") ?: 0L
+            val h = obj.long("height") ?: 0L
+            url to (w * h)
+        }.maxByOrNull { it.second }?.first
+    }
+
     fun parsePostHtmlFallback(html: String, shortcode: String): ResolvedMedia? {
         if (html.isBlank()) return null
         val urls = mutableListOf<String>()
         var hasVideo = false
         val unescapedHtml = html.replace("\\u0026", "&").replace("\\/", "/")
 
+        for (m in Regex(""""video_versions"\s*:\s*(\[[^\]]*\])""").findAll(unescapedHtml)) {
+            val v = pickBestVersionUrlFromJsonArray(m.groupValues[1])
+                ?.let { XmlParser.decodeXmlEntities(it) }
+                ?: continue
+            if (!urls.contains(v)) {
+                urls.add(v)
+                hasVideo = true
+            }
+        }
         for (m in Regex(""""video_url"\s*:\s*"(https?://[^"]+)"""").findAll(unescapedHtml)) {
             val v = XmlParser.decodeXmlEntities(m.groupValues[1])
-            if (v.startsWith("http", true) && !urls.contains(v)) {
+            if (isLikelyMediaCdnUrl(v) && !urls.contains(v)) {
                 urls.add(v)
                 hasVideo = true
             }
         }
         if (urls.isEmpty()) {
-            TextCodec.extractMetaContent(html, "og:video")?.takeIf { it.startsWith("http", true) }?.let {
-                urls.add(it)
-                hasVideo = true
+            TextCodec.extractMetaContent(html, "og:video")
+                ?.takeIf { isLikelyMediaCdnUrl(it) }
+                ?.let {
+                    urls.add(it)
+                    hasVideo = true
+                }
+        }
+        if (urls.isEmpty()) {
+            for (m in Regex(""""image_versions2"\s*:\s*\{\s*"candidates"\s*:\s*(\[[^\]]*\])""").findAll(unescapedHtml)) {
+                val img = pickBestVersionUrlFromJsonArray(m.groupValues[1])
+                    ?.let { XmlParser.decodeXmlEntities(it) }
+                    ?: continue
+                if (!urls.contains(img)) urls.add(img)
             }
         }
         if (urls.isEmpty()) {
             for (m in Regex(""""display_url"\s*:\s*"(https?://[^"]+)"""").findAll(unescapedHtml)) {
                 val img = XmlParser.decodeXmlEntities(m.groupValues[1])
-                if (img.startsWith("http", true) && !urls.contains(img)) urls.add(img)
+                if (isLikelyMediaCdnUrl(img) && !urls.contains(img)) urls.add(img)
             }
         }
         if (urls.isEmpty()) {
             Regex("""<img[^>]+class="[^"]*EmbeddedMediaImage[^"]*"[^>]+src="(https?://[^"]+)"""", RegexOption.IGNORE_CASE)
-                .find(html)?.groupValues?.getOrNull(1)?.let { urls.add(XmlParser.decodeXmlEntities(it)) }
+                .find(html)?.groupValues?.getOrNull(1)
+                ?.let { XmlParser.decodeXmlEntities(it) }
+                ?.takeIf { isLikelyMediaCdnUrl(it) }
+                ?.let { urls.add(it) }
         }
         if (urls.isEmpty()) {
-            TextCodec.extractMetaContent(html, "og:image")?.takeIf { it.startsWith("http", true) }?.let { urls.add(it) }
+            TextCodec.extractMetaContent(html, "og:image")
+                ?.takeIf { isLikelyMediaCdnUrl(it) }
+                ?.let { urls.add(it) }
         }
         if (urls.isEmpty()) return null
 
