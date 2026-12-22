@@ -155,6 +155,9 @@ class MainActivity : ComponentActivity() {
         if (id.rakeepsake.net.TiktokResolver.isTiktokUrl(rawText)) {
             return id.rakeepsake.net.TiktokResolver.extractUrl(rawText)
         }
+        if (id.rakeepsake.shared.net.SharedDirectVideoResolver.isSupportedUrl(rawText)) {
+            return id.rakeepsake.shared.net.SharedDirectVideoResolver.extractUrl(rawText)
+        }
         if (
             rawText.contains("showroom-live.com", ignoreCase = true) ||
             rawText.contains("idn.app", ignoreCase = true)
@@ -184,7 +187,8 @@ class MainActivity : ComponentActivity() {
             !isProfileOnly && (
                 id.rakeepsake.net.TiktokResolver.isTiktokUrl(link) ||
                     id.rakeepsake.net.TwitterResolver.isTwitterUrl(link) ||
-                    id.rakeepsake.net.InstagramResolver.isInstagramUrl(link)
+                    id.rakeepsake.net.InstagramResolver.isInstagramUrl(link) ||
+                    id.rakeepsake.shared.net.SharedDirectVideoResolver.isSupportedUrl(link)
                 )
         ) {
             pendingLink = null
@@ -291,6 +295,55 @@ class MainActivity : ComponentActivity() {
                         replaceExisting = plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting,
                     )
                     showToast("Mengunduh media X/Twitter…")
+                }
+            }
+            return
+        }
+        if (id.rakeepsake.shared.net.SharedDirectVideoResolver.isSupportedUrl(link)) {
+            val rawCleanUrl = id.rakeepsake.shared.net.SharedDirectVideoResolver.extractUrl(link)
+            if (id.rakeepsake.shared.net.SharedDirectVideoResolver.extractVideoKey(rawCleanUrl) == null) {
+                showToast("Tautan video tidak valid.")
+                return
+            }
+            val plan = DownloadDeduplicator.prepareManualEnqueue(
+                context = applicationContext,
+                db = container.db,
+                rawCleanUrl = rawCleanUrl,
+                platform = id.rakeepsake.shared.net.SharedDirectVideoResolver.PLATFORM_NAME,
+                newPostId = "manual_ext_${System.currentTimeMillis()}",
+            )
+            when (plan) {
+                is DownloadDeduplicator.EnqueuePlan.AlreadyDone -> showToast("Media ini sudah tersimpan.")
+                is DownloadDeduplicator.EnqueuePlan.AlreadyInProgress -> showToast("Unduhan media ini sudah ada di antrean.")
+                is DownloadDeduplicator.EnqueuePlan.EnqueueNew,
+                is DownloadDeduplicator.EnqueuePlan.ReuseExisting -> {
+                    val targetPostId = if (plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.postId else (plan as DownloadDeduplicator.EnqueuePlan.EnqueueNew).postId
+                    val cleanUrl = if (plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.cleanUrl else (plan as DownloadDeduplicator.EnqueuePlan.EnqueueNew).cleanUrl
+                    if (plan is DownloadDeduplicator.EnqueuePlan.EnqueueNew) {
+                        container.db.posts().insert(
+                            id.rakeepsake.data.Post(
+                                postId = targetPostId,
+                                type = "VIDEO",
+                                caption = cleanUrl.take(200),
+                                author = "video",
+                                status = "QUEUED",
+                                sourceUrl = cleanUrl,
+                            ),
+                        )
+                    }
+                    PostWatchWorker.enqueueDownload(
+                        applicationContext,
+                        postId = targetPostId,
+                        url = cleanUrl,
+                        author = "video",
+                        caption = "",
+                        type = "VIDEO",
+                        audioOnly = false,
+                        sourceUrl = cleanUrl,
+                        platform = id.rakeepsake.shared.net.SharedDirectVideoResolver.PLATFORM_NAME,
+                        replaceExisting = plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                    )
+                    showToast("Mengunduh media…")
                 }
             }
             return

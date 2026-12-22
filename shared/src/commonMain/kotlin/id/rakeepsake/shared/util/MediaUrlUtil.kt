@@ -105,6 +105,11 @@ object MediaUrlUtil {
                 ?: Regex("""(?:item_id=|/|^)(\d{17,21})(?:[/?&]|$)""").find(url)?.groupValues?.getOrNull(1)
             if (!ttId.isNullOrBlank()) return "tt:$ttId"
         }
+        val isExternal = platformHint.equals("EXTERNAL", true) ||
+            id.rakeepsake.shared.net.SharedDirectVideoResolver.isSupportedUrl(url)
+        if (isExternal) {
+            id.rakeepsake.shared.net.SharedDirectVideoResolver.extractVideoKey(url)?.let { return "ext:$it" }
+        }
         return null
     }
 

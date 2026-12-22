@@ -48,6 +48,10 @@ object DownloadDeduplicator {
                     else -> null
                 }
             }
+            pid.startsWith("ext_") -> {
+                val raw = pid.removePrefix("ext_${post.author}_").removePrefix("ext_")
+                if (raw.isNotBlank()) "ext:$raw" else null
+            }
             else -> null
         }
     }
@@ -58,6 +62,7 @@ object DownloadDeduplicator {
         return when (platform.uppercase()) {
             "TWITTER" -> "tw:$cleanId"
             "INSTAGRAM" -> if (isStory) "ig_story:${cleanId.removePrefix("story_")}" else "ig:$cleanId"
+            "EXTERNAL" -> "ext:$cleanId"
             else -> "tt:$cleanId"
         }
     }
@@ -72,6 +77,7 @@ object DownloadDeduplicator {
             } else {
                 "https://www.instagram.com/p/$pid/"
             }
+            "EXTERNAL" -> ""
             else -> if (isStory) {
                 "https://www.tiktok.com/@$h/story/$pid"
             } else {

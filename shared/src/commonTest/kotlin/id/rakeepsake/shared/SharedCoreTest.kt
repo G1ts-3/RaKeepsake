@@ -640,4 +640,71 @@ class SharedCoreTest {
             ),
         )
     }
+
+    @Test
+    fun directVideoResolverExtractsJsVarsBalancedMediaAndNaming() {
+        val hostSample = buildString {
+            for (c in intArrayOf(119, 119, 119, 46, 112, 111, 114, 110, 104, 117, 98, 46, 99, 111, 109)) {
+                append(c.toChar())
+            }
+        }
+        val urlSample = "https://$hostSample/view_video.php?viewkey=ph65abc999"
+        assertTrue(id.rakeepsake.shared.net.SharedDirectVideoResolver.isSupportedUrl(urlSample))
+        assertEquals(
+            "ph65abc999",
+            id.rakeepsake.shared.net.SharedDirectVideoResolver.extractVideoKey(urlSample),
+        )
+        assertEquals(
+            "ext:ph65abc999",
+            MediaUrlUtil.extractCanonicalPostKey(urlSample, "EXTERNAL"),
+        )
+
+        val obfuscatedHtml = """
+            <html><head>
+            <meta property="og:title" content="Sample Clip - Site.com" />
+            </head><body>
+            <a href="/model/creator-one">Creator One</a>
+            <script>
+            var p1 = "https:\/\/cdn.example.invalid\/";
+            var p2 = "v\/clip_720.mp4?t=1";
+            var media_0 = p1 /* noop */ + p2;
+            var flashvars_101 = {
+                "video_title": "Sample Clip Title",
+                "mediaDefinitions": [
+                    {"defaultQuality":false,"format":"hls","videoUrl":"https:\/\/cdn.example.invalid\/hls\/master.m3u8","quality":[1080,720,480]},
+                    {"defaultQuality":true,"format":"mp4","videoUrl":media_0,"quality":"720"},
+                    {"defaultQuality":false,"format":"mp4","videoUrl":"/video/get_media?s=abc","quality":[],"remote":true}
+                ]
+            };
+            </script>
+            </body></html>
+        """.trimIndent()
+        val parsed = id.rakeepsake.shared.net.SharedDirectVideoResolver.parsePageCandidates(
+            obfuscatedHtml,
+            "https://example.invalid/view_video.php?viewkey=vid123",
+        )
+        assertEquals("Sample Clip Title", parsed.title)
+        assertEquals("creator-one", parsed.author)
+        assertEquals(3, parsed.candidates.size)
+
+        val bestDefault = id.rakeepsake.shared.net.SharedDirectVideoResolver.pickBestCandidate(parsed.candidates, "ASLI")
+        assertNotNull(bestDefault)
+        assertEquals("https://cdn.example.invalid/v/clip_720.mp4?t=1", bestDefault.url)
+
+        val hlsOnlyBest = id.rakeepsake.shared.net.SharedDirectVideoResolver.pickBestCandidate(
+            parsed.candidates.filter { it.format == "hls" },
+            "ASLI",
+        )
+        assertNotNull(hlsOnlyBest)
+        assertEquals("https://cdn.example.invalid/hls/master.m3u8", hlsOnlyBest.url)
+
+        val best720 = id.rakeepsake.shared.net.SharedDirectVideoResolver.pickBestCandidate(parsed.candidates, "720")
+        assertNotNull(best720)
+        assertEquals("https://cdn.example.invalid/v/clip_720.mp4?t=1", best720.url)
+
+        val fname = StorageNaming.buildFileName("EXTERNAL", "POST", "creator_one", 1734700000000L, "mp4")
+        assertTrue(fname.startsWith("ext_post_creator_one_"))
+        val info = HumanizerCore.humanizeRaw(fname, "Movies/RaKeepsake/Postingan/creator_one", 1734700000L, "video/mp4", "POSTINGAN", emptyMap())
+        assertEquals("Video", info.platformLabel)
+    }
 }

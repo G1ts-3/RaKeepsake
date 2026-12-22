@@ -17,6 +17,7 @@ import id.rakeepsake.net.InstagramResolver
 import id.rakeepsake.net.PlatformApi
 import id.rakeepsake.net.TiktokResolver
 import id.rakeepsake.net.TwitterResolver
+import id.rakeepsake.shared.net.SharedDirectVideoResolver
 import id.rakeepsake.shared.util.MediaUrlUtil
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -307,7 +308,8 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             if (canonicalStored.isNotBlank() && (
                 TiktokResolver.isTiktokUrl(canonicalStored) ||
                     TwitterResolver.isTwitterUrl(canonicalStored) ||
-                    InstagramResolver.isInstagramUrl(canonicalStored)
+                    InstagramResolver.isInstagramUrl(canonicalStored) ||
+                    SharedDirectVideoResolver.isSupportedUrl(canonicalStored)
                 )
             ) {
                 return canonicalStored
@@ -322,6 +324,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 TwitterResolver.isTwitterUrl(post.caption) -> TwitterResolver.extractUrl(post.caption)
                 InstagramResolver.isInstagramUrl(post.caption) -> InstagramResolver.extractUrl(post.caption)
                 TiktokResolver.isTiktokUrl(post.caption) -> TiktokResolver.extractUrl(post.caption)
+                SharedDirectVideoResolver.isSupportedUrl(post.caption) -> SharedDirectVideoResolver.extractUrl(post.caption)
                 isTwitterPost && !post.postId.startsWith("manual_") && rawTwId.all { it.isDigit() } && rawTwId.isNotBlank() ->
                     "https://x.com/${post.author}/status/$rawTwId"
                 isInstagramPost && !post.postId.startsWith("manual_") && rawIgId != post.postId && rawIgId.startsWith("story_") ->
@@ -344,6 +347,10 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 post.postId.startsWith("manual_ig_") ||
                 InstagramResolver.isInstagramUrl(post.sourceUrl) ||
                 InstagramResolver.isInstagramUrl(resolvedUrl) -> Platform.INSTAGRAM.name
+            post.postId.startsWith("ext_") ||
+                post.postId.startsWith("manual_ext_") ||
+                SharedDirectVideoResolver.isSupportedUrl(post.sourceUrl) ||
+                SharedDirectVideoResolver.isSupportedUrl(resolvedUrl) -> SharedDirectVideoResolver.PLATFORM_NAME
             else -> Platform.TIKTOK.name
         }
 

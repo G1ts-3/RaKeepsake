@@ -49,6 +49,7 @@ object StorageNaming {
             "INSTAGRAM" -> "ig"
             "IDN" -> "idn"
             "SHOWROOM" -> "sr"
+            "EXTERNAL" -> "ext"
             else -> platform.lowercase().take(5)
         }
         val typ = when (type.uppercase()) {
@@ -91,7 +92,7 @@ object StorageNaming {
 /** Utilitas pemformatan judul manusiawi, grup tanggal, dan durasi rekaman lintas platform. */
 object HumanizerCore {
     private val STD_REGEX = Regex(
-        "^(tt|tw|ig|idn|sr)_(live|story|post)_(.+?)_(minggu|senin|selasa|rabu|kamis|jumat|sabtu)_(\\d{2}-\\d{2}-\\d{4})(?:_(.+))?$",
+        "^(tt|tw|ig|idn|sr|ext)_(live|story|post)_(.+?)_(minggu|senin|selasa|rabu|kamis|jumat|sabtu)_(\\d{2}-\\d{2}-\\d{4})(?:_(.+))?$",
         RegexOption.IGNORE_CASE,
     )
     private val DUP_PAREN_REGEX = Regex("\\((\\d+)\\)$")
@@ -136,6 +137,7 @@ object HumanizerCore {
                 "ig" -> "Instagram"
                 "sr" -> "SHOWROOM"
                 "idn" -> "IDN Live"
+                "ext" -> "Video"
                 else -> "Lainnya"
             }
 

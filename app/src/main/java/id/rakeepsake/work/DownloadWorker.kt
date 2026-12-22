@@ -10,12 +10,16 @@ import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.data.Platform
 import id.rakeepsake.data.Post
 import id.rakeepsake.monitor.LiveStateHolder
+import id.rakeepsake.monitor.TsRemuxer
 import id.rakeepsake.net.Http
 import id.rakeepsake.net.InstagramResolver
 import id.rakeepsake.net.ResolveException
 import id.rakeepsake.net.TiktokResolver
 import id.rakeepsake.net.TwitterResolver
+import id.rakeepsake.shared.net.HlsPlaylistParser
+import id.rakeepsake.shared.net.SharedDirectVideoResolver
 import id.rakeepsake.shared.util.MediaUrlUtil
+import id.rakeepsake.shared.util.TextCodec
 import id.rakeepsake.util.Storage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -122,20 +126,24 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         val platform = inputData.getString(KEY_PLATFORM)?.takeIf { it.isNotBlank() } ?: when {
             TwitterResolver.isTwitterUrl(url) || postId.startsWith("tw_") || postId.startsWith("manual_tw_") -> Platform.TWITTER.name
             InstagramResolver.isInstagramUrl(url) || postId.startsWith("ig_") || postId.startsWith("manual_ig_") -> Platform.INSTAGRAM.name
+            SharedDirectVideoResolver.isSupportedUrl(url) || postId.startsWith("ext_") || postId.startsWith("manual_ext_") -> SharedDirectVideoResolver.PLATFORM_NAME
             else -> Platform.TIKTOK.name
         }
         val isTwitter = platform == Platform.TWITTER.name || TwitterResolver.isTwitterUrl(url)
         val isInstagram = platform == Platform.INSTAGRAM.name || InstagramResolver.isInstagramUrl(url)
-        val cookie = if (!isTwitter && !isInstagram) runCatching { settings.tiktokSession.first() }.getOrNull() else null
+        val isExternal = platform == SharedDirectVideoResolver.PLATFORM_NAME ||
+            (!isTwitter && !isInstagram && SharedDirectVideoResolver.isSupportedUrl(url))
+        val cookie = if (!isTwitter && !isInstagram && !isExternal) runCatching { settings.tiktokSession.first() }.getOrNull() else null
         val twitterCookie = if (isTwitter) runCatching { settings.twitterSession.first() }.getOrNull() else null
         val instagramCookie = if (isInstagram) runCatching { settings.instagramSession.first() }.getOrNull() else null
 
-        // Tautan halaman postingan TikTok, Twitter/X, atau Instagram: resolve via resolver dulu sebelum unduh CDN.
+        // Tautan halaman postingan TikTok, Twitter/X, Instagram, atau media eksternal: resolve dulu sebelum unduh.
         val isTwitterPageLink = isTwitter && !url.contains("twimg.com", ignoreCase = true) &&
             (TwitterResolver.tweetIdFrom(url) != null || TwitterResolver.isTwitterUrl(url))
         val isInstagramPageLink = isInstagram && !InstagramResolver.isInstagramCdnHost(runCatching { Uri.parse(url).host }.getOrNull()) &&
             InstagramResolver.isInstagramUrl(url)
-        val isTiktokPageLink = !isTwitter && !isInstagram && (
+        val isExternalPageLink = isExternal && SharedDirectVideoResolver.isSupportedUrl(url)
+        val isTiktokPageLink = !isTwitter && !isInstagram && !isExternal && (
             Regex("/video/\\d{10,}").containsMatchIn(url) ||
                 Regex("/photo/\\d{10,}").containsMatchIn(url) ||
                 Regex("/story/\\d{10,}").containsMatchIn(url) ||
@@ -147,7 +155,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 postId.startsWith("manual_") ||
                 TiktokResolver.isTiktokUrl(url) && !url.contains("tiktokcdn", ignoreCase = true)
             )
-        val isPageLink = isTwitterPageLink || isInstagramPageLink || isTiktokPageLink || postId.startsWith("manual_")
+        val isPageLink = isTwitterPageLink || isInstagramPageLink || isExternalPageLink || isTiktokPageLink || postId.startsWith("manual_")
 
         var sourceUrl = MediaUrlUtil.canonicalizePostUrl(
             inputData.getString(KEY_SOURCE_URL)?.trim().orEmpty().ifBlank {
@@ -224,6 +232,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 when {
                     isTwitter -> TwitterResolver.resolve(url, twitterCookie)
                     isInstagram -> InstagramResolver.resolve(url, instagramCookie)
+                    isExternal -> SharedDirectVideoResolver.resolve(url, settings.quality.first())
                     else -> TiktokResolver.resolve(url, relay, cookie)
                 }
             } catch (e: ResolveException) {
@@ -311,6 +320,12 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             sourceUrl.contains("/story/", ignoreCase = true) ||
             sourceUrl.contains("/stories/", ignoreCase = true)
 
+        val originReferer = if (isExternal && sourceUrl.isNotBlank()) {
+            runCatching { Uri.parse(sourceUrl).host }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?.let { "https://$it/" }
+        } else null
+
         val publishedSoFar = mutableListOf<MediaDownloadExecutor.PublishedMediaItem>()
         try {
             val res = MediaDownloadExecutor.executeMediaDownload(
@@ -324,9 +339,10 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 isPhotoMedia = (type == "PHOTO" || Storage.isImageExtension(ext)),
                 ext = ext,
                 timestamp = timestamp,
-                downloadAudioAlso = downloadAudioAlso && !isTwitter,
+                downloadAudioAlso = downloadAudioAlso && !isTwitter && !isExternal,
                 cookie = cookie,
                 mediaCookies = mediaCookies,
+                referer = originReferer,
                 publishedTracker = publishedSoFar,
                 activeTempFileNames = activeTempFileNames,
             )
@@ -374,6 +390,9 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                             val igAuth = instagramCookie ?: runCatching { settings.instagramSession.first() }.getOrNull()
                             InstagramResolver.resolve(fallbackUrl, igAuth)
                         }
+                        isExternal || SharedDirectVideoResolver.isSupportedUrl(fallbackUrl) -> {
+                            SharedDirectVideoResolver.resolve(fallbackUrl, settings.quality.first())
+                        }
                         else -> TiktokResolver.resolve(fallbackUrl, settings.relayUrl.first(), cookie)
                     }
                     if (resolved.mediaUrls.isNotEmpty()) {
@@ -403,9 +422,10 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                             isPhotoMedia = (nextType == "PHOTO" || Storage.isImageExtension(nextExt)),
                             ext = nextExt,
                             timestamp = timestamp,
-                            downloadAudioAlso = downloadAudioAlso && !isTwitter,
+                            downloadAudioAlso = downloadAudioAlso && !isTwitter && !isExternal,
                             cookie = cookie,
                             mediaCookies = resolved.mediaCookies ?: mediaCookies,
+                            referer = originReferer,
                             publishedTracker = publishedSoFar,
                             activeTempFileNames = activeTempFileNames,
                         )
@@ -573,6 +593,7 @@ internal object MediaDownloadExecutor {
         downloadAudioAlso: Boolean,
         cookie: String?,
         mediaCookies: String?,
+        referer: String? = null,
         publishedTracker: MutableList<PublishedMediaItem>? = null,
         activeTempFileNames: MutableSet<String> = DownloadWorker.activeTempFileNames,
         shouldStop: () -> Boolean = { false },
@@ -595,16 +616,49 @@ internal object MediaDownloadExecutor {
             val fileNum = currentFileIndex
             val initialIsPhoto = isImageMediaUrl(u, isPhotoMedia)
             val tmpPrefix = if (initialIsPhoto) "tmp_img" else "tmp_vid"
-            val payload = downloadTo(
-                tmpDir = tmpDir,
-                base = "${tmpPrefix}_${System.currentTimeMillis()}-$idx",
-                url = u,
-                cookie = cookie,
-                mediaCookies = mediaCookies,
-                activeTempFileNames = activeTempFileNames,
-                shouldStop = shouldStop,
-            ) { read, total ->
-                DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
+            val looksLikeHls = !initialIsPhoto && (
+                u.substringBefore('?').lowercase().endsWith(".m3u8") ||
+                    u.contains(".m3u8", ignoreCase = true)
+                )
+            var payload = if (looksLikeHls) {
+                val mp4File = downloadHlsVodToMp4(
+                    tmpDir = tmpDir,
+                    base = "${tmpPrefix}_hls_${System.currentTimeMillis()}-$idx",
+                    masterOrMediaUrl = u,
+                    referer = referer,
+                    mediaCookies = mediaCookies,
+                    shouldStop = shouldStop,
+                ) { read, total ->
+                    DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
+                }
+                DownloadedPayload(mp4File, "video/mp4")
+            } else {
+                downloadTo(
+                    tmpDir = tmpDir,
+                    base = "${tmpPrefix}_${System.currentTimeMillis()}-$idx",
+                    url = u,
+                    cookie = cookie,
+                    mediaCookies = mediaCookies,
+                    referer = referer,
+                    activeTempFileNames = activeTempFileNames,
+                    shouldStop = shouldStop,
+                ) { read, total ->
+                    DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
+                }
+            }
+            if (!looksLikeHls && payloadLooksLikeHlsPlaylist(payload)) {
+                payload.file.delete()
+                val mp4File = downloadHlsVodToMp4(
+                    tmpDir = tmpDir,
+                    base = "${tmpPrefix}_hls_${System.currentTimeMillis()}-$idx",
+                    masterOrMediaUrl = u,
+                    referer = referer,
+                    mediaCookies = mediaCookies,
+                    shouldStop = shouldStop,
+                ) { read, total ->
+                    DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
+                }
+                payload = DownloadedPayload(mp4File, "video/mp4")
             }
             val (itemIsPhoto, itemExt) = try {
                 detectMediaTypeFromPayload(payload, u, initialIsPhoto, ext)
@@ -684,6 +738,151 @@ internal object MediaDownloadExecutor {
         )
     }
 
+    private fun payloadLooksLikeHlsPlaylist(payload: DownloadedPayload): Boolean {
+        val ct = payload.contentType.orEmpty().lowercase()
+        if (ct.contains("mpegurl")) return true
+        if (!payload.file.exists() || payload.file.length() > 2L * 1024L * 1024L) return false
+        val head = ByteArray(16)
+        val n = runCatching { payload.file.inputStream().use { it.read(head) } }.getOrDefault(0)
+        if (n <= 0) return false
+        return String(head, 0, n, Charsets.ISO_8859_1).trimStart().startsWith("#EXTM3U", ignoreCase = true)
+    }
+
+    private fun fetchBytesOrText(
+        url: String,
+        referer: String?,
+        mediaCookies: String?,
+    ): ByteArray {
+        val reqBuilder = Request.Builder()
+            .url(url)
+            .header("User-Agent", Http.UA_WEB)
+        referer?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("Referer", it) }
+        mediaCookies?.takeIf { it.isNotBlank() }?.let { reqBuilder.header("Cookie", it) }
+        Http.downloadClient.newCall(reqBuilder.build()).execute().use { resp ->
+            check(resp.isSuccessful) { "HTTP ${resp.code} saat mengunduh segmen" }
+            return resp.body?.bytes() ?: throw java.io.IOException("Respons segmen kosong")
+        }
+    }
+
+    private fun parseHexIv16(rawHex: String?, sequenceNumber: Long): ByteArray {
+        val clean = rawHex?.trim()?.removePrefix("0x")?.removePrefix("0X").orEmpty()
+        if (clean.length == 32) {
+            val out = ByteArray(16)
+            for (i in 0 until 16) {
+                out[i] = clean.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+            }
+            return out
+        }
+        val iv = ByteArray(16)
+        var seq = sequenceNumber
+        for (i in 15 downTo 8) {
+            iv[i] = (seq and 0xFFL).toByte()
+            seq = seq ushr 8
+        }
+        return iv
+    }
+
+    private fun downloadHlsVodToMp4(
+        tmpDir: File,
+        base: String,
+        masterOrMediaUrl: String,
+        referer: String?,
+        mediaCookies: String?,
+        shouldStop: () -> Boolean,
+        onProgress: (bytesRead: Long, totalBytes: Long) -> Unit,
+    ): File {
+        var currentUrl = masterOrMediaUrl
+        var body = String(fetchBytesOrText(currentUrl, referer, mediaCookies), Charsets.UTF_8)
+        for (hop in 0 until 2) {
+            if (!body.contains("#EXT-X-STREAM-INF")) break
+            val variantRef = HlsPlaylistParser.pickVariant(body, "ASLI")
+            currentUrl = TextCodec.resolveUri(currentUrl, variantRef)
+            val baseQuery = masterOrMediaUrl.substringAfter('?', "")
+            if (baseQuery.isNotBlank() && !currentUrl.contains('?')) {
+                currentUrl = "$currentUrl?$baseQuery"
+            }
+            body = String(fetchBytesOrText(currentUrl, referer, mediaCookies), Charsets.UTF_8)
+        }
+
+        val parsed = HlsPlaylistParser.ingestMediaPlaylist(currentUrl, body)
+        if (parsed.segments.isEmpty()) throw java.io.IOException("Playlist media kosong")
+
+        var aesKeyBytes: ByteArray? = null
+        var aesIvHex: String? = null
+        val keyLine = body.lines().firstOrNull { it.trim().startsWith("#EXT-X-KEY:") }
+        if (keyLine != null && keyLine.contains("METHOD=AES-128", ignoreCase = true)) {
+            val keyUri = Regex("""URI="([^"]+)"""").find(keyLine)?.groupValues?.getOrNull(1)
+            aesIvHex = Regex("""IV=(0x[0-9a-fA-F]+)""", RegexOption.IGNORE_CASE).find(keyLine)?.groupValues?.getOrNull(1)
+            if (!keyUri.isNullOrBlank()) {
+                val resolvedKey = TextCodec.resolveUri(currentUrl, keyUri)
+                aesKeyBytes = fetchBytesOrText(resolvedKey, referer, mediaCookies)
+            }
+        }
+
+        val rawTs = File(tmpDir, "$base.hlsraw")
+        val outMp4 = File(tmpDir, "$base.mp4")
+        var totalRead = 0L
+        var isFmp4 = parsed.mapUri != null
+        try {
+            java.io.FileOutputStream(rawTs, false).use { out ->
+                parsed.mapUri?.let { mapRef ->
+                    val mapUrl = HlsPlaylistParser.resolveSegmentUri(currentUrl, mapRef)
+                    val initBytes = fetchBytesOrText(mapUrl, referer, mediaCookies)
+                    out.write(initBytes)
+                    totalRead += initBytes.size
+                }
+                for (seg in parsed.segments) {
+                    if (shouldStop()) throw kotlinx.coroutines.CancellationException("Unduhan dibatalkan")
+                    val segUrl = HlsPlaylistParser.resolveSegmentUri(currentUrl, seg.uri)
+                    var segBytes: ByteArray? = null
+                    var lastErr: Exception? = null
+                    for (attempt in 1..3) {
+                        try {
+                            segBytes = fetchBytesOrText(segUrl, referer, mediaCookies)
+                            break
+                        } catch (e: Exception) {
+                            lastErr = e
+                            if (attempt < 3) Thread.sleep(750L * attempt)
+                        }
+                    }
+                    val chunk = segBytes ?: throw (lastErr ?: java.io.IOException("Segmen gagal diunduh"))
+                    val payloadBytes = if (aesKeyBytes != null) {
+                        val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+                        cipher.init(
+                            javax.crypto.Cipher.DECRYPT_MODE,
+                            javax.crypto.spec.SecretKeySpec(aesKeyBytes, "AES"),
+                            javax.crypto.spec.IvParameterSpec(parseHexIv16(aesIvHex, seg.sequenceNumber)),
+                        )
+                        cipher.doFinal(chunk)
+                    } else chunk
+                    if (!isFmp4 && totalRead == 0L && payloadBytes.size >= 8) {
+                        if (payloadBytes[4] == 'f'.code.toByte() && payloadBytes[5] == 't'.code.toByte() &&
+                            payloadBytes[6] == 'y'.code.toByte() && payloadBytes[7] == 'p'.code.toByte()
+                        ) {
+                            isFmp4 = true
+                        }
+                    }
+                    out.write(payloadBytes)
+                    totalRead += payloadBytes.size
+                    onProgress(totalRead, -1L)
+                }
+                out.flush()
+            }
+            if (isFmp4) {
+                if (outMp4.exists()) outMp4.delete()
+                check(rawTs.renameTo(outMp4) || run { rawTs.copyTo(outMp4, overwrite = true); true }) {
+                    "Gagal menyiapkan berkas MP4"
+                }
+                return outMp4
+            }
+            val remuxed = TsRemuxer.remuxToMp4(rawTs, outMp4)
+                ?: throw java.io.IOException("Gagal mengonversi aliran segmen ke MP4")
+            return remuxed
+        } finally {
+            rawTs.delete()
+        }
+    }
+
     /** Unduh dengan dukungan resume, Content-Type, dan callback progres byte. */
     private fun downloadTo(
         tmpDir: File,
@@ -691,6 +890,7 @@ internal object MediaDownloadExecutor {
         url: String,
         cookie: String? = null,
         mediaCookies: String? = null,
+        referer: String? = null,
         activeTempFileNames: MutableSet<String> = DownloadWorker.activeTempFileNames,
         shouldStop: () -> Boolean = { false },
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> },
@@ -705,19 +905,21 @@ internal object MediaDownloadExecutor {
 
         val parsedHost = runCatching { Uri.parse(url).host.orEmpty().lowercase() }.getOrDefault("")
         val isTikTokDomain = parsedHost == "tiktok.com" || parsedHost.endsWith(".tiktok.com")
-        val isExternalCdn = parsedHost.contains("tiktokcdn.com") ||
+        val isTikTokExternalCdn = parsedHost.contains("tiktokcdn.com") ||
             parsedHost.contains("byteoversea.com") || parsedHost.contains("ibytedtos.com") || parsedHost.contains("musical.ly")
         val isTwitterCdn = parsedHost.endsWith("twimg.com") || parsedHost == "x.com" ||
             parsedHost.endsWith(".x.com") || parsedHost.endsWith("twitter.com")
         val isIgCdn = InstagramResolver.isInstagramCdnHost(parsedHost) || InstagramResolver.isInstagramHost(parsedHost)
         val isWebappPrime = parsedHost.contains("webapp") && isTikTokDomain
         val effectiveCookies = when {
-            isTwitterCdn || isExternalCdn || isIgCdn || !isTikTokDomain -> null
+            isTwitterCdn || isTikTokExternalCdn || isIgCdn -> null
             isWebappPrime -> mediaCookies?.takeIf { it.isNotBlank() }
-            else -> Http.mergeCookies(cookieHeader, mediaCookies).takeIf { it.isNotBlank() }
+            isTikTokDomain -> Http.mergeCookies(cookieHeader, mediaCookies).takeIf { it.isNotBlank() }
+            else -> mediaCookies?.takeIf { it.isNotBlank() }
         }
         val refererHeader = when {
-            isTikTokDomain || isExternalCdn -> "https://www.tiktok.com/"
+            !referer.isNullOrBlank() -> referer
+            isTikTokDomain || isTikTokExternalCdn -> "https://www.tiktok.com/"
             isIgCdn -> "https://www.instagram.com/"
             parsedHost == "x.com" || parsedHost.endsWith(".x.com") || parsedHost.endsWith("twitter.com") -> "https://x.com/"
             else -> null

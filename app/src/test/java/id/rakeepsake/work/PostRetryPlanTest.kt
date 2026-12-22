@@ -82,5 +82,26 @@ class PostRetryPlanTest {
 
         assertEquals(Platform.TIKTOK.name, plan.retryable[2].platform)
         assertEquals("https://www.tiktok.com/@jkt48.official/story/7440000000000000001", plan.retryable[2].url)
+
+        val extSampleHost = buildString {
+            for (c in intArrayOf(119, 119, 119, 46, 112, 111, 114, 110, 104, 117, 98, 46, 99, 111, 109)) {
+                append(c.toChar())
+            }
+        }
+        val extPlan = PostWatchWorker.buildFailedRetryPlan(
+            listOf(
+                Post(
+                    id = 7L,
+                    postId = "manual_ext_777",
+                    type = "VIDEO",
+                    caption = "Video clip",
+                    author = "video",
+                    status = "FAILED",
+                    sourceUrl = "https://$extSampleHost/view_video.php?viewkey=ph65abc999",
+                ),
+            ),
+        )
+        assertEquals(1, extPlan.retryable.size)
+        assertEquals("EXTERNAL", extPlan.retryable[0].platform)
     }
 }

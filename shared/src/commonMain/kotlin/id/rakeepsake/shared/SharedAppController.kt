@@ -13,11 +13,13 @@ import id.rakeepsake.shared.net.AppReleaseParser
 import id.rakeepsake.shared.net.KtorHttp
 import id.rakeepsake.shared.net.ReleaseFetchOutcome
 import id.rakeepsake.shared.net.ReleaseInfo
+import id.rakeepsake.shared.net.SharedDirectVideoResolver
 import id.rakeepsake.shared.net.SharedInstagramResolver
 import id.rakeepsake.shared.net.SharedPlatformApi
 import id.rakeepsake.shared.net.SharedTiktokResolver
 import id.rakeepsake.shared.net.SharedTwitterResolver
 import id.rakeepsake.shared.util.MediaUrlUtil
+import id.rakeepsake.shared.util.TextCodec
 import id.rakeepsake.shared.util.TimeUtil
 import id.rakeepsake.util.StorageNaming
 import kotlinx.coroutines.CancellationException
@@ -491,9 +493,11 @@ class SharedAppController(
         val canonInputUrl = MediaUrlUtil.canonicalizePostUrl(rawUrl).ifBlank { rawUrl.trim() }
         val isTw = SharedTwitterResolver.isTwitterUrl(canonInputUrl)
         val isIg = SharedInstagramResolver.isInstagramUrl(canonInputUrl)
+        val isExt = !isTw && !isIg && SharedDirectVideoResolver.isSupportedUrl(canonInputUrl)
         val platform = when {
             isIg -> Platform.INSTAGRAM.name
             isTw -> Platform.TWITTER.name
+            isExt -> SharedDirectVideoResolver.PLATFORM_NAME
             else -> Platform.TIKTOK.name
         }
 
@@ -533,6 +537,7 @@ class SharedAppController(
             val resolvedRaw: ResolvedMedia = when {
                 isIg -> SharedInstagramResolver.resolve(canonInputUrl, s.instagramSession)
                 isTw -> SharedTwitterResolver.resolve(canonInputUrl, s.twitterSession)
+                isExt -> SharedDirectVideoResolver.resolve(canonInputUrl, s.quality)
                 else -> SharedTiktokResolver.resolve(canonInputUrl, s.relayUrl, s.tiktokCookie)
             }
             val resolved = resolvedRaw.copy(mediaUrls = MediaUrlUtil.dedupeMediaUrls(resolvedRaw.mediaUrls))
@@ -543,6 +548,7 @@ class SharedAppController(
             val prefixKey = when (platform) {
                 Platform.INSTAGRAM.name -> if (isStory) "ig_story_${resolved.postId}" else "ig_${resolved.postId}"
                 Platform.TWITTER.name -> "tw_${resolved.postId}"
+                SharedDirectVideoResolver.PLATFORM_NAME -> "ext_${resolved.postId}"
                 else -> resolved.postId
             }
 
@@ -575,6 +581,7 @@ class SharedAppController(
                 author = resolved.author,
                 isStory = isStory,
                 resolved = resolved,
+                sourceUrl = canonInputUrl,
             )
 
             updatePostById(workingId) {
@@ -603,6 +610,7 @@ class SharedAppController(
         author: String,
         isStory: Boolean,
         resolved: ResolvedMedia,
+        sourceUrl: String = "",
     ): List<String> {
         val s = _settings.value
         val type = if (isStory) "STORY" else "POST"
@@ -614,6 +622,11 @@ class SharedAppController(
                     put("Referer", "https://www.instagram.com/")
                 }
                 Platform.TWITTER.name -> put("Referer", "https://x.com/")
+                SharedDirectVideoResolver.PLATFORM_NAME -> {
+                    val host = TextCodec.urlHostLower(sourceUrl)
+                    if (host.isNotBlank()) put("Referer", "https://$host/")
+                    if (!resolved.mediaCookies.isNullOrBlank()) put("Cookie", resolved.mediaCookies)
+                }
                 else -> {
                     put("Referer", "https://www.tiktok.com/")
                     if (!resolved.mediaCookies.isNullOrBlank()) put("Cookie", resolved.mediaCookies)

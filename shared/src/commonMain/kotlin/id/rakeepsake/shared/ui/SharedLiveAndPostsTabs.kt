@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import id.rakeepsake.data.Platform
 import id.rakeepsake.data.SharedAccount
 import id.rakeepsake.shared.SharedAppController
+import id.rakeepsake.shared.net.SharedDirectVideoResolver
 import id.rakeepsake.shared.net.SharedInstagramResolver
 import id.rakeepsake.shared.net.SharedPlatformApi
 import id.rakeepsake.shared.net.SharedTiktokResolver
@@ -339,6 +340,7 @@ fun SharedPostsTab(
                                     SharedTiktokResolver.isTiktokUrl(raw) ||
                                     SharedTwitterResolver.isTwitterUrl(raw) ||
                                     SharedInstagramResolver.isInstagramUrl(raw) ||
+                                    SharedDirectVideoResolver.isSupportedUrl(raw) ||
                                     SharedTiktokResolver.videoIdFrom(raw) != null
                                 if (!valid) {
                                     controller.showBanner("Masukkan tautan TikTok, X/Twitter, atau Instagram yang valid.")

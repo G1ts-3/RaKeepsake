@@ -369,21 +369,28 @@ fun PostScreen(
                         onClick = {
                             val isTwitter = TwitterResolver.isTwitterUrl(link)
                             val isInstagram = InstagramResolver.isInstagramUrl(link)
+                            val isExternal = !isTwitter && !isInstagram &&
+                                id.rakeepsake.shared.net.SharedDirectVideoResolver.isSupportedUrl(link)
                             val u = when {
                                 isTwitter -> TwitterResolver.extractUrl(link)
                                 isInstagram -> InstagramResolver.extractUrl(link)
+                                isExternal -> id.rakeepsake.shared.net.SharedDirectVideoResolver.extractUrl(link)
                                 else -> TiktokResolver.extractUrl(link)
                             }
-                            val isTiktok = !isTwitter && !isInstagram && TiktokResolver.isTiktokUrl(u)
-                            if (!isTwitter && !isInstagram && !isTiktok) {
+                            val isTiktok = !isTwitter && !isInstagram && !isExternal && TiktokResolver.isTiktokUrl(u)
+                            if (!isTwitter && !isInstagram && !isExternal && !isTiktok) {
                                 message = "Tautan ini belum didukung. Tempel tautan TikTok, X/Twitter, atau Instagram."
                                 return@Button
                             }
-                            val profileTarget = SharedPlatformApi.detectBulkProfileTarget(link)
+                            val profileTarget = if (isExternal) null else SharedPlatformApi.detectBulkProfileTarget(link)
                             if (profileTarget != null) {
                                 confirmBulkArchiveTarget = profileTarget
                                 link = ""
                                 clipboardSuggestion = null
+                                return@Button
+                            }
+                            if (isExternal && id.rakeepsake.shared.net.SharedDirectVideoResolver.extractVideoKey(u) == null) {
+                                message = "Tempel tautan video yang valid."
                                 return@Button
                             }
                             if (isTwitter && TwitterResolver.tweetIdFrom(u) == null && !u.contains("t.co/", ignoreCase = true)) {
@@ -403,9 +410,11 @@ fun PostScreen(
                             val initAuthor = when {
                                 isTwitter -> TwitterResolver.extractAuthorHandle(u) ?: "twitter"
                                 isInstagram -> InstagramResolver.extractAuthorHandle(u) ?: "instagram"
+                                isExternal -> "video"
                                 else -> TiktokResolver.extractAuthorHandle(u) ?: "tiktok"
                             }
                             val initType = when {
+                                isExternal -> "VIDEO"
                                 !isTwitter && !isInstagram && u.contains("/story/", ignoreCase = true) -> "STORY"
                                 isInstagram && u.contains("/stories/", ignoreCase = true) -> "STORY"
                                 else -> "VIDEO"
@@ -413,18 +422,21 @@ fun PostScreen(
                             val platformName = when {
                                 isTwitter -> Platform.TWITTER.name
                                 isInstagram -> Platform.INSTAGRAM.name
+                                isExternal -> id.rakeepsake.shared.net.SharedDirectVideoResolver.PLATFORM_NAME
                                 else -> Platform.TIKTOK.name
                             }
                             val newPostId = when {
                                 isTwitter -> "manual_tw_${System.currentTimeMillis()}"
                                 isInstagram -> "manual_ig_${System.currentTimeMillis()}"
+                                isExternal -> "manual_ext_${System.currentTimeMillis()}"
                                 else -> "manual_${System.currentTimeMillis()}"
                             }
-                            val effectiveAudioOnly = audioOnly && !isTwitter
+                            val effectiveAudioOnly = audioOnly && !isTwitter && !isExternal
                             val startedLabel = when {
                                 isTwitter -> "Unduhan media X/Twitter dimulai."
                                 isInstagram && effectiveAudioOnly -> "Unduhan media & audio Instagram dimulai."
                                 isInstagram -> "Unduhan media Instagram dimulai."
+                                isExternal -> "Unduhan media dimulai."
                                 effectiveAudioOnly -> "Unduhan media & audio dimulai."
                                 else -> "Unduhan dimulai."
                             }
