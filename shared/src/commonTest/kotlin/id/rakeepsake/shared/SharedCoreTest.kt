@@ -706,5 +706,19 @@ class SharedCoreTest {
         assertTrue(fname.startsWith("ext_post_creator_one_"))
         val info = HumanizerCore.humanizeRaw(fname, "Movies/RaKeepsake/Postingan/creator_one", 1734700000L, "video/mp4", "POSTINGAN", emptyMap())
         assertEquals("Video", info.platformLabel)
+
+        assertTrue(
+            id.rakeepsake.shared.net.SharedDirectVideoResolver.isDnsOrCertBlockedError(
+                "Unable to resolve host \"example.invalid\": No address associated with hostname",
+            ),
+        )
+        assertTrue(
+            id.rakeepsake.shared.net.SharedDirectVideoResolver.isDnsOrCertBlockedError(
+                "java.security.cert.CertPathValidatorException: Trust anchor for certification path not found.",
+            ),
+        )
+        assertFalse(
+            id.rakeepsake.shared.net.SharedDirectVideoResolver.isDnsOrCertBlockedError("HTTP 404"),
+        )
     }
 }

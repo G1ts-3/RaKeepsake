@@ -16,8 +16,8 @@ android {
         applicationId = "id.rakeepsake"
         minSdk = 26
         targetSdk = 35
-        versionCode = 20
-        versionName = "0.3.8"
+        versionCode = 21
+        versionName = "0.3.9"
         buildConfigField("String", "UPDATE_REPO", "\"G1ts-3/RaKeepsake\"")
     }
 

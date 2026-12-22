@@ -383,6 +383,19 @@ object SharedDirectVideoResolver {
         }
 
         if (candidates.isEmpty()) {
+            val idxMd = html.indexOf("\"mediaDefinitions\"").takeIf { it >= 0 } ?: html.indexOf("mediaDefinitions")
+            if (idxMd >= 0) {
+                val bracketIdx = html.indexOf('[', idxMd)
+                if (bracketIdx >= 0) {
+                    extractBalancedJsonArray(html, bracketIdx)?.let { arrRaw ->
+                        val resolvedArr = substituteJsIdentifiersInJson(arrRaw, jsVars)
+                        candidates.addAll(parseMediaDefinitionJsonArray(resolvedArr, pageUrl))
+                    }
+                }
+            }
+        }
+
+        if (candidates.isEmpty()) {
             val unescaped = html.replace("\\u0026", "&").replace("\\/", "/")
             for (m in Regex(""""(?:quality_(\d{3,4})p|contentUrl|video_url)"\s*:\s*"(https?://[^"]+)"""").findAll(unescaped)) {
                 val q = m.groupValues[1].toIntOrNull() ?: 0
@@ -444,6 +457,18 @@ object SharedDirectVideoResolver {
             }
             else -> bestHls
         }
+    }
+
+    internal fun isDnsOrCertBlockedError(rawErr: String): Boolean {
+        val lower = rawErr.lowercase()
+        return lower.contains("certpathvalidatorexception") ||
+            lower.contains("trust anchor") ||
+            lower.contains("sslhandshake") ||
+            lower.contains("unknownhost") ||
+            lower.contains("unable to resolve host") ||
+            lower.contains("no address associated with hostname") ||
+            lower.contains("eai_nodata") ||
+            lower.contains("eai_noname")
     }
 
     suspend fun resolve(rawUrl: String, quality: String = "ASLI"): ResolvedMedia {
@@ -513,17 +538,20 @@ object SharedDirectVideoResolver {
                     )
                 }.onFailure { e ->
                     if (e is kotlinx.coroutines.CancellationException) throw e
-                    lastError = e.message
+                    lastError = "${e::class.simpleName ?: "Err"}: ${e.message.orEmpty()}".trimEnd(':', ' ')
                 }.getOrNull()
 
                 if (res != null) return res
             }
         }
 
-        val suffix = lastError?.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
-        throw ResolveException(
-            "Gagal memuat video eksternal$suffix. Pastikan tautan valid dan koneksi jaringan aktif.",
-            unavailable = true,
-        )
+        val rawErr = lastError.orEmpty()
+        val msg = if (isDnsOrCertBlockedError(rawErr)) {
+            "Koneksi ke server video terblokir DNS/sertifikat ISP. Aktifkan DNS Pribadi atau VPN di perangkat lalu coba lagi."
+        } else {
+            val suffix = rawErr.takeIf { it.isNotBlank() }?.let { " ($it)" }.orEmpty()
+            "Gagal memuat video eksternal$suffix. Pastikan tautan valid dan koneksi jaringan aktif."
+        }
+        throw ResolveException(msg, unavailable = true)
     }
 }

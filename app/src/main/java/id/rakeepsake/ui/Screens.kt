@@ -468,7 +468,7 @@ fun PostScreen(
                                                 Post(
                                                     postId = targetId,
                                                     type = initType,
-                                                    caption = cleanUrl.take(200),
+                                                    caption = if (isExternal) "" else cleanUrl.take(200),
                                                     author = initAuthor,
                                                     status = "QUEUED",
                                                     sourceUrl = cleanUrl,

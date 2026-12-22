@@ -324,7 +324,7 @@ class MainActivity : ComponentActivity() {
                             id.rakeepsake.data.Post(
                                 postId = targetPostId,
                                 type = "VIDEO",
-                                caption = cleanUrl.take(200),
+                                caption = "",
                                 author = "video",
                                 status = "QUEUED",
                                 sourceUrl = cleanUrl,
