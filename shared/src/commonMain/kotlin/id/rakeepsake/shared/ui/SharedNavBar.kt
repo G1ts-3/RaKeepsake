@@ -1,20 +1,28 @@
 package id.rakeepsake.shared.ui
 
+import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.composed
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.onClick
 import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -210,11 +218,22 @@ fun defaultRaNavTabs(
     ),
 )
 
+/** Urutan slot visual navbar kiri ke kanan pada target iOS / `RaSharedApp`: Live, Postingan, Pustaka, Akun, Setelan. */
+val SharedTabVisualOrder: List<Int> = listOf(0, 1, 2, 3, 4)
+
+/** Urutan slot visual navbar kiri ke kanan pada target Android: Live(2), Postingan(0), Pustaka(1), Akun(3), Setelan(4). */
+val AndroidTabVisualOrder: List<Int> = listOf(2, 0, 1, 3, 4)
+
+internal val RaNavCapsuleHeight = 74.dp
+internal val RaNavBarBottomMargin = 16.dp
+internal val RaNavBarHorizontalMargin = 14.dp
+internal val RaNavCircleButtonSize = 62.dp
+
 /** Tinggi total ruang bawah yang perlu disisakan oleh konten daftar agar item terakhir tidak tertutup navbar. */
 @Composable
 fun rememberRaNavBarBottomPadding(extraMargin: Dp = 14.dp): Dp {
     val navInset = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
-    return 62.dp + 12.dp + extraMargin + navInset
+    return RaNavCapsuleHeight + RaNavBarBottomMargin + extraMargin + navInset
 }
 
 /** Ekspos [RaNavScrollState] agar header collapsible di anak dapat melaporkan delta scroll yang dikonsumsinya. */
@@ -325,23 +344,388 @@ fun rememberRaNavScrollState(): RaNavScrollState {
 
 private val NavPillSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 420f)
 private val NavGlassSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 480f)
+private val NavPageSettleSpring = spring<Float>(
+    dampingRatio = 0.92f,
+    stiffness = 460f,
+    visibilityThreshold = 0.001f,
+)
 private val NavCollapseTween = tween<Float>(durationMillis = 220, easing = FastOutSlowInEasing)
 private val NavCollapseOrigin = TransformOrigin(0.08f, 0.5f)
-private val NavInactiveColor = Color.White.copy(alpha = 0.70f)
+private val NavInactiveColor = Color.White.copy(alpha = 0.72f)
 
 private val GlassSurfaceBrush = Brush.verticalGradient(
     colors = listOf(
-        Color(0xFF28201C).copy(alpha = 0.88f),
-        Color(0xFF140F0D).copy(alpha = 0.84f),
+        Color(0xFF2B221D).copy(alpha = 0.90f),
+        Color(0xFF17120F).copy(alpha = 0.88f),
+        Color(0xFF110D0B).copy(alpha = 0.92f),
     ),
 )
 
 private val GlassBorderBrush = Brush.verticalGradient(
     colors = listOf(
-        Color.White.copy(alpha = 0.14f),
-        Color.White.copy(alpha = 0.06f),
+        Color.White.copy(alpha = 0.16f),
+        Color.White.copy(alpha = 0.07f),
     ),
 )
+
+/**
+ * State ringan untuk gestur geser horizontal antar halaman menu (gaya Instagram) di atas slot tab
+ * yang tetap dipertahankan di memori. Posisi frame dibaca hanya di fase draw (`graphicsLayer`)
+ * sehingga proses geser 60fps tidak memicu rekomposisi halaman.
+ */
+@Stable
+class RaTabSwipeState(
+    val tabOrder: List<Int>,
+    initialTabId: Int,
+) {
+    init {
+        require(tabOrder.isNotEmpty()) { "tabOrder tidak boleh kosong" }
+    }
+
+    val pageCount: Int get() = tabOrder.size
+    private val maxSlotIndex: Int get() = (pageCount - 1).coerceAtLeast(0)
+
+    fun slotForTabId(tabId: Int): Int = tabOrder.indexOf(tabId).coerceAtLeast(0)
+
+    fun tabIdForSlot(slot: Int): Int = tabOrder[slot.coerceIn(0, maxSlotIndex)]
+
+    var targetSlot by mutableIntStateOf(slotForTabId(initialTabId))
+        private set
+
+    var isDragging by mutableStateOf(false)
+        private set
+
+    var isSettling by mutableStateOf(false)
+        private set
+
+    val isTransitioning: Boolean
+        get() = isDragging || isSettling
+
+    private var dragOffset by mutableFloatStateOf(slotForTabId(initialTabId).toFloat())
+    private val settleAnim = Animatable(slotForTabId(initialTabId).toFloat())
+    private var settleJob: Job? = null
+
+    /** Posisi kontinyu `0f..(pageCount - 1)` untuk dibaca pada `Modifier.graphicsLayer`. */
+    val currentPageOffset: Float
+        get() = when {
+            isDragging -> dragOffset
+            isSettling -> settleAnim.value
+            else -> targetSlot.toFloat()
+        }
+
+    /** Sinkronisasi instan sebelum frame baru digambar ketika tab berubah lewat tap atau geser navbar. */
+    fun snapToTabImmediate(tabId: Int) {
+        val nextSlot = slotForTabId(tabId)
+        if (targetSlot == nextSlot && (isDragging || isSettling)) {
+            return
+        }
+        settleJob?.cancel()
+        settleJob = null
+        targetSlot = nextSlot
+        isDragging = false
+        isSettling = false
+        dragOffset = nextSlot.toFloat()
+    }
+
+    /** Selisih relatif slot terhadap posisi halaman saat ini (`0f` = aktif penuh). */
+    fun relativeOffsetForSlot(slot: Int): Float = slot.toFloat() - currentPageOffset
+
+    internal fun adjacentPreviewSlot(anchorSlot: Int, offset: Float): Int? {
+        val clampedAnchor = anchorSlot.coerceIn(0, maxSlotIndex)
+        return when {
+            offset > clampedAnchor + 0.005f && clampedAnchor < maxSlotIndex -> clampedAnchor + 1
+            offset < clampedAnchor - 0.005f && clampedAnchor > 0 -> clampedAnchor - 1
+            else -> null
+        }
+    }
+
+    internal fun beginDrag(startOffset: Float) {
+        settleJob?.cancel()
+        settleJob = null
+        isSettling = false
+        dragOffset = startOffset
+        isDragging = true
+    }
+
+    internal fun dragBy(
+        anchorSlot: Int,
+        startOffset: Float,
+        totalDxPx: Float,
+        containerWidthPx: Float,
+    ): Float {
+        val next = computeDragPageOffset(
+            anchorSlot = anchorSlot,
+            startOffset = startOffset,
+            totalDxPx = totalDxPx,
+            containerWidthPx = containerWidthPx,
+            maxSlotIndex = maxSlotIndex,
+        )
+        dragOffset = next
+        return next
+    }
+
+    private fun launchSettleTo(
+        scope: CoroutineScope,
+        finalOffset: Float,
+        targetSlotValue: Float,
+        initialSlotVelocity: Float = 0f,
+    ) {
+        settleJob?.cancel()
+        val launched = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val selfJob = coroutineContext[Job]
+            try {
+                settleAnim.snapTo(finalOffset)
+                isDragging = false
+                settleAnim.animateTo(
+                    targetValue = targetSlotValue,
+                    animationSpec = NavPageSettleSpring,
+                    initialVelocity = initialSlotVelocity,
+                )
+            } finally {
+                if (settleJob === selfJob) {
+                    isDragging = false
+                    isSettling = false
+                }
+            }
+        }
+        settleJob = launched
+    }
+
+    internal fun finishDragAndSettle(
+        startSlot: Int,
+        velocityXPxPerSec: Float,
+        flingVelocityThresholdPx: Float,
+        containerWidthPx: Float,
+        scope: CoroutineScope,
+        onCommitTab: (Int) -> Unit,
+    ): Int {
+        val finalOffset = dragOffset
+        val nextSlot = computeSnapTargetSlot(
+            currentOffset = finalOffset,
+            startSlot = startSlot,
+            velocityXPxPerSec = velocityXPxPerSec,
+            flingVelocityThresholdPx = flingVelocityThresholdPx,
+            maxSlotIndex = maxSlotIndex,
+        )
+        targetSlot = nextSlot
+        isSettling = true
+        if (nextSlot != startSlot) {
+            onCommitTab(tabIdForSlot(nextSlot))
+        }
+        val slotVelocity = (-velocityXPxPerSec / containerWidthPx.coerceAtLeast(1f)).coerceIn(-6f, 6f)
+        launchSettleTo(
+            scope = scope,
+            finalOffset = finalOffset,
+            targetSlotValue = nextSlot.toFloat(),
+            initialSlotVelocity = slotVelocity,
+        )
+        return nextSlot
+    }
+
+    internal fun cancelDragToAnchor(anchorSlot: Int, scope: CoroutineScope) {
+        val safeAnchor = anchorSlot.coerceIn(0, maxSlotIndex)
+        val finalOffset = dragOffset
+        targetSlot = safeAnchor
+        isSettling = true
+        launchSettleTo(
+            scope = scope,
+            finalOffset = finalOffset,
+            targetSlotValue = safeAnchor.toFloat(),
+        )
+    }
+
+    /** Dipanggil saat tab berubah dari sumber non-swipe (tap navbar / tautan masuk). */
+    suspend fun syncExternalTab(tabId: Int) {
+        val nextSlot = slotForTabId(tabId)
+        if (targetSlot == nextSlot && (isDragging || isSettling)) {
+            return
+        }
+        snapToTabImmediate(tabId)
+        settleAnim.snapTo(nextSlot.toFloat())
+    }
+
+    companion object {
+        internal fun computeDragPageOffset(
+            anchorSlot: Int,
+            startOffset: Float,
+            totalDxPx: Float,
+            containerWidthPx: Float,
+            maxSlotIndex: Int,
+        ): Float {
+            if (containerWidthPx <= 0f || maxSlotIndex <= 0) return 0f
+            val raw = startOffset - (totalDxPx / containerWidthPx)
+            val gestureMin = (anchorSlot - 1).coerceAtLeast(0).toFloat()
+            val gestureMax = (anchorSlot + 1).coerceAtMost(maxSlotIndex).toFloat()
+            val bounded = raw.coerceIn(gestureMin - 0.5f, gestureMax + 0.5f)
+            return when {
+                bounded < 0f -> (bounded * 0.22f).coerceAtLeast(-0.10f)
+                bounded > maxSlotIndex -> (maxSlotIndex + (bounded - maxSlotIndex) * 0.22f).coerceAtMost(maxSlotIndex + 0.10f)
+                bounded < gestureMin -> gestureMin
+                bounded > gestureMax -> gestureMax
+                else -> bounded
+            }
+        }
+
+        internal fun computeSnapTargetSlot(
+            currentOffset: Float,
+            startSlot: Int,
+            velocityXPxPerSec: Float,
+            flingVelocityThresholdPx: Float,
+            maxSlotIndex: Int,
+        ): Int {
+            val safeStart = startSlot.coerceIn(0, maxSlotIndex)
+            val delta = currentOffset - safeStart
+            if (velocityXPxPerSec <= -flingVelocityThresholdPx && delta > -0.12f) {
+                return (safeStart + 1).coerceAtMost(maxSlotIndex)
+            }
+            if (velocityXPxPerSec >= flingVelocityThresholdPx && delta < 0.12f) {
+                return (safeStart - 1).coerceAtLeast(0)
+            }
+            return when {
+                delta >= 0.30f -> (safeStart + 1).coerceAtMost(maxSlotIndex)
+                delta <= -0.30f -> (safeStart - 1).coerceAtLeast(0)
+                else -> safeStart
+            }
+        }
+    }
+}
+
+@Composable
+fun rememberRaTabSwipeState(
+    tabOrder: List<Int>,
+    initialTabId: Int,
+): RaTabSwipeState = remember(tabOrder) {
+    RaTabSwipeState(tabOrder = tabOrder, initialTabId = initialTabId)
+}
+
+/**
+ * Mengaktifkan geser horizontal antar halaman menu seperti Instagram sambil menghormati `horizontalScroll` anak.
+ * Tidak memicu rekomposisi selama drag/settle karena `currentPageOffset` hanya dibaca di `graphicsLayer`.
+ */
+fun Modifier.raTabHorizontalSwipe(
+    state: RaTabSwipeState,
+    enabled: Boolean = true,
+    onPreviewSlot: (tabId: Int) -> Unit,
+    onCommitTab: (tabId: Int) -> Unit,
+): Modifier = composed {
+    val coroutineScope = rememberCoroutineScope()
+    val viewConfig = LocalViewConfiguration.current
+    val density = LocalDensity.current
+    val latestOnPreview = rememberUpdatedState(onPreviewSlot)
+    val latestOnCommit = rememberUpdatedState(onCommitTab)
+
+    Modifier
+        .clipToBounds()
+        .pointerInput(state, enabled) {
+            if (!enabled || state.pageCount <= 1) return@pointerInput
+            val touchSlop = viewConfig.touchSlop
+            val flingVelocityThreshold = with(density) { 360.dp.toPx() }
+            val velocityTracker = VelocityTracker()
+
+            awaitEachGesture {
+                val down = awaitFirstDown(
+                    requireUnconsumed = false,
+                    pass = PointerEventPass.Main,
+                )
+                val containerWidth = size.width.toFloat().coerceAtLeast(1f)
+                var startOffset = state.currentPageOffset
+                var anchorSlot = startOffset.roundToInt().coerceIn(0, state.pageCount - 1)
+                var totalDx = 0f
+                var lastX = down.position.x
+                var lockedHorizontal = false
+                var completedNormally = false
+                var previewedSlot = -1
+                velocityTracker.resetTracking()
+                velocityTracker.addPosition(down.uptimeMillis, down.position)
+
+                try {
+                    while (true) {
+                        val pass = if (lockedHorizontal) PointerEventPass.Initial else PointerEventPass.Main
+                        val ev = awaitPointerEvent(pass = pass)
+                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!ch.pressed) {
+                            completedNormally = true
+                            if (lockedHorizontal) {
+                                velocityTracker.addPosition(ch.uptimeMillis, ch.position)
+                                ch.consume()
+                                val vx = velocityTracker.calculateVelocity().x
+                                val nextSlot = state.finishDragAndSettle(
+                                    startSlot = anchorSlot,
+                                    velocityXPxPerSec = vx,
+                                    flingVelocityThresholdPx = flingVelocityThreshold,
+                                    containerWidthPx = containerWidth,
+                                    scope = coroutineScope,
+                                    onCommitTab = { latestOnCommit.value(it) },
+                                )
+                                if (nextSlot != anchorSlot) {
+                                    latestOnPreview.value(state.tabIdForSlot(nextSlot))
+                                }
+                            }
+                            break
+                        }
+
+                        val stepDx = ch.position.x - lastX
+                        lastX = ch.position.x
+
+                        if (!lockedHorizontal) {
+                            if (ch.isConsumed) {
+                                completedNormally = true
+                                break
+                            }
+                            val rawDx = ch.position.x - down.position.x
+                            val rawDy = ch.position.y - down.position.y
+                            val absDx = abs(rawDx)
+                            val absDy = abs(rawDy)
+                            val horizontalSlop = touchSlop * 1.15f
+                            if (absDy > touchSlop && absDy >= absDx * 0.9f) {
+                                completedNormally = true
+                                break
+                            }
+                            if (absDx > horizontalSlop && absDx > absDy * 1.35f) {
+                                lockedHorizontal = true
+                                startOffset = state.currentPageOffset
+                                anchorSlot = startOffset.roundToInt().coerceIn(0, state.pageCount - 1)
+                                state.beginDrag(startOffset)
+                                totalDx = rawDx - (if (rawDx > 0f) horizontalSlop else -horizontalSlop)
+                                val next = state.dragBy(
+                                    anchorSlot = anchorSlot,
+                                    startOffset = startOffset,
+                                    totalDxPx = totalDx,
+                                    containerWidthPx = containerWidth,
+                                )
+                                val neighbor = state.adjacentPreviewSlot(anchorSlot, next)
+                                if (neighbor != null && neighbor != previewedSlot) {
+                                    previewedSlot = neighbor
+                                    latestOnPreview.value(state.tabIdForSlot(neighbor))
+                                }
+                                velocityTracker.addPosition(ch.uptimeMillis, ch.position)
+                                ch.consume()
+                            }
+                        } else {
+                            totalDx += stepDx
+                            velocityTracker.addPosition(ch.uptimeMillis, ch.position)
+                            val next = state.dragBy(
+                                anchorSlot = anchorSlot,
+                                startOffset = startOffset,
+                                totalDxPx = totalDx,
+                                containerWidthPx = containerWidth,
+                            )
+                            val neighbor = state.adjacentPreviewSlot(anchorSlot, next)
+                            if (neighbor != null && neighbor != previewedSlot) {
+                                previewedSlot = neighbor
+                                latestOnPreview.value(state.tabIdForSlot(neighbor))
+                            }
+                            ch.consume()
+                        }
+                    }
+                } finally {
+                    if (lockedHorizontal && !completedNormally) {
+                        state.cancelDragToAnchor(anchorSlot, coroutineScope)
+                    }
+                }
+            }
+        }
+}
 
 /**
  * Navbar bawah kapsul kaca semi-transparan gaya X (berisi ikon saja tanpa label)
@@ -360,6 +744,8 @@ fun SharedXStyleNavBar(
     onAccentColor: Color = Ra.colors.onSun,
     liveDotColor: Color = Ra.colors.live,
     navBgColor: Color = Ra.colors.navBg,
+    isSwipeActive: Boolean = false,
+    swipeOffsetProvider: (() -> Float)? = null,
     modifier: Modifier = Modifier,
 ) {
     if (tabs.isEmpty()) return
@@ -382,9 +768,9 @@ fun SharedXStyleNavBar(
         modifier = modifier
             .fillMaxWidth()
             .padding(WindowInsets.navigationBars.asPaddingValues())
-            .padding(horizontal = 18.dp)
-            .padding(bottom = 12.dp)
-            .height(62.dp),
+            .padding(horizontal = RaNavBarHorizontalMargin)
+            .padding(bottom = RaNavBarBottomMargin)
+            .height(RaNavCapsuleHeight),
         contentAlignment = Alignment.Center,
     ) {
         ExpandedGlassCapsuleNav(
@@ -396,6 +782,8 @@ fun SharedXStyleNavBar(
             navBgColor = navBgColor,
             progressProvider = { collapseProgress.value },
             hitEnabled = expandedHitEnabled,
+            isSwipeActive = isSwipeActive,
+            swipeOffsetProvider = swipeOffsetProvider,
         )
 
         Box(
@@ -439,7 +827,7 @@ fun SharedXStyleNavBar(
                             scaleY = s
                             translationX = (1f - p) * 20.dp.toPx()
                         }
-                        .size(54.dp)
+                        .size(RaNavCircleButtonSize)
                         .background(accentColor, CircleShape)
                         .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
                         .then(
@@ -486,9 +874,9 @@ private fun GlassCircleNavButton(
 ) {
     Box(
         modifier = Modifier
-            .size(54.dp)
+            .size(RaNavCircleButtonSize)
             .background(GlassSurfaceBrush, CircleShape)
-            .border(1.dp, GlassBorderBrush, CircleShape)
+            .border(1.15.dp, GlassBorderBrush, CircleShape)
             .then(
                 if (hitEnabled) {
                     Modifier
@@ -527,6 +915,8 @@ private fun ExpandedGlassCapsuleNav(
     navBgColor: Color,
     progressProvider: () -> Float,
     hitEnabled: Boolean,
+    isSwipeActive: Boolean,
+    swipeOffsetProvider: (() -> Float)?,
 ) {
     val density = LocalDensity.current
     val haptic = LocalHapticFeedback.current
@@ -539,14 +929,47 @@ private fun ExpandedGlassCapsuleNav(
     val pillAnim = remember { Animatable(selectedIndex.toFloat()) }
     val glassScrubAnim = remember { Animatable(0f) }
     var isScrubbingActive by remember { mutableStateOf(false) }
+    var highlightedScrubIdx by remember { mutableIntStateOf(selectedIndex) }
+    val handoff = remember {
+        object {
+            var preferSwipe = false
+            var lastSlot = selectedIndex
+            var lastPos = selectedIndex.toFloat()
+        }
+    }
     var dragPillFloat by remember { mutableFloatStateOf(selectedIndex.toFloat()) }
 
-    LaunchedEffect(selectedIndex) {
-        if (!isScrubbingActive) {
-            val target = selectedIndex.toFloat()
-            if (pillAnim.targetValue != target) {
-                pillAnim.animateTo(target, animationSpec = NavPillSpring)
+    if (isSwipeActive && swipeOffsetProvider != null) {
+        handoff.preferSwipe = true
+        handoff.lastSlot = selectedIndex
+    }
+
+    LaunchedEffect(selectedIndex, isSwipeActive, isScrubbingActive) {
+        if (isScrubbingActive) {
+            handoff.preferSwipe = false
+            return@LaunchedEffect
+        }
+        if (isSwipeActive && swipeOffsetProvider != null) {
+            handoff.preferSwipe = true
+            handoff.lastSlot = selectedIndex
+            return@LaunchedEffect
+        }
+        val target = selectedIndex.toFloat()
+        if (handoff.preferSwipe) {
+            val snapPos = if (selectedIndex == handoff.lastSlot) {
+                swipeOffsetProvider?.invoke() ?: target
+            } else {
+                handoff.lastPos
             }
+            pillAnim.snapTo(snapPos)
+            handoff.preferSwipe = false
+            if (abs(snapPos - target) > 0.002f) {
+                pillAnim.animateTo(target, animationSpec = NavPillSpring)
+            } else if (pillAnim.value != target) {
+                pillAnim.snapTo(target)
+            }
+        } else if (pillAnim.targetValue != target || (!pillAnim.isRunning && abs(pillAnim.value - target) > 0.002f)) {
+            pillAnim.animateTo(target, animationSpec = NavPillSpring)
         }
     }
     var innerWidthPx by remember { mutableIntStateOf(0) }
@@ -554,17 +977,42 @@ private fun ExpandedGlassCapsuleNav(
     val slotWidthPx = innerWidthPx.toFloat() / tabCount
     val slotWidthDp = with(density) { slotWidthPx.toDp() }
     val pillColor = remember(accentColor) { accentColor.copy(alpha = 0.17f) }
+    val capsuleScrubRimBrush = remember {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.24f),
+                Color.White.copy(alpha = 0.04f),
+            ),
+        )
+    }
+    val pillScrubFillBrush = remember(accentColor) {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.24f),
+                accentColor.copy(alpha = 0.22f),
+            ),
+        )
+    }
+    val pillScrubRimBrush = remember(accentColor) {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.52f),
+                accentColor.copy(alpha = 0.55f),
+                Color.White.copy(alpha = 0.12f),
+            ),
+        )
+    }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(62.dp)
+            .height(RaNavCapsuleHeight)
             .graphicsLayer {
                 val p = progressProvider()
                 val s = glassScrubAnim.value
-                transformOrigin = NavCollapseOrigin
-                scaleX = (1f - 0.85f * p) * (1f + 0.015f * s)
-                scaleY = (1f - 0.13f * p) * (1f + 0.025f * s)
+                transformOrigin = if (p > 0.001f) NavCollapseOrigin else TransformOrigin.Center
+                scaleX = (1f - 0.81f * p) * (1f + 0.015f * s)
+                scaleY = (1f - 0.16f * p) * (1f + 0.025f * s)
                 alpha = (1f - p * 1.35f).coerceIn(0f, 1f)
             }
             .background(GlassSurfaceBrush, CircleShape)
@@ -573,18 +1021,15 @@ private fun ExpandedGlassCapsuleNav(
                 if (s > 0.01f) {
                     val corner = size.height / 2f
                     drawRoundRect(
-                        brush = Brush.verticalGradient(
-                            colors = listOf(
-                                Color.White.copy(alpha = 0.24f * s),
-                                Color.White.copy(alpha = 0.04f * s),
-                            ),
-                        ),
+                        brush = capsuleScrubRimBrush,
+                        alpha = s,
                         cornerRadius = CornerRadius(corner, corner),
                         style = Stroke(width = 1.25.dp.toPx()),
                     )
                 }
             }
-            .border(1.dp, GlassBorderBrush, CircleShape)
+            .border(1.15.dp, GlassBorderBrush, CircleShape)
+            .clip(CircleShape)
             .padding(horizontal = 6.dp)
             .onSizeChanged { if (innerWidthPx != it.width) innerWidthPx = it.width },
     ) {
@@ -594,49 +1039,36 @@ private fun ExpandedGlassCapsuleNav(
                     .fillMaxHeight()
                     .graphicsLayer {
                         val s = glassScrubAnim.value
-                        val activePos = if (isScrubbingActive) dragPillFloat else pillAnim.value
+                        val activePos = when {
+                            isScrubbingActive -> dragPillFloat
+                            isSwipeActive && swipeOffsetProvider != null -> swipeOffsetProvider()
+                            handoff.preferSwipe && swipeOffsetProvider != null ->
+                                if (selectedIndex == handoff.lastSlot) swipeOffsetProvider() else handoff.lastPos
+                            else -> pillAnim.value
+                        }
+                        handoff.lastPos = activePos
                         val maxIdx = (tabCount - 1).toFloat()
-                        val clampedPos = activePos.coerceIn(-0.16f, maxIdx + 0.16f)
+                        val clampedPos = activePos.coerceIn(-0.14f, maxIdx + 0.14f)
                         translationX = clampedPos * slotWidthPx
-                        scaleX = 1f + 0.14f * s
-                        scaleY = 1f + 0.18f * s
-                        translationY = (-1.5).dp.toPx() * s
+                        scaleX = 1f + 0.10f * s
+                        scaleY = 1f + 0.12f * s
                     }
                     .padding(horizontal = 4.dp, vertical = 8.dp)
-                    .size(width = (slotWidthDp - 8.dp).coerceAtLeast(0.dp), height = 46.dp)
+                    .size(width = (slotWidthDp - 8.dp).coerceAtLeast(0.dp), height = 58.dp)
                     .drawBehind {
                         val s = glassScrubAnim.value
                         val r = size.height / 2f
                         val corner = CornerRadius(r, r)
-                        if (s <= 0.01f) {
-                            drawRoundRect(color = pillColor, cornerRadius = corner)
-                        } else {
+                        drawRoundRect(color = pillColor, cornerRadius = corner)
+                        if (s > 0.01f) {
                             drawRoundRect(
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(
-                                        accentColor.copy(alpha = 0.17f + 0.14f * s),
-                                        accentColor.copy(alpha = 0.17f + 0.04f * s),
-                                    ),
-                                ),
+                                brush = pillScrubFillBrush,
+                                alpha = s,
                                 cornerRadius = corner,
                             )
                             drawRoundRect(
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color.White.copy(alpha = 0.24f * s),
-                                        Color.Transparent,
-                                    ),
-                                ),
-                                cornerRadius = corner,
-                            )
-                            drawRoundRect(
-                                brush = Brush.verticalGradient(
-                                    colors = listOf(
-                                        Color.White.copy(alpha = 0.52f * s),
-                                        accentColor.copy(alpha = 0.55f * s),
-                                        Color.White.copy(alpha = 0.12f * s),
-                                    ),
-                                ),
+                                brush = pillScrubRimBrush,
+                                alpha = s,
                                 cornerRadius = corner,
                                 style = Stroke(width = 1.2.dp.toPx()),
                             )
@@ -654,8 +1086,8 @@ private fun ExpandedGlassCapsuleNav(
                         val raw = (xPx / slotWidthPx) - 0.5f
                         val maxIdx = (tabCount - 1).toFloat()
                         return when {
-                            raw < 0f -> (raw * 0.25f).coerceAtLeast(-0.16f)
-                            raw > maxIdx -> (maxIdx + (raw - maxIdx) * 0.25f).coerceAtMost(maxIdx + 0.16f)
+                            raw < 0f -> (raw * 0.25f).coerceAtLeast(-0.14f)
+                            raw > maxIdx -> (maxIdx + (raw - maxIdx) * 0.25f).coerceAtMost(maxIdx + 0.14f)
                             else -> raw
                         }
                     }
@@ -668,31 +1100,56 @@ private fun ExpandedGlassCapsuleNav(
                             if (curTabs.isEmpty()) continue
                             var lastX = down.position.x
                             var maxMovement = 0f
+                            var maxHorizontalTravel = 0f
                             var scrubbing = false
                             var released = false
                             var cancelledByVertical = false
                             var lastHoveredIdx = latestSelectedIndex.value.coerceIn(0, curTabs.lastIndex)
+                            var pendingSelectJob: Job? = null
+                            val downSlotIdx = (down.position.x / slotWidthPx).toInt().coerceIn(0, curTabs.lastIndex)
+                            val initialBias = continuousSlot(down.position.x) - downSlotIdx.toFloat()
+
+                            fun scrubSlot(xPx: Float): Float {
+                                maxHorizontalTravel = maxOf(maxHorizontalTravel, abs(xPx - down.position.x))
+                                val raw = continuousSlot(xPx)
+                                val travelRatio = (maxHorizontalTravel / (slotWidthPx * 0.65f)).coerceIn(0f, 1f)
+                                val maxIdx = curTabs.lastIndex.toFloat()
+                                return (raw - initialBias * (1f - travelRatio)).coerceIn(-0.14f, maxIdx + 0.14f)
+                            }
+
+                            fun updateScrubSelection(nextIdx: Int) {
+                                if (nextIdx == lastHoveredIdx) return
+                                lastHoveredIdx = nextIdx
+                                highlightedScrubIdx = nextIdx
+                                haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                pendingSelectJob?.cancel()
+                                pendingSelectJob = coroutineScope.launch {
+                                    delay(45L)
+                                    if (!released) {
+                                        latestOnSelect.value(curTabs[nextIdx].id)
+                                    }
+                                }
+                            }
 
                             fun activateScrub(xPos: Float) {
                                 if (scrubbing) return
                                 scrubbing = true
+                                val cont = scrubSlot(xPos)
+                                val nextIdx = cont.roundToInt().coerceIn(0, curTabs.lastIndex)
+                                highlightedScrubIdx = nextIdx
                                 isScrubbingActive = true
-                                val cont = continuousSlot(xPos)
                                 dragPillFloat = cont
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                                 coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
                                     glassScrubAnim.animateTo(1f, animationSpec = NavGlassSpring)
                                 }
-                                val nextIdx = cont.roundToInt().coerceIn(0, curTabs.lastIndex)
                                 if (nextIdx != lastHoveredIdx) {
-                                    lastHoveredIdx = nextIdx
-                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    latestOnSelect.value(curTabs[nextIdx].id)
+                                    updateScrubSelection(nextIdx)
                                 }
                             }
 
                             val holdJob = coroutineScope.launch {
-                                delay(130L)
+                                delay(150L)
                                 if (!released && !cancelledByVertical && !scrubbing) {
                                     activateScrub(lastX)
                                 }
@@ -707,19 +1164,21 @@ private fun ExpandedGlassCapsuleNav(
                                 if (!change.pressed) {
                                     released = true
                                     holdJob.cancel()
+                                    pendingSelectJob?.cancel()
                                     if (scrubbing) {
                                         change.consume()
-                                        val finalCont = continuousSlot(change.position.x)
+                                        val finalCont = scrubSlot(change.position.x)
                                         val targetIdx = finalCont.roundToInt().coerceIn(0, curTabs.lastIndex)
+                                        highlightedScrubIdx = targetIdx
                                         dragPillFloat = finalCont
                                         latestOnSelect.value(curTabs[targetIdx].id)
                                         coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                            pillAnim.snapTo(dragPillFloat)
+                                            pillAnim.snapTo(finalCont)
                                             isScrubbingActive = false
                                             launch { glassScrubAnim.animateTo(0f, animationSpec = NavGlassSpring) }
                                             pillAnim.animateTo(targetIdx.toFloat(), animationSpec = NavPillSpring)
                                         }
-                                    } else if (!cancelledByVertical && maxMovement < touchSlop) {
+                                    } else if (!cancelledByVertical && maxMovement < touchSlop * 1.25f) {
                                         change.consume()
                                         val tapIdx = (change.position.x / slotWidthPx).toInt().coerceIn(0, curTabs.lastIndex)
                                         latestOnSelect.value(curTabs[tapIdx].id)
@@ -734,7 +1193,7 @@ private fun ExpandedGlassCapsuleNav(
                                 if (dist > maxMovement) maxMovement = dist
 
                                 if (!scrubbing && !cancelledByVertical) {
-                                    if (dx > touchSlop * 0.65f && dx >= dy) {
+                                    if (dx > touchSlop * 0.9f && dx >= dy) {
                                         holdJob.cancel()
                                         activateScrub(lastX)
                                     } else if (dy > touchSlop * 1.25f) {
@@ -744,20 +1203,18 @@ private fun ExpandedGlassCapsuleNav(
                                 }
                                 if (scrubbing) {
                                     change.consume()
-                                    val cont = continuousSlot(lastX)
+                                    val cont = scrubSlot(lastX)
                                     dragPillFloat = cont
                                     val nextIdx = cont.roundToInt().coerceIn(0, curTabs.lastIndex)
-                                    if (nextIdx != lastHoveredIdx) {
-                                        lastHoveredIdx = nextIdx
-                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                        latestOnSelect.value(curTabs[nextIdx].id)
-                                    }
+                                    updateScrubSelection(nextIdx)
                                 }
                             }
                             if (!released) {
                                 holdJob.cancel()
+                                pendingSelectJob?.cancel()
                                 if (scrubbing) {
                                     val fallbackIdx = lastHoveredIdx.coerceIn(0, curTabs.lastIndex)
+                                    latestOnSelect.value(curTabs[fallbackIdx].id)
                                     coroutineScope.launch {
                                         pillAnim.snapTo(dragPillFloat)
                                         isScrubbingActive = false
@@ -772,7 +1229,7 @@ private fun ExpandedGlassCapsuleNav(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             tabs.forEachIndexed { idx, tab ->
-                val active = idx == selectedIndex
+                val active = idx == (if (isScrubbingActive) highlightedScrubIdx else selectedIndex)
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -827,17 +1284,17 @@ private fun NavIconWithDot(
     Box(
         modifier = if (showDot) {
             Modifier
-                .size(28.dp)
+                .size(30.dp)
                 .drawWithContent {
                     drawContent()
-                    val dotRadius = 4.dp.toPx()
-                    val ringStroke = 1.dp.toPx()
+                    val dotRadius = 4.2.dp.toPx()
+                    val ringStroke = 1.1.dp.toPx()
                     val center = Offset(size.width - 2.dp.toPx(), 4.dp.toPx())
                     drawCircle(color = navBgColor, radius = dotRadius + ringStroke, center = center)
                     drawCircle(color = liveDotColor, radius = dotRadius, center = center)
                 }
         } else {
-            Modifier.size(24.dp)
+            Modifier.size(26.dp)
         },
         contentAlignment = Alignment.Center,
     ) {
@@ -845,7 +1302,7 @@ private fun NavIconWithDot(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = tint,
-            modifier = Modifier.size(24.dp),
+            modifier = Modifier.size(26.dp),
         )
     }
 }

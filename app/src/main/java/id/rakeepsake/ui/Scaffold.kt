@@ -63,14 +63,19 @@ import androidx.compose.ui.zIndex
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.monitor.LiveStateHolder
 import id.rakeepsake.net.AppUpdater
+import id.rakeepsake.shared.ui.AndroidTabVisualOrder
 import id.rakeepsake.shared.ui.LocalRaNavScrollState
 import id.rakeepsake.shared.ui.RaNavPrimaryAction
 import id.rakeepsake.shared.ui.RaNavScrollState
+import id.rakeepsake.shared.ui.RaTabSwipeState
 import id.rakeepsake.shared.ui.SharedXStyleNavBar
 import id.rakeepsake.shared.ui.defaultRaNavTabs
+import id.rakeepsake.shared.ui.raTabHorizontalSwipe
 import id.rakeepsake.shared.ui.rememberRaNavBarBottomPadding
 import id.rakeepsake.shared.ui.rememberRaNavScrollState
+import id.rakeepsake.shared.ui.rememberRaTabSwipeState
 import id.rakeepsake.util.Storage
+import kotlin.math.abs
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -113,12 +118,20 @@ fun RaScaffold(
     accountsActiveFlow.value = (tab == 3 && !viewerOpen)
     settingsActiveFlow.value = (tab == 4 && !viewerOpen)
 
-    val onNavigateToAccounts = remember {
-        { tab = 3 }
+    val swipeState = rememberRaTabSwipeState(
+        tabOrder = AndroidTabVisualOrder,
+        initialTabId = tab,
+    )
+    val onNavigateToAccounts = remember(swipeState) {
+        {
+            swipeState.snapToTabImmediate(3)
+            tab = 3
+        }
     }
-    val onSelectTab: (Int) -> Unit = remember {
+    val onSelectTab: (Int) -> Unit = remember(swipeState) {
         { next ->
             if (tab != next) {
+                swipeState.snapToTabImmediate(next)
                 tab = next
             }
         }
@@ -140,6 +153,7 @@ fun RaScaffold(
     LaunchedEffect(tab) {
         focusManager.clearFocus(force = true)
         navScrollState.expand()
+        swipeState.syncExternalTab(tab)
     }
     val bottomNavPadding = rememberRaNavBarBottomPadding()
     val accountsAddTriggerState = remember { mutableIntStateOf(0) }
@@ -162,14 +176,29 @@ fun RaScaffold(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
+                        .raTabHorizontalSwipe(
+                            state = swipeState,
+                            enabled = !viewerOpen,
+                            onPreviewSlot = { previewTabId ->
+                                if (!openedTabs[previewTabId]) {
+                                    openedTabs[previewTabId] = true
+                                }
+                            },
+                            onCommitTab = onSelectTab,
+                        )
                         .nestedScroll(navScrollState.nestedScrollConnection),
                 ) {
                     for (tabIndex in 0..4) {
                         if (!openedTabs[tabIndex]) continue
                         key(tabIndex) {
+                            val slotIndex = remember(tabIndex) {
+                                swipeState.slotForTabId(tabIndex)
+                            }
                             RetainedTabSlot(
                                 tabIndex = tabIndex,
+                                slotIndex = slotIndex,
                                 currentTabState = currentTabState,
+                                swipeState = swipeState,
                             ) {
                                 when (tabIndex) {
                                     0 -> PostScreen(
@@ -251,6 +280,7 @@ fun RaScaffold(
                 RaNavBarContainer(
                     current = tab,
                     navScrollState = navScrollState,
+                    swipeState = swipeState,
                     onSelect = onSelectTab,
                     onAddAccount = { accountsAddTriggerState.intValue++ },
                 )
@@ -273,7 +303,9 @@ fun RaScaffold(
 @Composable
 private fun RetainedTabSlot(
     tabIndex: Int,
+    slotIndex: Int,
     currentTabState: State<Int>,
+    swipeState: RaTabSwipeState,
     content: @Composable () -> Unit,
 ) {
     Box(
@@ -287,7 +319,10 @@ private fun RetainedTabSlot(
                 }
             }
             .graphicsLayer {
-                alpha = if (currentTabState.value == tabIndex) 1f else 0f
+                val rel = swipeState.relativeOffsetForSlot(slotIndex)
+                val visible = abs(rel) < 0.999f
+                alpha = if (visible) 1f else 0f
+                translationX = if (visible) rel * size.width else 0f
             }
             .focusProperties {
                 canFocus = currentTabState.value == tabIndex
@@ -388,6 +423,7 @@ private fun countLiveActive(): Int {
 private fun RaNavBarContainer(
     current: Int,
     navScrollState: RaNavScrollState,
+    swipeState: RaTabSwipeState,
     onSelect: (Int) -> Unit,
     onAddAccount: () -> Unit,
 ) {
@@ -413,6 +449,8 @@ private fun RaNavBarContainer(
         isCollapsed = navScrollState.isCollapsed,
         onExpand = { navScrollState.expand() },
         primaryAction = if (current == 3) addAccountAction else null,
+        isSwipeActive = swipeState.isTransitioning,
+        swipeOffsetProvider = { swipeState.currentPageOffset },
     )
 }
 
@@ -426,6 +464,8 @@ fun RaNavBar(
     isCollapsed: Boolean = false,
     onExpand: () -> Unit = {},
     primaryAction: RaNavPrimaryAction? = null,
+    isSwipeActive: Boolean = false,
+    swipeOffsetProvider: (() -> Float)? = null,
 ) {
     val tabs = remember(liveBadge > 0) {
         defaultRaNavTabs(
@@ -448,5 +488,7 @@ fun RaNavBar(
         onAccentColor = Ra.colors.onSun,
         liveDotColor = Ra.colors.live,
         navBgColor = Ra.colors.navBg,
+        isSwipeActive = isSwipeActive,
+        swipeOffsetProvider = swipeOffsetProvider,
     )
 }

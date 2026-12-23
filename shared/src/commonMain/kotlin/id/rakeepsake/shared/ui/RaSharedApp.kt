@@ -43,6 +43,7 @@ import androidx.compose.ui.unit.dp
 import id.rakeepsake.shared.SharedAppController
 import id.rakeepsake.shared.SharedUpdateState
 import id.rakeepsake.shared.net.SharedPlatformApi
+import kotlin.math.abs
 
 @Composable
 fun RaSharedApp(controller: SharedAppController) {
@@ -66,10 +67,23 @@ fun RaSharedApp(controller: SharedAppController) {
             openedTabs[tabIdx] = true
         }
         val navScrollState = rememberRaNavScrollState()
+        val swipeState = rememberRaTabSwipeState(
+            tabOrder = SharedTabVisualOrder,
+            initialTabId = tabIdx,
+        )
+        val selectTabImmediate: (Int) -> Unit = remember(swipeState) {
+            { next ->
+                if (tabIdx != next) {
+                    swipeState.snapToTabImmediate(next)
+                    tabIdx = next
+                }
+            }
+        }
         val bottomNavPadding = rememberRaNavBarBottomPadding()
         LaunchedEffect(tabIdx) {
             focusManager.clearFocus(force = true)
             navScrollState.expand()
+            swipeState.syncExternalTab(tabIdx)
         }
 
         LaunchedEffect(banner) {
@@ -96,6 +110,16 @@ fun RaSharedApp(controller: SharedAppController) {
                     modifier = Modifier
                         .fillMaxSize()
                         .statusBarsPadding()
+                        .raTabHorizontalSwipe(
+                            state = swipeState,
+                            enabled = updateState !is SharedUpdateState.Available,
+                            onPreviewSlot = { previewTabId ->
+                                if (!openedTabs[previewTabId]) {
+                                    openedTabs[previewTabId] = true
+                                }
+                            },
+                            onCommitTab = { tabIdx = it },
+                        )
                         .nestedScroll(navScrollState.nestedScrollConnection),
                 ) {
                     for (i in 0..4) {
@@ -104,6 +128,7 @@ fun RaSharedApp(controller: SharedAppController) {
                             RetainedSharedTabSlot(
                                 tabIndex = i,
                                 currentTabState = currentTabState,
+                                swipeState = swipeState,
                             ) {
                                 when (i) {
                                     0 -> SharedLiveTab(controller, onGoAccounts = { tabIdx = 3 }, bottomNavPadding = bottomNavPadding)
@@ -137,7 +162,8 @@ fun RaSharedApp(controller: SharedAppController) {
                     controller = controller,
                     tabIdx = tabIdx,
                     navScrollState = navScrollState,
-                    onSelectTab = { tabIdx = it },
+                    swipeState = swipeState,
+                    onSelectTab = selectTabImmediate,
                     onAddAccount = { accountsAddTrigger++ },
                 )
             }
@@ -190,6 +216,7 @@ fun RaSharedApp(controller: SharedAppController) {
 private fun RetainedSharedTabSlot(
     tabIndex: Int,
     currentTabState: State<Int>,
+    swipeState: RaTabSwipeState,
     content: @Composable () -> Unit,
 ) {
     Box(
@@ -203,7 +230,10 @@ private fun RetainedSharedTabSlot(
                 }
             }
             .graphicsLayer {
-                alpha = if (currentTabState.value == tabIndex) 1f else 0f
+                val rel = swipeState.relativeOffsetForSlot(tabIndex)
+                val visible = abs(rel) < 0.999f
+                alpha = if (visible) 1f else 0f
+                translationX = if (visible) rel * size.width else 0f
             }
             .focusProperties {
                 canFocus = currentTabState.value == tabIndex
@@ -228,6 +258,7 @@ private fun SharedNavBarOverlay(
     controller: SharedAppController,
     tabIdx: Int,
     navScrollState: RaNavScrollState,
+    swipeState: RaTabSwipeState,
     onSelectTab: (Int) -> Unit,
     onAddAccount: () -> Unit,
 ) {
@@ -260,5 +291,7 @@ private fun SharedNavBarOverlay(
         isCollapsed = navScrollState.isCollapsed,
         onExpand = { navScrollState.expand() },
         primaryAction = if (tabIdx == 3) addAccountAction else null,
+        isSwipeActive = swipeState.isTransitioning,
+        swipeOffsetProvider = { swipeState.currentPageOffset },
     )
 }

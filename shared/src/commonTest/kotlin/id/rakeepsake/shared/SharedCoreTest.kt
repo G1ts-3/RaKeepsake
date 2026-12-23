@@ -15,7 +15,10 @@ import id.rakeepsake.shared.net.SharedPlatformApi
 import id.rakeepsake.shared.net.SharedTiktokResolver
 import id.rakeepsake.shared.net.SharedTwitterResolver
 import id.rakeepsake.shared.net.VerifyOutcome
+import id.rakeepsake.shared.ui.AndroidTabVisualOrder
 import id.rakeepsake.shared.ui.RaNavScrollState
+import id.rakeepsake.shared.ui.RaTabSwipeState
+import id.rakeepsake.shared.ui.SharedTabVisualOrder
 import id.rakeepsake.shared.ui.defaultRaNavTabs
 import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.util.HumanizerCore
@@ -263,6 +266,88 @@ class SharedCoreTest {
             assertEquals(24f, tab.inactiveIcon.viewportHeight)
             assertEquals(tab.activeIcon.name, tab.inactiveIcon.name)
         }
+    }
+
+    @Test
+    fun tabSwipeState_mapsVisualOrderAndResolvesDragAndFlingCleanly() {
+        val androidSwipe = RaTabSwipeState(tabOrder = AndroidTabVisualOrder, initialTabId = 0)
+        // Di Android: ID 0 (Postingan) berada di slot visual indeks 1 (antara Live=2 dan Pustaka=1)
+        assertEquals(1, androidSwipe.slotForTabId(0))
+        assertEquals(0, androidSwipe.slotForTabId(2))
+        assertEquals(2, androidSwipe.tabIdForSlot(0))
+        assertEquals(1, androidSwipe.tabIdForSlot(2))
+        assertEquals(1f, androidSwipe.currentPageOffset)
+
+        val sharedSwipe = RaTabSwipeState(tabOrder = SharedTabVisualOrder, initialTabId = 0)
+        assertEquals(0, sharedSwipe.slotForTabId(0))
+        assertEquals(null, sharedSwipe.adjacentPreviewSlot(anchorSlot = 0, offset = -0.05f))
+        assertEquals(1, sharedSwipe.adjacentPreviewSlot(anchorSlot = 0, offset = 0.04f))
+        assertEquals(1, sharedSwipe.adjacentPreviewSlot(anchorSlot = 2, offset = 1.92f))
+
+        // Tarik jari ke kiri (totalDx < 0) menggeser offset naik ke tab berikutnya
+        val dragForward = RaTabSwipeState.computeDragPageOffset(
+            anchorSlot = 1,
+            startOffset = 1f,
+            totalDxPx = -400f,
+            containerWidthPx = 1000f,
+            maxSlotIndex = 4,
+        )
+        assertEquals(1.4f, dragForward)
+
+        // Di tepi kiri slot 0, tarik ke kanan memberi efek karet ringan maksimal -0.10f
+        val edgeResistance = RaTabSwipeState.computeDragPageOffset(
+            anchorSlot = 0,
+            startOffset = 0f,
+            totalDxPx = 800f,
+            containerWidthPx = 1000f,
+            maxSlotIndex = 4,
+        )
+        assertEquals(-0.10f, edgeResistance)
+
+        // Drag lambat melewati ambang 0.30f berpindah ke slot tetangga
+        assertEquals(
+            2,
+            RaTabSwipeState.computeSnapTargetSlot(
+                currentOffset = 1.35f,
+                startSlot = 1,
+                velocityXPxPerSec = 0f,
+                flingVelocityThresholdPx = 900f,
+                maxSlotIndex = 4,
+            ),
+        )
+        // Drag kecil di bawah ambang kembali ke slot awal
+        assertEquals(
+            1,
+            RaTabSwipeState.computeSnapTargetSlot(
+                currentOffset = 1.18f,
+                startSlot = 1,
+                velocityXPxPerSec = -100f,
+                flingVelocityThresholdPx = 900f,
+                maxSlotIndex = 4,
+            ),
+        )
+        // Sentakan cepat ke kiri meski jarak pendek langsung pindah ke slot berikutnya
+        assertEquals(
+            2,
+            RaTabSwipeState.computeSnapTargetSlot(
+                currentOffset = 1.08f,
+                startSlot = 1,
+                velocityXPxPerSec = -1400f,
+                flingVelocityThresholdPx = 900f,
+                maxSlotIndex = 4,
+            ),
+        )
+        // Sentakan cepat ke kanan kembali ke slot sebelumnya
+        assertEquals(
+            0,
+            RaTabSwipeState.computeSnapTargetSlot(
+                currentOffset = 0.92f,
+                startSlot = 1,
+                velocityXPxPerSec = 1350f,
+                flingVelocityThresholdPx = 900f,
+                maxSlotIndex = 4,
+            ),
+        )
     }
 
     @Test
