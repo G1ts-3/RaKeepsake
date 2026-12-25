@@ -631,7 +631,7 @@ fun PostScreen(
                                         color = Ra.colors.danger,
                                     )
                                     Text(
-                                        text = "Ketuk untuk mengantrekan ulang semuanya",
+                                        text = "Mencoba ulang otomatis tiap 30 dtk · ketuk untuk langsung",
                                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 11.sp),
                                         color = Ra.colors.textSecondary,
                                         maxLines = 1,

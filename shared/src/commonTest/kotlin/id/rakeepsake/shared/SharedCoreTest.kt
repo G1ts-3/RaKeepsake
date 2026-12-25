@@ -806,4 +806,46 @@ class SharedCoreTest {
             id.rakeepsake.shared.net.SharedDirectVideoResolver.isDnsOrCertBlockedError("HTTP 404"),
         )
     }
+
+    @Test
+    fun formatChangelogStripsInstallBoilerplateAndFormatsBullets() {
+        val rawWithBoilerplate = """
+            ## RaKeepsake (Android + iPhone / iOS)
+
+            ### Ditambahkan
+            - Auto-retry otomatis setiap **30 detik**
+            - Layanan unduhan latar depan (`DATA_SYNC`)
+
+            ### Diubah & Diperbaiki
+            * Menstabilkan unduhan saat berpindah jaringan
+
+            ### Cara Pasang di Android
+            - Unduh berkas *.apk, lalu pasang langsung di perangkat Android.
+            > **Catatan Google Drive:** OAuth Android hanya berfungsi bila SHA-1 terdaftar.
+
+            ### Cara Pasang di iPhone / iPad (Tanpa Akun Developer Berbayar)
+            1. Jika berkas `*-ios-unsigned.ipa` tersedia di Assets, unduh berkas tersebut.
+
+            **Full Changelog**: https://github.com/G1ts-3/RaKeepsake/compare/v0.3.11...v0.3.12
+        """.trimIndent()
+
+        val formatted = AppReleaseParser.formatChangelog(rawWithBoilerplate, "0.3.12")
+        assertTrue(formatted.contains("Ditambahkan:"))
+        assertTrue(formatted.contains("• Auto-retry otomatis setiap 30 detik"))
+        assertTrue(formatted.contains("• Layanan unduhan latar depan (DATA_SYNC)"))
+        assertTrue(formatted.contains("Diubah & Diperbaiki:"))
+        assertTrue(formatted.contains("• Menstabilkan unduhan saat berpindah jaringan"))
+        assertFalse(formatted.contains("Cara Pasang"))
+        assertFalse(formatted.contains("Sideloadly"))
+        assertFalse(formatted.contains("Full Changelog"))
+        assertFalse(formatted.contains("Catatan Google Drive"))
+
+        val installOnlyBody = """
+            ## RaKeepsake (Android + iPhone / iOS)
+            ### Cara Pasang di Android
+            - Unduh APK.
+            **Full Changelog**: https://github.com/G1ts-3/RaKeepsake/compare/v0.3.10...v0.3.11
+        """.trimIndent()
+        assertEquals("Pembaruan versi 0.3.11 tersedia.", AppReleaseParser.formatChangelog(installOnlyBody, "0.3.11"))
+    }
 }

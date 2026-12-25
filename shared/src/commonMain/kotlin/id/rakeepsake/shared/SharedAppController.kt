@@ -30,10 +30,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -123,8 +128,14 @@ class SharedAppController(
 
     private var monitorLoopJob: Job? = null
     private var postWatchLoopJob: Job? = null
+    private var retryFailedObserverJob: Job? = null
+    private var autoRetryPassJob: Job? = null
     private var bulkArchiveJob: Job? = null
     private var bulkArchiveCancelRequested = false
+    private val autoRetryMutex = Mutex()
+    private val autoRetryAttempts = mutableMapOf<Long, Int>()
+    private val autoRetryIntervalMs = 30_000L
+    private val maxAutoRetryAttemptsPerPost = 15
 
     init {
         refreshLibrary()
@@ -258,6 +269,7 @@ class SharedAppController(
     }
 
     private fun startLoopsIfNeeded() {
+        ensureAutoRetryObserverStarted()
         if (monitorLoopJob?.isActive != true) {
             monitorLoopJob = scope.launch {
                 while (_monitorRunning.value) {
@@ -276,6 +288,117 @@ class SharedAppController(
                 }
             }
         }
+    }
+
+    private fun ensureAutoRetryObserverStarted() {
+        if (retryFailedObserverJob?.isActive == true) return
+        retryFailedObserverJob = scope.launch {
+            _posts
+                .map { list ->
+                    list.any {
+                        it.status == "FAILED" &&
+                            it.sourceUrl.isNotBlank() &&
+                            !isPermanentSharedFailure(it.error)
+                    }
+                }
+                .distinctUntilChanged()
+                .collectLatest { hasRetryableFailures ->
+                    if (!hasRetryableFailures) {
+                        pruneResolvedAutoRetryAttempts(_posts.value)
+                        return@collectLatest
+                    }
+                    while (currentCoroutineContext().isActive) {
+                        delay(autoRetryIntervalMs)
+                        val scheduled = runAutoRetryFailedPassIfNeeded()
+                        if (!scheduled) break
+                    }
+                }
+        }
+    }
+
+    private suspend fun pruneResolvedAutoRetryAttempts(posts: List<SharedPost>) {
+        val byId = posts.associateBy { it.id }
+        autoRetryMutex.withLock {
+            val iter = autoRetryAttempts.keys.iterator()
+            while (iter.hasNext()) {
+                val id = iter.next()
+                val status = byId[id]?.status
+                if (status == null || status == "DONE") {
+                    iter.remove()
+                }
+            }
+        }
+    }
+
+    private suspend fun runAutoRetryFailedPassIfNeeded(): Boolean {
+        if (autoRetryPassJob?.isActive == true) return true
+        val snapshot = _posts.value
+        pruneResolvedAutoRetryAttempts(snapshot)
+        val candidates = snapshot.filter {
+            it.status == "FAILED" &&
+                it.sourceUrl.isNotBlank() &&
+                !isPermanentSharedFailure(it.error)
+        }
+        if (candidates.isEmpty()) return false
+
+        val eligible = autoRetryMutex.withLock {
+            candidates.filter { post ->
+                (autoRetryAttempts[post.id] ?: 0) < maxAutoRetryAttemptsPerPost
+            }.also { list ->
+                list.forEach { post ->
+                    autoRetryAttempts[post.id] = (autoRetryAttempts[post.id] ?: 0) + 1
+                }
+            }
+        }
+        if (eligible.isEmpty()) return false
+
+        val targetIds = eligible.map { it.id }.toSet()
+        autoRetryPassJob = scope.launch {
+            stateMutex.withLock {
+                val updated = _posts.value.map { post ->
+                    if (post.id in targetIds && post.status == "FAILED") {
+                        post.copy(status = "QUEUED", error = null)
+                    } else {
+                        post
+                    }
+                }
+                _posts.value = updated
+                bridge.savePosts(updated)
+            }
+            eligible.chunked(2).forEach { batch ->
+                coroutineScope {
+                    batch.map { post ->
+                        async {
+                            runCatching {
+                                downloadSingleUrl(post.sourceUrl, existingPostId = post.id, isManual = true)
+                            }
+                        }
+                    }.awaitAll()
+                }
+            }
+            pruneResolvedAutoRetryAttempts(_posts.value)
+        }
+        return true
+    }
+
+    private fun isPermanentSharedFailure(error: String?): Boolean {
+        val lower = error?.trim()?.lowercase().orEmpty()
+        if (lower.isEmpty()) return false
+        return lower.contains("404") ||
+            lower.contains("not found") ||
+            lower.contains("tidak ditemukan") ||
+            lower.contains("dihapus") ||
+            lower.contains("deleted") ||
+            lower.contains("tidak tersedia") ||
+            lower.contains("unavailable") ||
+            lower.contains("privat") ||
+            lower.contains("protected") ||
+            lower.contains("suspended") ||
+            lower.contains("ditangguhkan") ||
+            lower.contains("invalid url") ||
+            lower.contains("tautan tidak valid") ||
+            lower.contains("tidak didukung") ||
+            lower.contains("unsupported")
     }
 
     // ---------- Accounts CRUD ----------
@@ -447,7 +570,9 @@ class SharedAppController(
 
     fun retryPost(post: SharedPost) {
         if (post.sourceUrl.isBlank()) return
+        ensureAutoRetryObserverStarted()
         scope.launch {
+            autoRetryMutex.withLock { autoRetryAttempts.remove(post.id) }
             updatePost(post.copy(status = "QUEUED", error = null))
             downloadSingleUrl(post.sourceUrl, existingPostId = post.id, isManual = true)
         }
@@ -459,8 +584,10 @@ class SharedAppController(
             showBanner("Tidak ada unduhan gagal bertautan valid untuk dicoba lagi.")
             return
         }
+        ensureAutoRetryObserverStarted()
         val targetIds = targets.map { it.id }.toSet()
         scope.launch {
+            autoRetryMutex.withLock { targetIds.forEach { autoRetryAttempts.remove(it) } }
             stateMutex.withLock {
                 val updated = _posts.value.map { post ->
                     if (post.id in targetIds) post.copy(status = "QUEUED", error = null) else post

@@ -89,6 +89,7 @@ class LiveMonitorService : LifecycleService() {
         acquireWake()
         recoveryJob = lifecycleScope.launch(Dispatchers.IO) { recoverUnfinishedRecordings() }
         lifecycleScope.launch(Dispatchers.Default) { loop() }
+        lifecycleScope.launch(Dispatchers.IO) { retryFailedDownloadsLoop() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -200,6 +201,19 @@ class LiveMonitorService : LifecycleService() {
 
     // ---------- loop utama ----------
 
+    private suspend fun retryFailedDownloadsLoop() {
+        val container = (application as RaApp).container
+        while (true) {
+            delay(id.rakeepsake.work.FailedDownloadRetryCoordinator.AUTO_RETRY_INTERVAL_MS)
+            if (container.failedPostsCountFlow.value > 0) {
+                runCatching {
+                    id.rakeepsake.work.FailedDownloadRetryCoordinator
+                        .runRetryPassIfEligible(this@LiveMonitorService, container)
+                }
+            }
+        }
+    }
+
     private suspend fun loop() {
         val container = (application as RaApp).container
         while (true) {
@@ -256,7 +270,7 @@ class LiveMonitorService : LifecycleService() {
             }
 
             // Pantau postingan & story baru dari akun yang dipantau (tiap ~1 menit di latar belakang secara asinkron tanpa memblokir pemantau live)
-            if (now - lastPostCheckAt >= 60_000L) {
+            if (now - lastPostCheckAt >= 60_000L && id.rakeepsake.work.Network.isOnline(this@LiveMonitorService)) {
                 lastPostCheckAt = now
                 lifecycleScope.launch(Dispatchers.IO) {
                     try {

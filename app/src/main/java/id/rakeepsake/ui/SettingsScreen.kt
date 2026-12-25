@@ -412,7 +412,7 @@ fun SettingsScreen(
                                 } else "${formatBytes(st.downloadedBytes)} diunduh..."
                             }
                             is AppUpdater.UpdateState.ReadyToInstall -> "Ketuk Pasang untuk memperbarui aplikasi sekarang"
-                            else -> "Ketuk untuk melihat catatan rilis & memperbarui"
+                            else -> "Ketuk untuk melihat daftar perubahan & perbarui"
                         }
                         Text(sub, style = MaterialTheme.typography.bodySmall, color = Ra.colors.textSecondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
@@ -1583,20 +1583,11 @@ private fun UpdateInfoDetails(info: AppUpdater.ReleaseInfo) {
                 )
             }
         }
-        Surface(
-            color = Ra.colors.surface,
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth().heightIn(max = 180.dp),
-        ) {
-            Column(Modifier.padding(12.dp).verticalScroll(rememberScrollState())) {
-                Text("Catatan Rilis:", style = MaterialTheme.typography.labelMedium, color = Ra.colors.sun)
-                Spacer(Modifier.height(4.dp))
-                Text(
-                    info.changelog,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Ra.colors.textSecondary,
-                )
-            }
-        }
+        id.rakeepsake.shared.ui.SharedUpdateChangelogBox(
+            versionName = info.versionName,
+            changelog = info.changelog,
+            containerColor = Ra.colors.surface,
+            maxHeight = 260.dp,
+        )
     }
 }

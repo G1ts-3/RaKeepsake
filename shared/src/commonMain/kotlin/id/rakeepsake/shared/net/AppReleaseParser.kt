@@ -218,17 +218,21 @@ object AppReleaseParser {
         val parsedTag = parseTagVersionAndCode(tagName)
         val rawBodyHtml = Regex("""data-test-selector="body-content"[^>]*>([\s\S]*?)</div>""")
             .find(raw.body)?.groupValues?.getOrNull(1).orEmpty()
-        val parsedChangelog = XmlParser.decodeXmlEntities(rawBodyHtml.replace(Regex("<[^>]+>"), " "))
-            .replace(Regex("\\s+"), " ").trim()
+            .replace(Regex("""(?i)<br\s*/?>|</p>|</li>|</h[1-6]>"""), "\n")
+            .replace(Regex("""(?i)<li[^>]*>"""), "- ")
+        val decodedHtmlText = XmlParser.decodeXmlEntities(rawBodyHtml.replace(Regex("<[^>]+>"), " "))
+            .lines()
+            .joinToString("\n") { it.replace(Regex("\\s+"), " ").trim() }
         val bodyCode = Regex("""versionCode\s*[:=]\s*(\d+)""", RegexOption.IGNORE_CASE)
-            .find(parsedChangelog)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            .find(decodedHtmlText)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        val parsedChangelog = formatChangelog(decodedHtmlText, parsedTag.first)
 
         return ReleaseFetchOutcome.Found(
             ReleaseInfo(
                 versionName = parsedTag.first,
                 versionCode = parsedTag.second ?: bodyCode,
                 tagName = tagName,
-                changelog = parsedChangelog.ifBlank { "Pembaruan versi ${parsedTag.first} tersedia di GitHub Releases." },
+                changelog = parsedChangelog,
                 apkUrl = assetUrl,
                 apkFileName = fileName,
                 sizeBytes = 0L,
@@ -275,7 +279,7 @@ object AppReleaseParser {
                 versionName = parsedVer,
                 versionCode = tagCode ?: bodyCode,
                 tagName = tagName,
-                changelog = bodyText.ifBlank { "Pembaruan versi $parsedVer tersedia." },
+                changelog = formatChangelog(bodyText, parsedVer),
                 apkUrl = chosen.second,
                 apkFileName = chosen.first,
                 sizeBytes = chosen.third,
@@ -283,6 +287,93 @@ object AppReleaseParser {
             ),
         )
     }
+
+    fun formatChangelog(rawBody: String, versionName: String = ""): String {
+        val normalized = rawBody.replace("\r\n", "\n").replace('\r', '\n').trim()
+        val fallback = if (versionName.isNotBlank()) "Pembaruan versi $versionName tersedia." else "Pembaruan aplikasi tersedia."
+        if (normalized.isBlank()) return fallback
+
+        val outLines = mutableListOf<String>()
+        var skippingBoilerplateSection = false
+
+        for (rawLine in normalized.lines()) {
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty()) {
+                if (!skippingBoilerplateSection && outLines.isNotEmpty() && outLines.last().isNotEmpty()) {
+                    outLines.add("")
+                }
+                continue
+            }
+
+            val lower = trimmed.lowercase()
+            val headingMatch = Regex("""^#{1,6}\s*(.+)$""").matchEntire(trimmed)
+            if (headingMatch != null) {
+                val headingClean = cleanMarkdownInline(headingMatch.groupValues[1]).removeSuffix(":").trim()
+                val headingLower = headingClean.lowercase()
+                if (isInstallBoilerplateHeading(headingLower)) {
+                    skippingBoilerplateSection = true
+                    continue
+                }
+                skippingBoilerplateSection = false
+                if (isRedundantTopReleaseHeading(headingLower)) {
+                    continue
+                }
+                if (outLines.isNotEmpty() && outLines.last().isNotEmpty()) {
+                    outLines.add("")
+                }
+                outLines.add("$headingClean:")
+                continue
+            }
+
+            if (skippingBoilerplateSection) continue
+            if (isBoilerplateFooterOrDivider(lower)) continue
+
+            val bulletMatch = Regex("""^(?:[-*+]|\d+[.)])\s+(.+)$""").matchEntire(trimmed)
+            if (bulletMatch != null) {
+                val itemText = cleanMarkdownInline(bulletMatch.groupValues[1])
+                if (itemText.isNotBlank()) outLines.add("• $itemText")
+                continue
+            }
+
+            val cleanLine = cleanMarkdownInline(trimmed)
+            if (cleanLine.isNotBlank()) outLines.add(cleanLine)
+        }
+
+        while (outLines.isNotEmpty() && outLines.first().isEmpty()) outLines.removeAt(0)
+        while (outLines.isNotEmpty() && outLines.last().isEmpty()) outLines.removeAt(outLines.lastIndex)
+
+        val joined = outLines.joinToString("\n").trim()
+        return joined.ifBlank { fallback }
+    }
+
+    private fun isInstallBoilerplateHeading(lower: String): Boolean =
+        lower.startsWith("cara pasang") ||
+            lower.startsWith("cara install") ||
+            lower.startsWith("panduan instal") ||
+            lower.startsWith("catatan google drive") ||
+            lower == "how to install"
+
+    private fun isRedundantTopReleaseHeading(lower: String): Boolean =
+        lower.startsWith("rakeepsake ") ||
+            lower == "rakeepsake" ||
+            Regex("""^(?:pembaruan|rilis|release|version|versi)\s+v?\d+(?:\.\d+)*$""").matches(lower)
+
+    private fun isBoilerplateFooterOrDivider(lower: String): Boolean =
+        lower.startsWith("**full changelog**") ||
+            lower.startsWith("full changelog:") ||
+            lower.startsWith("signed release keystore:") ||
+            lower.startsWith("> **catatan google drive") ||
+            lower == "---" ||
+            lower == "***"
+
+    private fun cleanMarkdownInline(text: String): String = text
+        .replace(Regex("""\[([^\]]+)\]\([^)]+\)"""), "$1")
+        .replace("**", "")
+        .replace("__", "")
+        .replace("`", "")
+        .removePrefix(">")
+        .replace(Regex("[ \\t]{2,}"), " ")
+        .trim()
 
     suspend fun fetchJsonManifest(url: String, assetExtension: String = ".apk"): ReleaseFetchOutcome {
         val body = KtorHttp.getText(url, headers = mapOf("Cache-Control" to "no-cache"))
@@ -317,7 +408,7 @@ object AppReleaseParser {
                 versionName = cleanVer.ifBlank { "baru" },
                 versionCode = verCode ?: tagCode,
                 tagName = rawVer.ifBlank { cleanVer },
-                changelog = changelog,
+                changelog = formatChangelog(changelog, cleanVer.ifBlank { "baru" }),
                 apkUrl = assetUrl,
                 apkFileName = fileName,
                 sizeBytes = size,

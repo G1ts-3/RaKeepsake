@@ -1,10 +1,17 @@
 package id.rakeepsake.work
 
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
 import android.net.Uri
+import android.os.Build
 import androidx.compose.runtime.Immutable
+import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
+import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import id.rakeepsake.MainActivity
 import id.rakeepsake.RaApp
 import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.data.Platform
@@ -203,6 +210,12 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             )
         }
 
+        if (!Network.isOnline(applicationContext)) {
+            db.posts().setStatus(postId, "QUEUED")
+            DownloadProgressHolder.finish(postId)
+            return@withContext Result.retry()
+        }
+
         val wifiOnly = settings.wifiOnly.first()
         if (wifiOnly && !Network.isUnmetered(applicationContext)) {
             db.posts().setStatus(postId, "QUEUED")
@@ -219,6 +232,11 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             )
             DownloadProgressHolder.finish(postId)
             return@withContext Result.failure()
+        }
+
+        // Angkat worker menjadi foreground service dataSync agar unduhan tidak diputus/ditahan saat user di luar app.
+        runCatching {
+            setForeground(createForegroundInfo(postId, author))
         }
 
         db.posts().setStatus(postId, "DOWNLOADING")
@@ -244,6 +262,11 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 }
                 val errMsg = if (e.watermarkOnly) "Hanya versi ber-watermark tersedia. Belum disimpan (kebijakan tanpa watermark)."
                 else e.message ?: e.javaClass.simpleName
+                if (runAttemptCount < MAX_TRANSIENT_WORK_RETRIES && isTransientDownloadFailure(e, errMsg)) {
+                    db.posts().setStatus(postId, "QUEUED")
+                    DownloadProgressHolder.finish(postId)
+                    return@withContext Result.retry()
+                }
                 db.posts().updateResult(postId, "FAILED", errMsg, "", System.currentTimeMillis())
                 DownloadProgressHolder.finish(postId)
                 Notifier.downloadFailed(applicationContext, author, e.message ?: "resolve gagal")
@@ -252,7 +275,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 if (e is kotlinx.coroutines.CancellationException) throw e
                 val errMsg = e.message ?: e.javaClass.simpleName
                 android.util.Log.w(LOG_TAG, "resolve error non-ResolveException utk $postId: $errMsg")
-                if (runAttemptCount < 1 && (e is java.io.IOException || errMsg.contains("timeout", true))) {
+                if (runAttemptCount < MAX_TRANSIENT_WORK_RETRIES && isTransientDownloadFailure(e, errMsg)) {
                     db.posts().setStatus(postId, "QUEUED")
                     DownloadProgressHolder.finish(postId)
                     return@withContext Result.retry()
@@ -441,7 +464,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             }
             val msg = e.message ?: e.javaClass.simpleName
             android.util.Log.w(LOG_TAG, "unduhan gagal utk $postId: $msg")
-            if (e is java.io.IOException && runAttemptCount < 1) {
+            if (runAttemptCount < MAX_TRANSIENT_WORK_RETRIES && isTransientDownloadFailure(e, msg)) {
                 db.posts().setStatus(postId, "QUEUED")
                 Result.retry()
             } else {
@@ -460,7 +483,78 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         }
     }
 
+    private fun createForegroundInfo(postId: String, author: String): ForegroundInfo {
+        val notifId = Notifier.ID_DOWNLOAD_FOREGROUND_BASE + (postId.hashCode() and 0x3FF)
+        val openIntent = Intent(applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra("tab", 0)
+        }
+        val pi = PendingIntent.getActivity(
+            applicationContext,
+            notifId,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val label = author.removePrefix("@").takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Postingan"
+        val notif = NotificationCompat.Builder(applicationContext, Notifier.CH_DOWNLOAD_PROGRESS)
+            .setSmallIcon(android.R.drawable.stat_sys_download)
+            .setContentTitle("Mengunduh media")
+            .setContentText("Menyimpan konten dari $label")
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setProgress(100, 0, true)
+            .setContentIntent(pi)
+            .build()
+
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ForegroundInfo(notifId, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        } else {
+            ForegroundInfo(notifId, notif)
+        }
+    }
+
     companion object {
+        const val MAX_TRANSIENT_WORK_RETRIES = 3
+
+        internal fun isTransientDownloadFailure(err: Throwable?, message: String? = err?.message): Boolean {
+            if (err is kotlinx.coroutines.CancellationException) return false
+            if (err is ResolveException && err.watermarkOnly) return false
+            val msg = (message ?: err?.message).orEmpty().lowercase()
+            if (msg.contains("tidak didukung") ||
+                msg.contains("tidak ditemukan") ||
+                msg.contains("dihapus") ||
+                msg.contains("terhapus") ||
+                msg.contains("hanya versi") ||
+                msg.contains("watermark") ||
+                msg.contains("tautan tidak") ||
+                msg.contains("ruang penyimpanan kurang")
+            ) {
+                return false
+            }
+            if (err is java.io.IOException) return true
+            return msg.contains("timeout") ||
+                msg.contains("timed out") ||
+                msg.contains("unable to resolve host") ||
+                msg.contains("no address associated") ||
+                msg.contains("reset") ||
+                msg.contains("broken pipe") ||
+                msg.contains("eof") ||
+                msg.contains("connection") ||
+                msg.contains("koneksi") ||
+                msg.contains("jaringan") ||
+                msg.contains("network") ||
+                msg.contains("http 403") ||
+                msg.contains("http 408") ||
+                msg.contains("http 429") ||
+                msg.contains("http 500") ||
+                msg.contains("http 502") ||
+                msg.contains("http 503") ||
+                msg.contains("http 504") ||
+                msg.contains("gagal menghubungi") ||
+                msg.contains("terputus") ||
+                msg.contains("sertifikat") ||
+                msg.contains("ssl")
+        }
         const val KEY_POST_ID = "post_id"
         const val KEY_URL = "url"
         const val KEY_AUDIO_URL = "audio_url"
@@ -1019,6 +1113,13 @@ internal object MediaDownloadExecutor {
 }
 
 object Network {
+    fun isOnline(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
     fun isUnmetered(context: Context): Boolean {
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false

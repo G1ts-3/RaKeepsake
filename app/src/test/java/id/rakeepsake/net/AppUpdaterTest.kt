@@ -60,5 +60,6 @@ class AppUpdaterTest {
         assertTrue(AppUpdater.isRemoteNewer(fakeInfo("0.3.2.1", 13), 12, "0.3.2"))
         assertTrue(AppUpdater.isRemoteNewer(fakeInfo("0.3.2.2", 14), 13, "0.3.2.1"))
         assertTrue(AppUpdater.isRemoteNewer(fakeInfo("0.3.3", 15), 14, "0.3.2.2"))
+        assertTrue(AppUpdater.isRemoteNewer(fakeInfo("0.3.12", 24), 23, "0.3.11"))
     }
 }

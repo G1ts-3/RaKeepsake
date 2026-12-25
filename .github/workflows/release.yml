@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: 'Label versi build manual (mis. v0.3.11)'
+        description: 'Label versi build manual (mis. v0.3.12)'
         required: false
-        default: 'v0.3.11'
+        default: 'v0.3.12'
 
 permissions:
   contents: write
@@ -41,7 +41,7 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
           else
             TAG="${{ github.event.inputs.version_tag }}"
-            [ -z "$TAG" ] && TAG="v0.3.11"
+            [ -z "$TAG" ] && TAG="v0.3.12"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -132,7 +132,7 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
           else
             TAG="${{ github.event.inputs.version_tag }}"
-            [ -z "$TAG" ] && TAG="v0.3.11"
+            [ -z "$TAG" ] && TAG="v0.3.12"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -176,27 +176,63 @@ jobs:
     if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-android.result == 'success'
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download Android & iOS binaries
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
+      - name: Build release changelog notes
+        id: notes
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          OUT_FILE="$RUNNER_TEMP/release-notes.md"
+          if [ -f CHANGELOG.md ]; then
+            awk -v tag="$TAG" '
+              $1 == "##" && $2 == tag { found=1; next }
+              found && $1 == "##" { exit }
+              found { print }
+            ' CHANGELOG.md | awk 'NF{p=1} p' > "$OUT_FILE"
+          else
+            : > "$OUT_FILE"
+          fi
+
+          if [ ! -s "$OUT_FILE" ]; then
+            PREV_TAG=$(git tag --sort=-v:refname | grep -v "^${TAG}$" | head -n 1 || true)
+            if [ -n "$PREV_TAG" ]; then
+              RANGE="${PREV_TAG}..${TAG}"
+            else
+              RANGE="$TAG"
+            fi
+            FEAT=$(git log "$RANGE" --no-merges --pretty=format:"%s" | { grep -E '^feat(\([^)]+\))?:' || true; } | sed -E 's/^feat(\([^)]+\))?:[[:space:]]*/- /')
+            OTHER=$(git log "$RANGE" --no-merges --pretty=format:"%s" | { grep -vE '^feat(\([^)]+\))?:' || true; } | sed -E 's/^[a-z]+(\([^)]+\))?:[[:space:]]*/- /')
+            {
+              if [ -n "$FEAT" ]; then
+                echo "### Ditambahkan"
+                printf '%s\n' "$FEAT"
+              fi
+              if [ -n "$OTHER" ]; then
+                [ -n "$FEAT" ] && echo ""
+                echo "### Diubah & Diperbaiki"
+                printf '%s\n' "$OTHER"
+              fi
+            } > "$OUT_FILE"
+          fi
+
+          if [ ! -s "$OUT_FILE" ]; then
+            echo "- Pembaruan dan perbaikan stabilitas aplikasi (${TAG})." > "$OUT_FILE"
+          fi
+          echo "file=$OUT_FILE" >> "$GITHUB_OUTPUT"
+          cat "$OUT_FILE"
+
       - name: Publish Release
         uses: softprops/action-gh-release@v2
         with:
           files: release-assets/*
-          generate_release_notes: true
-          body: |
-            ## RaKeepsake (Android + iPhone / iOS)
-
-            ### Cara Pasang di Android
-            - Unduh berkas `*.apk`, lalu pasang langsung di perangkat Android.
-            - Signed release keystore: `${{ needs.build-android.outputs.apk_signed }}` (SHA-1: `${{ needs.build-android.outputs.apk_sha1 }}`).
-            > **Catatan Google Drive:** OAuth Android hanya berfungsi bila SHA-1 sertifikat APK terdaftar di Google Cloud Console (setel secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` untuk menghasilkan `*-release.apk` yang konsisten).
-
-            ### Cara Pasang di iPhone / iPad (Tanpa Akun Developer Berbayar)
-            - Status build iOS `.ipa`: `${{ needs.build-ios.result }}`
-            1. Jika berkas `*-ios-unsigned.ipa` tersedia di Assets, unduh berkas tersebut.
-            2. Pasang ke iPhone menggunakan **Sideloadly**, **AltStore**, atau **SideStore** lewat Apple ID biasa.
-            3. Di iPhone, buka **Pengaturan -> Umum -> VPN & Manajemen Perangkat** lalu percayai sertifikat Apple ID Anda.
+          generate_release_notes: false
+          body_path: ${{ steps.notes.outputs.file }}

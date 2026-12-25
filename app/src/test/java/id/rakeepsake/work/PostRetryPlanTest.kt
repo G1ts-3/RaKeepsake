@@ -104,4 +104,92 @@ class PostRetryPlanTest {
         assertEquals(1, extPlan.retryable.size)
         assertEquals("EXTERNAL", extPlan.retryable[0].platform)
     }
+
+    @org.junit.Test
+    fun `filterAutoRetryCandidates skips permanent errors and exhausted attempts`() {
+        val posts = listOf(
+            Post(
+                id = 10L,
+                postId = "tt_a_10",
+                type = "VIDEO",
+                caption = "",
+                author = "a",
+                status = "FAILED",
+                error = "Socket timeout saat mengunduh",
+                sourceUrl = "https://www.tiktok.com/@a/video/10",
+            ),
+            Post(
+                id = 11L,
+                postId = "tt_b_11",
+                type = "VIDEO",
+                caption = "",
+                author = "b",
+                status = "FAILED",
+                error = "Timeout jaringan",
+                sourceUrl = "https://www.tiktok.com/@b/video/11",
+            ),
+            Post(
+                id = 12L,
+                postId = "tt_c_12",
+                type = "VIDEO",
+                caption = "",
+                author = "c",
+                status = "FAILED",
+                error = "Postingan hanya versi watermark",
+                sourceUrl = "https://www.tiktok.com/@c/video/12",
+            ),
+            Post(
+                id = 13L,
+                postId = "ig_d_13",
+                type = "STORY",
+                caption = "story",
+                author = "d",
+                status = "FAILED",
+                error = "HTTP 503 service unavailable",
+                sourceUrl = "https://www.instagram.com/stories/d/13/",
+            ),
+        )
+        val plan = PostWatchWorker.buildFailedRetryPlan(posts)
+        assertEquals(4, plan.retryable.size)
+
+        val attempts = mapOf(
+            "tt_a_10" to 2,
+            "tt_b_11" to FailedDownloadRetryCoordinator.MAX_AUTO_RETRY_ATTEMPTS_PER_POST,
+            "ig_d_13" to FailedDownloadRetryCoordinator.MAX_AUTO_RETRY_ATTEMPTS_PER_POST - 1,
+        )
+        val eligible = PostWatchWorker.filterAutoRetryCandidates(plan, attempts)
+        assertEquals(listOf("tt_a_10", "ig_d_13"), eligible.map { it.post.postId })
+        assertEquals(false, PostWatchWorker.isPermanentPostFailureMessage("Socket timeout"))
+        assertEquals(true, PostWatchWorker.isPermanentPostFailureMessage("Hanya versi watermark"))
+        assertEquals(true, PostWatchWorker.isPermanentPostFailureMessage("Tautan tidak didukung"))
+    }
+
+    @org.junit.Test
+    fun `isTransientDownloadFailure classifies network vs permanent errors`() {
+        assertEquals(true, DownloadWorker.isTransientDownloadFailure(java.io.IOException("connection reset by peer")))
+        assertEquals(
+            true,
+            DownloadWorker.isTransientDownloadFailure(
+                id.rakeepsake.net.ResolveException("HTTP 429 terlalu banyak permintaan"),
+            ),
+        )
+        assertEquals(
+            true,
+            DownloadWorker.isTransientDownloadFailure(IllegalStateException("HTTP 503 saat mengunduh media")),
+        )
+        assertEquals(
+            false,
+            DownloadWorker.isTransientDownloadFailure(
+                id.rakeepsake.net.ResolveException("Hanya watermark", watermarkOnly = true),
+            ),
+        )
+        assertEquals(
+            false,
+            DownloadWorker.isTransientDownloadFailure(IllegalStateException("Postingan tidak ditemukan")),
+        )
+        assertEquals(
+            false,
+            DownloadWorker.isTransientDownloadFailure(kotlinx.coroutines.CancellationException("cancelled")),
+        )
+    }
 }

@@ -9,11 +9,14 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -292,4 +295,75 @@ fun formatFileSize(bytes: Long): String {
     val gb = mb / 1024.0
     val hundredths = (gb * 100).toInt()
     return "${hundredths / 100}.${(hundredths % 100).toString().padStart(2, '0')} GB"
+}
+
+/**
+ * Menampilkan daftar terstruktur fitur baru & perubahan dari rilis aplikasi di popup update Android & iOS.
+ */
+@Composable
+fun SharedUpdateChangelogBox(
+    versionName: String,
+    changelog: String,
+    containerColor: Color = Ra.colors.surface,
+    maxHeight: Dp = 260.dp,
+) {
+    val lines = remember(changelog) {
+        changelog.lines().map { it.trim() }.filter { it.isNotEmpty() }
+    }
+    Surface(
+        color = containerColor,
+        shape = RoundedCornerShape(12.dp),
+        modifier = Modifier.fillMaxWidth().heightIn(min = 84.dp, max = maxHeight),
+    ) {
+        Column(
+            modifier = Modifier.padding(12.dp).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
+            Text(
+                text = "Apa yang Baru di v$versionName:",
+                style = MaterialTheme.typography.labelLarge,
+                color = Ra.colors.sun,
+            )
+            Spacer(Modifier.height(2.dp))
+            lines.forEachIndexed { idx, line ->
+                val isHeader = !line.startsWith("•") && line.endsWith(":") && line.length <= 48
+                when {
+                    isHeader -> {
+                        if (idx > 0) Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                            color = Ra.colors.sun,
+                        )
+                    }
+                    line.startsWith("• ") -> {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            Text(
+                                text = "•",
+                                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Bold),
+                                color = Ra.colors.sun,
+                            )
+                            Text(
+                                text = line.removePrefix("• ").trim(),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Ra.colors.textSecondary,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    else -> {
+                        Text(
+                            text = line,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Ra.colors.textSecondary,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }

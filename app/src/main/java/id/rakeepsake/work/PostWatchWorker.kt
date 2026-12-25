@@ -1,9 +1,12 @@
 package id.rakeepsake.work
 
 import android.content.Context
+import androidx.work.BackoffPolicy
+import androidx.work.Constraints
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
+import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -19,13 +22,23 @@ import id.rakeepsake.net.TiktokResolver
 import id.rakeepsake.net.TwitterResolver
 import id.rakeepsake.shared.net.SharedDirectVideoResolver
 import id.rakeepsake.shared.util.MediaUrlUtil
+import id.rakeepsake.util.Storage
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 
 /**
  * Pemantau postingan dan story baru TikTok per akun (FR-14): bandingkan id terbaru dengan
@@ -257,6 +270,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             sourceUrl: String = "",
             platform: String = Platform.TIKTOK.name,
             replaceExisting: Boolean = false,
+            requiresUnmetered: Boolean = false,
         ) {
             val data = Data.Builder()
                 .putString(DownloadWorker.KEY_POST_ID, postId)
@@ -274,8 +288,13 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                     if (sourceUrl.isNotBlank()) putString(DownloadWorker.KEY_SOURCE_URL, sourceUrl)
                 }
                 .build()
+            val constraints = Constraints.Builder()
+                .setRequiredNetworkType(if (requiresUnmetered) NetworkType.UNMETERED else NetworkType.CONNECTED)
+                .build()
             val request = OneTimeWorkRequestBuilder<DownloadWorker>()
                 .setInputData(data)
+                .setConstraints(constraints)
+                .setBackoffCriteria(BackoffPolicy.LINEAR, 15L, TimeUnit.SECONDS)
                 .addTag(DownloadWorker.TAG)
                 .build()
             DownloadProgressHolder.onQueued(postId)
@@ -369,10 +388,28 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             return FailedRetryPlan(retryable, skipped)
         }
 
-        private fun enqueueRetryCandidate(
+        internal fun isPermanentPostFailureMessage(error: String?): Boolean {
+            val msg = error.orEmpty().lowercase()
+            return msg.contains("watermark") ||
+                msg.contains("hanya versi") ||
+                msg.contains("tidak didukung") ||
+                msg.contains("tautan tidak")
+        }
+
+        internal fun filterAutoRetryCandidates(
+            plan: FailedRetryPlan,
+            attemptCounts: Map<String, Int>,
+            maxAutoAttempts: Int = FailedDownloadRetryCoordinator.MAX_AUTO_RETRY_ATTEMPTS_PER_POST,
+        ): List<RetryCandidate> = plan.retryable.filter { cand ->
+            !isPermanentPostFailureMessage(cand.post.error) &&
+                (attemptCounts[cand.post.postId] ?: 0) < maxAutoAttempts
+        }
+
+        internal fun enqueueRetryCandidate(
             context: Context,
             candidate: RetryCandidate,
             audioOnly: Boolean,
+            requiresUnmetered: Boolean = false,
         ) {
             val post = candidate.post
             enqueueDownload(
@@ -388,6 +425,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 sourceUrl = candidate.url,
                 platform = candidate.platform,
                 replaceExisting = true,
+                requiresUnmetered = requiresUnmetered,
             )
         }
 
@@ -400,6 +438,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             val url = resolvePostShareUrl(post)
             if (url.isBlank()) return false
             val candidate = RetryCandidate(post, url, detectPostPlatform(post, url))
+            FailedDownloadRetryCoordinator.resetAttempts(listOf(post.postId))
             db.posts().requeueForRetry(listOf(post.postId))
             enqueueRetryCandidate(context, candidate, audioOnly)
             return true
@@ -413,7 +452,9 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             val failed = db.posts().byStatus("FAILED")
             if (failed.isEmpty()) return RetryAllResult(0, 0, 0)
             val plan = buildFailedRetryPlan(failed)
-            plan.retryable.map { it.post.postId }.chunked(200).forEach { batch ->
+            val ids = plan.retryable.map { it.post.postId }
+            FailedDownloadRetryCoordinator.resetAttempts(ids)
+            ids.chunked(200).forEach { batch ->
                 db.posts().requeueForRetry(batch)
             }
             for (candidate in plan.retryable) {
@@ -441,6 +482,105 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             val c2 = java.util.Calendar.getInstance().apply { timeInMillis = time2 }
             return isSameDay(time1, time2) &&
                    c1.get(java.util.Calendar.HOUR_OF_DAY) == c2.get(java.util.Calendar.HOUR_OF_DAY)
+        }
+    }
+}
+
+/**
+ * Menjadwalkan percobaan ulang otomatis setiap 30 detik apabila terdapat unduhan postingan/story berstatus `FAILED`.
+ * Mengamati `failedPostsCountFlow` sehingga 0% pemakaian CPU saat tidak ada unduhan gagal, dan ikut dipicu oleh
+ * [id.rakeepsake.monitor.LiveMonitorService] agar tetap berjalan stabil meski pengguna berada di luar aplikasi.
+ */
+object FailedDownloadRetryCoordinator {
+    const val AUTO_RETRY_INTERVAL_MS = 30_000L
+    const val MAX_AUTO_RETRY_ATTEMPTS_PER_POST = 15
+
+    private val retryMutex = Mutex()
+    private val attemptsByPostId = ConcurrentHashMap<String, Int>()
+    @Volatile private var observingStarted = false
+    @Volatile private var lastRetryAtMs = 0L
+
+    fun startObserving(context: Context, container: AppContainer, scope: CoroutineScope) {
+        if (observingStarted) return
+        synchronized(this) {
+            if (observingStarted) return
+            observingStarted = true
+        }
+        val appCtx = context.applicationContext
+        scope.launch(Dispatchers.IO) {
+            container.failedPostsCountFlow.collectLatest { failedCount ->
+                if (failedCount <= 0) {
+                    pruneResolvedAttempts(container)
+                    return@collectLatest
+                }
+                while (currentCoroutineContext().isActive) {
+                    delay(AUTO_RETRY_INTERVAL_MS)
+                    runRetryPassIfEligible(appCtx, container)
+                }
+            }
+        }
+    }
+
+    fun resetAttempts(postIds: Collection<String>? = null) {
+        if (postIds == null) attemptsByPostId.clear()
+        else postIds.forEach { attemptsByPostId.remove(it) }
+    }
+
+    private suspend fun pruneResolvedAttempts(container: AppContainer) {
+        if (attemptsByPostId.isEmpty()) return
+        val postsById = runCatching { container.db.posts().allOnce().associateBy { it.postId } }
+            .getOrNull() ?: return
+        for (pid in attemptsByPostId.keys.toList()) {
+            val status = postsById[pid]?.status
+            if (status == null || status == "DONE" || status == "DELETED") {
+                attemptsByPostId.remove(pid)
+            }
+        }
+    }
+
+    suspend fun runRetryPassIfEligible(context: Context, container: AppContainer): Int {
+        if (!retryMutex.tryLock()) return 0
+        try {
+            val now = System.currentTimeMillis()
+            if (now - lastRetryAtMs < AUTO_RETRY_INTERVAL_MS - 3_000L) return 0
+
+            val failed = container.db.posts().byStatus("FAILED")
+            if (failed.isEmpty()) {
+                pruneResolvedAttempts(container)
+                return 0
+            }
+            if (!Network.isOnline(context)) return 0
+
+            val wifiOnly = runCatching { container.settings.wifiOnly.first() }.getOrDefault(false)
+            if (wifiOnly && !Network.isUnmetered(context)) return 0
+
+            val minFreeMb = runCatching { container.settings.minFreeMb.first() }.getOrDefault(500)
+            if (Storage.freeBytes() < minFreeMb * 1024L * 1024L) return 0
+
+            val plan = PostWatchWorker.buildFailedRetryPlan(failed)
+            val eligible = PostWatchWorker.filterAutoRetryCandidates(plan, attemptsByPostId)
+            if (eligible.isEmpty()) return 0
+
+            val audioOnly = runCatching { container.settings.audioOnly.first() }.getOrDefault(false)
+            val ids = eligible.map { it.post.postId }
+            ids.chunked(200).forEach { batch ->
+                container.db.posts().requeueForRetry(batch)
+            }
+            for (candidate in eligible) {
+                val pid = candidate.post.postId
+                attemptsByPostId[pid] = (attemptsByPostId[pid] ?: 0) + 1
+                PostWatchWorker.enqueueRetryCandidate(
+                    context = context,
+                    candidate = candidate,
+                    audioOnly = audioOnly,
+                    requiresUnmetered = wifiOnly,
+                )
+            }
+            lastRetryAtMs = now
+            android.util.Log.i("RaAutoRetry", "Auto-retry 30s menjadwalkan ulang ${eligible.size} unduhan gagal")
+            return eligible.size
+        } finally {
+            retryMutex.unlock()
         }
     }
 }

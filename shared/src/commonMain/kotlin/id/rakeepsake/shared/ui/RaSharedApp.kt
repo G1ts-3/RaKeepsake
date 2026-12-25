@@ -178,11 +178,12 @@ fun RaSharedApp(controller: SharedAppController) {
                     Text("Pembaruan Tersedia (v${avail.info.versionName})", color = Ra.colors.text)
                 },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Text(
-                            avail.info.changelog,
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Ra.colors.textSecondary,
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        SharedUpdateChangelogBox(
+                            versionName = avail.info.versionName,
+                            changelog = avail.info.changelog,
+                            containerColor = Ra.colors.surfaceAlt,
+                            maxHeight = 240.dp,
                         )
                         Text(
                             "Unduh berkas ${avail.info.apkFileName} dari GitHub Releases lalu pasang ulang lewat Sideloadly, AltStore, atau SideStore.",

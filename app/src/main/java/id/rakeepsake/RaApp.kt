@@ -26,6 +26,7 @@ class RaApp : Application(), ImageLoaderFactory {
         id.rakeepsake.shared.net.SharedInstagramResolver.diagLogger = { msg ->
             android.util.Log.d("RaIg", msg)
         }
+        id.rakeepsake.work.FailedDownloadRetryCoordinator.startObserving(this, container, appScope)
         appScope.launch {
             runCatching {
                 val digest = container.settings.snapshot().dismissedIgWarningDigest
