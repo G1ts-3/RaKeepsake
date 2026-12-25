@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version_tag:
-        description: 'Label versi build manual (mis. v0.3.10)'
+        description: 'Label versi build manual (mis. v0.3.11)'
         required: false
-        default: 'v0.3.10'
+        default: 'v0.3.11'
 
 permissions:
   contents: write
@@ -41,7 +41,7 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
           else
             TAG="${{ github.event.inputs.version_tag }}"
-            [ -z "$TAG" ] && TAG="v0.3.10"
+            [ -z "$TAG" ] && TAG="v0.3.11"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -111,7 +111,7 @@ jobs:
 
   build-ios:
     name: Build iOS Unsigned IPA
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -132,7 +132,7 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
           else
             TAG="${{ github.event.inputs.version_tag }}"
-            [ -z "$TAG" ] && TAG="v0.3.10"
+            [ -z "$TAG" ] && TAG="v0.3.11"
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
@@ -173,7 +173,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release (APK + IPA)
     needs: [build-android, build-ios]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.build-android.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - name: Download Android & iOS binaries
@@ -196,6 +196,7 @@ jobs:
             > **Catatan Google Drive:** OAuth Android hanya berfungsi bila SHA-1 sertifikat APK terdaftar di Google Cloud Console (setel secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD` untuk menghasilkan `*-release.apk` yang konsisten).
 
             ### Cara Pasang di iPhone / iPad (Tanpa Akun Developer Berbayar)
-            1. Unduh berkas `*-ios-unsigned.ipa` di bagian Assets.
+            - Status build iOS `.ipa`: `${{ needs.build-ios.result }}`
+            1. Jika berkas `*-ios-unsigned.ipa` tersedia di Assets, unduh berkas tersebut.
             2. Pasang ke iPhone menggunakan **Sideloadly**, **AltStore**, atau **SideStore** lewat Apple ID biasa.
             3. Di iPhone, buka **Pengaturan -> Umum -> VPN & Manajemen Perangkat** lalu percayai sertifikat Apple ID Anda.

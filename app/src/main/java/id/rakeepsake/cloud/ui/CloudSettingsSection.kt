@@ -48,7 +48,6 @@ import androidx.compose.ui.unit.dp
 import com.google.android.gms.common.api.ApiException
 import id.rakeepsake.cloud.data.UploadState
 import id.rakeepsake.cloud.drive.GoogleAuthManager
-import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.data.AppContainer
 import id.rakeepsake.ui.Ra
 import id.rakeepsake.ui.SectionLabel
@@ -68,10 +67,11 @@ fun CloudSettingsSection(container: AppContainer) {
 
     val cloud by container.cloudSettingsFlow.collectAsState()
     val cloudUploads by container.cloudUploadsFlow.collectAsState()
+    val accounts by container.accountsFlow.collectAsState()
+    val autoDeleteAccountCount = remember(accounts) { accounts.count { it.deleteAfterUpload } }
 
     var connecting by remember { mutableStateOf(false) }
     var disconnecting by remember { mutableStateOf(false) }
-    var showDeleteConfirm by remember { mutableStateOf(false) }
     var unregisteredSha1Dialog by remember { mutableStateOf<String?>(null) }
 
     var signingSha1 by remember { mutableStateOf<String?>(null) }
@@ -326,75 +326,13 @@ fun CloudSettingsSection(container: AppContainer) {
         HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.25f))
         SettingRow(
             title = "Hapus file lokal setelah terunggah",
-            subtitle = "Hemat memori HP setelah file dipastikan tersimpan di Drive",
-            toggle = true,
-            toggleValue = cloud.deleteAfterUpload,
-            enabled = switchesEnabled,
-            onToggle = { on ->
-                if (on) {
-                    showDeleteConfirm = true
-                } else {
-                    scope.launch { container.cloudSettings.setDeleteAfterUpload(false) }
-                }
+            subtitle = if (autoDeleteAccountCount > 0) {
+                "Sekarang diatur per akun ($autoDeleteAccountCount akun aktif) di tab Akun → Detail Akun"
+            } else {
+                "Sekarang diatur per akun di tab Akun → Detail Akun"
             },
-        )
-    }
-
-    if (showDeleteConfirm) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            containerColor = Ra.colors.surfaceAlt,
-            shape = RoundedCornerShape(22.dp),
-            title = {
-                Text(
-                    "Hapus file lokal otomatis?",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = Ra.colors.text,
-                )
-            },
-            text = {
-                Text(
-                    "Setelah file berhasil diunggah dan diverifikasi, file di HP akan dihapus. File hanya tersisa di Google Drive.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = Ra.colors.textSecondary,
-                )
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        showDeleteConfirm = false
-                        scope.launch {
-                            container.cloudSettings.setDeleteAfterUpload(true)
-                            val scheduled = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                                CloudUploadScheduler.enqueueCleanupIfDoneLocalFilesRemain(
-                                    context,
-                                    appendIfRunning = true,
-                                )
-                            }
-                            if (scheduled) {
-                                Toast.makeText(
-                                    context,
-                                    "Membersihkan file lokal yang sudah terunggah & terverifikasi di Drive…",
-                                    Toast.LENGTH_SHORT,
-                                ).show()
-                            }
-                        }
-                    },
-                    colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
-                    shape = RoundedCornerShape(10.dp),
-                    modifier = Modifier.heightIn(min = 44.dp),
-                ) {
-                    Text("Aktifkan")
-                }
-            },
-            dismissButton = {
-                TextButton(
-                    onClick = { showDeleteConfirm = false },
-                    modifier = Modifier.heightIn(min = 44.dp),
-                ) {
-                    Text("Batal", color = Ra.colors.textMuted)
-                }
-            },
+            value = if (autoDeleteAccountCount > 0) "$autoDeleteAccountCount akun" else "Per akun",
+            valueColor = if (autoDeleteAccountCount > 0) Ra.colors.sun else Ra.colors.textMuted,
         )
     }
 

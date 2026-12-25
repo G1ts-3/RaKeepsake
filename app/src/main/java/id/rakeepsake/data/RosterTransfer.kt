@@ -98,6 +98,7 @@ object RosterTransfer {
                     recordLive = a.recordLive,
                     watchPosts = a.watchPosts,
                     notifyOnly = a.notifyOnly,
+                    deleteAfterUpload = a.deleteAfterUpload,
                     lastPostId = a.lastPostId,
                     lastLiveAt = a.lastLiveAt,
                     createdAt = a.createdAt,

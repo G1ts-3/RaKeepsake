@@ -370,6 +370,7 @@ private fun AccountMiniRow(
                 buildList {
                     if (account.recordLive) add("Live")
                     if (account.watchPosts) add("Post")
+                    if (account.deleteAfterUpload) add("Hapus Lokal")
                 }.joinToString("·").ifBlank { "Monitor" },
                 style = MaterialTheme.typography.labelMedium,
                 color = Ra.colors.textMuted,
@@ -400,6 +401,7 @@ private fun SharedAddAccountDialog(
     var recordLive by remember { mutableStateOf(true) }
     var watchPosts by remember { mutableStateOf(true) }
     var notifyOnly by remember { mutableStateOf(false) }
+    var deleteAfterUpload by remember { mutableStateOf(false) }
     var memberQuery by remember { mutableStateOf("") }
     var pickedMember by remember { mutableStateOf<SharedRosterTransfer.MemberEntry?>(null) }
     var checking by remember { mutableStateOf(false) }
@@ -462,12 +464,18 @@ private fun SharedAddAccountDialog(
                     )
                 }
                 item {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = recordLive, onCheckedChange = { recordLive = it })
-                        Text("Auto-Record Live", style = MaterialTheme.typography.bodySmall, color = Ra.colors.text)
-                        Spacer(Modifier.width(12.dp))
-                        Checkbox(checked = watchPosts, onCheckedChange = { watchPosts = it })
-                        Text("Auto Post/Story", style = MaterialTheme.typography.bodySmall, color = Ra.colors.text)
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = recordLive, onCheckedChange = { recordLive = it })
+                            Text("Auto-Record Live", style = MaterialTheme.typography.bodySmall, color = Ra.colors.text)
+                            Spacer(Modifier.width(12.dp))
+                            Checkbox(checked = watchPosts, onCheckedChange = { watchPosts = it })
+                            Text("Auto Post/Story", style = MaterialTheme.typography.bodySmall, color = Ra.colors.text)
+                        }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Checkbox(checked = deleteAfterUpload, onCheckedChange = { deleteAfterUpload = it })
+                            Text("Hapus file lokal usai upload", style = MaterialTheme.typography.bodySmall, color = Ra.colors.text)
+                        }
                     }
                 }
                 if (members.isNotEmpty()) {
@@ -530,6 +538,7 @@ private fun SharedAddAccountDialog(
                             recordLive = recordLive,
                             watchPosts = watchPosts,
                             notifyOnly = notifyOnly,
+                            deleteAfterUpload = deleteAfterUpload,
                         ).onSuccess {
                             checking = false
                             controller.showBanner("Akun @${it.handle} berhasil ditambahkan.")
@@ -609,6 +618,10 @@ private fun SharedAccountDetailDialog(
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                     Text("Notifikasi Saja", style = MaterialTheme.typography.bodyMedium, color = Ra.colors.text)
                     Switch(checked = account.notifyOnly, onCheckedChange = { onUpdate(account.copy(notifyOnly = it)) })
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                    Text("Hapus Lokal Usai Upload Drive", style = MaterialTheme.typography.bodyMedium, color = Ra.colors.text)
+                    Switch(checked = account.deleteAfterUpload, onCheckedChange = { onUpdate(account.copy(deleteAfterUpload = it)) })
                 }
                 if (account.platform in listOf(Platform.TIKTOK.name, Platform.TWITTER.name, Platform.INSTAGRAM.name)) {
                     OutlinedButton(onClick = onCheckPosts, modifier = Modifier.fillMaxWidth()) {

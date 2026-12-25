@@ -16,6 +16,7 @@ data class SharedAccount(
     val recordLive: Boolean = true,
     val watchPosts: Boolean = false,
     val notifyOnly: Boolean = false,
+    val deleteAfterUpload: Boolean = false,
     val lastPostId: String? = null,
     val lastLiveAt: Long = 0,
     val createdAt: Long = TimeUtil.currentTimeMillis(),

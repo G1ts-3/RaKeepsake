@@ -473,12 +473,10 @@ fun LibraryScreen(
                                     } else {
                                         scope.launch(Dispatchers.IO) {
                                             val count = CloudUploadScheduler.enqueueAllPending(context)
-                                            val cleanupScheduled = if (cloudSettings.deleteAfterUpload) {
-                                                CloudUploadScheduler.enqueueCleanupIfDoneLocalFilesRemain(
-                                                    context,
-                                                    appendIfRunning = true,
-                                                )
-                                            } else false
+                                            val cleanupScheduled = CloudUploadScheduler.enqueueCleanupIfDoneLocalFilesRemain(
+                                                context,
+                                                appendIfRunning = true,
+                                            )
                                             withContext(Dispatchers.Main) {
                                                 val msg = when {
                                                     count > 0 -> "$count file dimasukkan ke antrean upload Drive."

@@ -55,7 +55,6 @@ class CloudSettings(private val context: Context) {
         val AUTO_UPLOAD = booleanPreferencesKey("auto_upload")
         val WIFI_ONLY = booleanPreferencesKey("wifi_only")
         val CHARGING_ONLY = booleanPreferencesKey("charging_only")
-        val DELETE_AFTER_UPLOAD = booleanPreferencesKey("delete_after_upload")
         val DRIVE_FOLDER_ID = stringPreferencesKey("drive_folder_id")
         val CONNECTED_ACCOUNT_EMAIL = stringPreferencesKey("connected_account_email")
     }
@@ -66,7 +65,6 @@ class CloudSettings(private val context: Context) {
         val autoUpload: Boolean = false,
         val wifiOnly: Boolean = true,
         val chargingOnly: Boolean = false,
-        val deleteAfterUpload: Boolean = false,
         val driveFolderId: String? = null,
         val connectedAccountEmail: String? = null,
     )
@@ -76,7 +74,6 @@ class CloudSettings(private val context: Context) {
         autoUpload = p[Keys.AUTO_UPLOAD] ?: false,
         wifiOnly = p[Keys.WIFI_ONLY] ?: true,
         chargingOnly = p[Keys.CHARGING_ONLY] ?: false,
-        deleteAfterUpload = p[Keys.DELETE_AFTER_UPLOAD] ?: false,
         driveFolderId = p[Keys.DRIVE_FOLDER_ID]?.takeIf { it.isNotBlank() },
         connectedAccountEmail = p[Keys.CONNECTED_ACCOUNT_EMAIL]?.takeIf { it.isNotBlank() },
     )
@@ -106,10 +103,6 @@ class CloudSettings(private val context: Context) {
 
     suspend fun setChargingOnly(chargingOnly: Boolean) = context.cloudDataStore.edit {
         it[Keys.CHARGING_ONLY] = chargingOnly
-    }
-
-    suspend fun setDeleteAfterUpload(deleteAfterUpload: Boolean) = context.cloudDataStore.edit {
-        it[Keys.DELETE_AFTER_UPLOAD] = deleteAfterUpload
     }
 
     suspend fun setDriveFolderId(folderId: String?) = context.cloudDataStore.edit {

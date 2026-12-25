@@ -23,7 +23,12 @@ class CleanupUploadedLocalWorker(appContext: Context, params: WorkerParameters) 
     override suspend fun doWork(): Result = withContext(Dispatchers.IO) {
         val container = (applicationContext as RaApp).container
         val snap = container.cloudSettings.snapshot()
-        if (!snap.cloudEnabled || !snap.deleteAfterUpload) {
+        if (!snap.cloudEnabled) {
+            return@withContext Result.success()
+        }
+
+        val initialAccounts = container.db.accounts().allOnce()
+        if (initialAccounts.none { it.deleteAfterUpload }) {
             return@withContext Result.success()
         }
 
@@ -33,18 +38,39 @@ class CleanupUploadedLocalWorker(appContext: Context, params: WorkerParameters) 
             return@withContext Result.success()
         }
 
+        val posts = container.db.posts().allOnce()
+        val recordings = container.db.recordings().allOnce()
+
         var deletedCount = 0
         var needsRetry = false
 
         for ((idx, row) in doneRows.withIndex()) {
             val latestSnap = container.cloudSettings.snapshot()
-            if (!latestSnap.cloudEnabled || !latestSnap.deleteAfterUpload) {
+            if (!latestSnap.cloudEnabled) {
+                break
+            }
+
+            val latestAccounts = container.db.accounts().allOnce()
+            if (latestAccounts.none { it.deleteAfterUpload }) {
                 break
             }
 
             val uri = Uri.parse(row.localPath)
             val currentMeta = CloudUploadScheduler.queryLocalMediaMeta(applicationContext.contentResolver, uri)
                 ?: continue
+
+            val resolvedName = currentMeta.displayName.ifBlank { row.displayName }
+            val allowedForAccount = CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = row.localPath,
+                displayName = resolvedName,
+                relativeDir = currentMeta.relativeDir,
+                accounts = latestAccounts,
+                posts = posts,
+                recordings = recordings,
+            )
+            if (!allowedForAccount) {
+                continue
+            }
 
             if (CloudUploadPlaybackGuard.isPlaying(row.localPath) || currentMeta.isPending == 1) {
                 CloudUploadPlaybackGuard.markPendingCleanup(row.localPath)
@@ -73,10 +99,13 @@ class CleanupUploadedLocalWorker(appContext: Context, params: WorkerParameters) 
                         container = container,
                         localPath = row.localPath,
                         uri = uri,
-                        displayName = currentMeta.displayName.ifBlank { row.displayName },
+                        displayName = resolvedName,
                         registeredSize = currentMeta.sizeBytes,
                         relativeDir = currentMeta.relativeDir,
                         verifiedInSameAttempt = true,
+                        preloadedAccounts = latestAccounts,
+                        preloadedPosts = posts,
+                        preloadedRecordings = recordings,
                     )
                     when (outcome) {
                         UploadWorker.LocalDeleteOutcome.DELETED -> {

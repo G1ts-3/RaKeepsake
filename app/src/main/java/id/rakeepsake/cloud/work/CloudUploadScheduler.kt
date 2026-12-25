@@ -223,7 +223,7 @@ object CloudUploadScheduler {
         )
     }
 
-    /** Menjadwalkan pembersihan otomatis bila `deleteAfterUpload` aktif dan masih ada berkas `DONE` di memori HP. */
+    /** Menjadwalkan pembersihan otomatis bila ada akun dengan `deleteAfterUpload` aktif dan masih ada berkas `DONE`-nya di memori HP. */
     suspend fun enqueueCleanupIfDoneLocalFilesRemain(
         context: Context,
         appendIfRunning: Boolean = false,
@@ -231,15 +231,30 @@ object CloudUploadScheduler {
         val appCtx = context.applicationContext
         val container = (appCtx as RaApp).container
         val snap = container.cloudSettings.snapshot()
-        if (!snap.cloudEnabled || !snap.deleteAfterUpload) return false
+        if (!snap.cloudEnabled) return false
+
+        val accounts = container.db.accounts().allOnce()
+        if (accounts.none { it.deleteAfterUpload }) return false
 
         val doneRows = container.db.cloudUploads().allOnce().filter { it.state == UploadState.DONE }
         if (doneRows.isEmpty()) return false
 
-        val libUris = (container.libraryEntries.value ?: Storage.queryLibrary(appCtx))
-            .map { it.uri.toString() }
-            .toSet()
-        val hasRemaining = doneRows.any { it.localPath in libUris }
+        val entries = container.libraryEntries.value ?: Storage.queryLibrary(appCtx)
+        val entryByUri = entries.associateBy { it.uri.toString() }
+        val posts = container.db.posts().allOnce()
+        val recordings = container.db.recordings().allOnce()
+
+        val hasRemaining = doneRows.any { row ->
+            val libEntry = entryByUri[row.localPath] ?: return@any false
+            CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = row.localPath,
+                displayName = libEntry.name.ifBlank { row.displayName },
+                relativeDir = libEntry.relativeDir,
+                accounts = accounts,
+                posts = posts,
+                recordings = recordings,
+            )
+        }
         if (hasRemaining) {
             enqueueCleanupUploaded(appCtx, appendIfRunning = appendIfRunning)
         }
@@ -269,13 +284,7 @@ object CloudUploadScheduler {
                 queuedCount++
             }
         }
-        if (snap.deleteAfterUpload) {
-            val libUris = entries.map { it.uri.toString() }.toSet()
-            val hasDoneLocal = existingByPath.values.any { it.state == UploadState.DONE && it.localPath in libUris }
-            if (hasDoneLocal) {
-                enqueueCleanupUploaded(appCtx, appendIfRunning = true)
-            }
-        }
+        enqueueCleanupIfDoneLocalFilesRemain(appCtx, appendIfRunning = true)
         return queuedCount
     }
 

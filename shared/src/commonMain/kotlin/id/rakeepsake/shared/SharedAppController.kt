@@ -286,6 +286,7 @@ class SharedAppController(
         recordLive: Boolean = true,
         watchPosts: Boolean = true,
         notifyOnly: Boolean = false,
+        deleteAfterUpload: Boolean = false,
     ): Result<SharedAccount> = runCatching {
         val s = _settings.value
         val resolved = SharedPlatformApi.resolveAccountInput(
@@ -302,6 +303,7 @@ class SharedAppController(
             recordLive = recordLive,
             watchPosts = watchPosts,
             notifyOnly = notifyOnly,
+            deleteAfterUpload = deleteAfterUpload,
         )
     }
 
@@ -313,6 +315,7 @@ class SharedAppController(
         recordLive: Boolean,
         watchPosts: Boolean,
         notifyOnly: Boolean,
+        deleteAfterUpload: Boolean = false,
     ): SharedAccount = stateMutex.withLock {
         val cleanHandle = handle.removePrefix("@").trim()
         val list = _accounts.value.toMutableList()
@@ -327,6 +330,7 @@ class SharedAppController(
                 recordLive = recordLive,
                 watchPosts = watchPosts,
                 notifyOnly = notifyOnly,
+                deleteAfterUpload = deleteAfterUpload,
             )
             list[existingIdx] = updated
             _accounts.value = list
@@ -343,6 +347,7 @@ class SharedAppController(
             recordLive = recordLive,
             watchPosts = watchPosts,
             notifyOnly = notifyOnly,
+            deleteAfterUpload = deleteAfterUpload,
         )
         list.add(acc)
         _accounts.value = list

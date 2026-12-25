@@ -16,6 +16,8 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -270,6 +272,49 @@ fun AccountsScreen(
                             modifier = Modifier.heightIn(min = 44.dp),
                         ) { Text("Matikan", color = Ra.colors.textSecondary) }
                     }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            enabled = selectedIds.isNotEmpty(),
+                            onClick = {
+                                val ids = selectedIds.toList()
+                                scope.launch(Dispatchers.IO) {
+                                    container.db.accounts().setDeleteAfterUploadBulk(ids, true)
+                                    val scheduled = id.rakeepsake.cloud.work.CloudUploadScheduler
+                                        .enqueueCleanupIfDoneLocalFilesRemain(context, appendIfRunning = true)
+                                    withContext(Dispatchers.Main) {
+                                        val suffix = if (scheduled) " · membersihkan file terunggah…" else ""
+                                        Toast.makeText(
+                                            context,
+                                            "Hapus lokal usai upload diaktifkan untuk ${ids.size} akun$suffix",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                        bulkMode.value = false
+                                        selectedIds.clear()
+                                    }
+                                }
+                            },
+                            border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                        ) { Text("Aktifkan Hapus Lokal", color = Ra.colors.danger, style = MaterialTheme.typography.labelLarge) }
+
+                        OutlinedButton(
+                            enabled = selectedIds.isNotEmpty(),
+                            onClick = {
+                                val ids = selectedIds.toList()
+                                scope.launch(Dispatchers.IO) {
+                                    container.db.accounts().setDeleteAfterUploadBulk(ids, false)
+                                    withContext(Dispatchers.Main) {
+                                        Toast.makeText(context, "Hapus lokal usai upload dimatikan untuk ${ids.size} akun", Toast.LENGTH_SHORT).show()
+                                        bulkMode.value = false
+                                        selectedIds.clear()
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.heightIn(min = 44.dp),
+                        ) { Text("Matikan", color = Ra.colors.textSecondary) }
+                    }
                 }
             }
         } else {
@@ -311,7 +356,7 @@ fun AccountsScreen(
                                 },
                             )
                             DropdownMenuItem(
-                                text = { Text("Mode Pilih Massal (Auto-Rekam)", color = Ra.colors.text) },
+                                text = { Text("Mode Pilih Massal (Rekam / Hapus Lokal)", color = Ra.colors.text) },
                                 leadingIcon = { Icon(Icons.Filled.CheckBox, null, tint = Ra.colors.textSecondary) },
                                 onClick = {
                                     showHeaderMenu = false
@@ -762,10 +807,12 @@ private fun OshiCompactRow(
                         account.platform == Platform.INSTAGRAM.name
                     )
                 val hasNotifOnly = account.notifyOnly && account.platform != Platform.TWITTER.name
-                if (hasAutoLive || hasAutoPost || hasNotifOnly) {
-                    Row(
+                val hasDeleteLocal = account.deleteAfterUpload
+                if (hasAutoLive || hasAutoPost || hasNotifOnly || hasDeleteLocal) {
+                    @OptIn(ExperimentalLayoutApi::class)
+                    FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         if (hasAutoLive) {
                             StatusTag("Live Auto", Ra.colors.sun, Ra.colors.sunDim)
@@ -775,6 +822,9 @@ private fun OshiCompactRow(
                         }
                         if (hasNotifOnly) {
                             StatusTag("Notif Saja", Ra.colors.textMuted, Ra.colors.surfaceHigh)
+                        }
+                        if (hasDeleteLocal) {
+                            StatusTag("Hapus Lokal", Ra.colors.danger, Ra.colors.danger.copy(alpha = 0.14f))
                         }
                     }
                 }
@@ -1076,6 +1126,36 @@ private fun AccountDetailSheet(
                                     },
                                 )
                             }
+                            HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
+                            val cloudSnap by container.cloudSettingsFlow.collectAsState()
+                            SettingRow(
+                                title = "Hapus file lokal usai upload Drive",
+                                subtitle = if (cloudSnap.cloudEnabled) {
+                                    "Hemat memori HP setelah file akun ini terunggah & terverifikasi di Google Drive"
+                                } else {
+                                    "Aktifkan koneksi Google Drive di Setelan agar file akun ini bisa dibersihkan otomatis usai upload"
+                                },
+                                toggle = true,
+                                toggleValue = account.deleteAfterUpload,
+                                onToggle = { v ->
+                                    scope.launch {
+                                        container.db.accounts().update(account.copy(deleteAfterUpload = v))
+                                        if (v) {
+                                            val scheduled = withContext(Dispatchers.IO) {
+                                                id.rakeepsake.cloud.work.CloudUploadScheduler
+                                                    .enqueueCleanupIfDoneLocalFilesRemain(context, appendIfRunning = true)
+                                            }
+                                            if (scheduled) {
+                                                Toast.makeText(
+                                                    context,
+                                                    "Membersihkan file @${account.handle} yang sudah terunggah ke Drive…",
+                                                    Toast.LENGTH_SHORT,
+                                                ).show()
+                                            }
+                                        }
+                                    }
+                                },
+                            )
                         }
                     }
 
@@ -1165,6 +1245,7 @@ private fun AddAccountDialog(
     var manualPlatform by remember { mutableStateOf(Platform.TIKTOK) }
     var recordLive by remember { mutableStateOf(true) }
     var watchPosts by remember { mutableStateOf(true) }
+    var deleteAfterUpload by remember { mutableStateOf(false) }
     var showMemberPicker by remember { mutableStateOf(false) }
     var memberSearch by remember { mutableStateOf("") }
     var error by remember { mutableStateOf<String?>(null) }
@@ -1521,6 +1602,7 @@ private fun AddAccountDialog(
                             watchPosts,
                         ) { watchPosts = it }
                     }
+                    ToggleLine("Hapus file lokal usai upload Drive", deleteAfterUpload) { deleteAfterUpload = it }
                 }
 
                 error?.let {
@@ -1573,6 +1655,7 @@ private fun AddAccountDialog(
                                     createdAt = System.currentTimeMillis(),
                                     recordLive = effectiveRecordLive,
                                     watchPosts = effectiveWatchPosts,
+                                    deleteAfterUpload = deleteAfterUpload,
                                 )
                                 container.db.accounts().update(updated)
                                 if (PlatformApi.isAvatarUrlExpiredOrBlank(finalAvatar)) {
@@ -1593,6 +1676,7 @@ private fun AddAccountDialog(
                                         avatarUrl = resolved.avatarUrl,
                                         recordLive = effectiveRecordLive,
                                         watchPosts = effectiveWatchPosts,
+                                        deleteAfterUpload = deleteAfterUpload,
                                         createdAt = System.currentTimeMillis(),
                                     ),
                                 )

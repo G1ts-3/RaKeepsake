@@ -22,7 +22,10 @@ import id.rakeepsake.cloud.drive.LocalFileMissingException
 import id.rakeepsake.cloud.drive.NeedsReconnectException
 import id.rakeepsake.cloud.drive.QuotaFullException
 import id.rakeepsake.cloud.drive.TransientCloudException
+import id.rakeepsake.data.Account
 import id.rakeepsake.data.AppContainer
+import id.rakeepsake.data.Post
+import id.rakeepsake.data.Recording
 import id.rakeepsake.util.Storage
 import id.rakeepsake.work.Notifier
 import kotlinx.coroutines.Dispatchers
@@ -301,7 +304,7 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
         internal const val MSG_LOCAL_DELETE_DENIED =
             "Tersimpan di Drive, tetapi file lokal tidak dapat dihapus otomatis."
 
-        /** Menghapus file lokal terverifikasi bila seluruh syarat Bagian 7.3 terpenuhi. */
+        /** Menghapus file lokal terverifikasi bila seluruh syarat Bagian 7.3 + opsi akun terpenuhi. */
         internal suspend fun deleteVerifiedEntryIfAllowed(
             context: Context,
             container: AppContainer,
@@ -311,14 +314,31 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
             registeredSize: Long,
             relativeDir: String,
             verifiedInSameAttempt: Boolean,
+            preloadedAccounts: List<Account>? = null,
+            preloadedPosts: List<Post>? = null,
+            preloadedRecordings: List<Recording>? = null,
         ): LocalDeleteOutcome {
-            val freshSettings = container.cloudSettings.snapshot()
             val dbRow = container.db.cloudUploads().byLocalPath(localPath)
             val currentMeta = CloudUploadScheduler.queryLocalMediaMeta(context.contentResolver, uri)
+            val resolvedName = currentMeta?.displayName?.takeIf { it.isNotBlank() } ?: displayName
+            val resolvedRelDir = currentMeta?.relativeDir?.takeIf { it.isNotBlank() } ?: relativeDir
+
+            val accounts = preloadedAccounts ?: container.db.accounts().allOnce()
+            val posts = preloadedPosts ?: container.db.posts().allOnce()
+            val recordings = preloadedRecordings ?: container.db.recordings().allOnce()
+            val accountAllowsDelete = CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = localPath,
+                displayName = resolvedName,
+                relativeDir = resolvedRelDir,
+                accounts = accounts,
+                posts = posts,
+                recordings = recordings,
+            )
+
             val isInUse = CloudUploadPlaybackGuard.isPlaying(localPath) || currentMeta?.isPending == 1
 
             val allowed = canDeleteLocalAfterUpload(
-                deleteAfterUploadSetting = freshSettings.deleteAfterUpload,
+                deleteAfterUploadSetting = accountAllowsDelete,
                 currentState = dbRow?.state ?: UploadState.FAILED,
                 verifiedInSameAttempt = verifiedInSameAttempt,
                 fileStillExists = currentMeta != null,
@@ -327,7 +347,7 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
                 isCurrentlyInUse = isInUse,
             )
             if (!allowed) {
-                if (freshSettings.deleteAfterUpload && dbRow?.state == UploadState.DONE && verifiedInSameAttempt && isInUse) {
+                if (accountAllowsDelete && dbRow?.state == UploadState.DONE && verifiedInSameAttempt && isInUse) {
                     CloudUploadPlaybackGuard.markPendingCleanup(localPath)
                     return LocalDeleteOutcome.DEFERRED_IN_USE
                 }
@@ -416,4 +436,135 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
             currentSizeBytes == registeredSizeBytes &&
             !isCurrentlyInUse
     }
+}
+
+/**
+ * Menentukan akun pemilik suatu berkas media agar opsi `deleteAfterUpload` berlaku secara per-akun.
+ * Unduhan tanpa akun pantauan atau akun dengan `deleteAfterUpload = false` dipertahankan aman di HP.
+ */
+internal object CloudLocalDeletePolicy {
+    private val STD_NAME_REGEX = Regex(
+        "^(tt|tw|ig|idn|sr|ext)_(live|story|post)_(.+?)_(minggu|senin|selasa|rabu|kamis|jumat|sabtu)_(\\d{2}-\\d{2}-\\d{4})(?:_(.+))?$",
+        RegexOption.IGNORE_CASE,
+    )
+    private val DUP_PAREN_REGEX = Regex("\\(\\d+\\)$")
+    private val SANITIZE_REGEX = Regex("[^a-z0-9._-]")
+    private val IGNORED_DIRS = setOf("rakeepsake", "rekaman", "postingan", "story", "movies", "pictures", "music")
+
+    internal fun sanitizeHandle(raw: String): String =
+        raw.removePrefix("@").trim().lowercase().replace(SANITIZE_REGEX, "_")
+
+    private fun platformFromCode(code: String): String? = when (code.lowercase()) {
+        "tt" -> "TIKTOK"
+        "tw" -> "TWITTER"
+        "ig" -> "INSTAGRAM"
+        "idn" -> "IDN"
+        "sr" -> "SHOWROOM"
+        else -> null
+    }
+
+    private fun platformFromSource(sourceUrl: String, postId: String): String? {
+        val s = sourceUrl.lowercase()
+        val pid = postId.lowercase()
+        return when {
+            pid.startsWith("tt_") || s.contains("tiktok.com") -> "TIKTOK"
+            pid.startsWith("tw_") || s.contains("twitter.com") || s.contains("x.com") -> "TWITTER"
+            pid.startsWith("ig_") || s.contains("instagram.com") -> "INSTAGRAM"
+            pid.startsWith("idn_") || s.contains("idn.app") -> "IDN"
+            pid.startsWith("sr_") || s.contains("showroom-live.com") -> "SHOWROOM"
+            else -> null
+        }
+    }
+
+    fun resolveOwningAccount(
+        localPath: String,
+        displayName: String,
+        relativeDir: String,
+        accounts: List<Account>,
+        posts: List<Post>,
+        recordings: List<Recording>,
+    ): Account? {
+        if (accounts.isEmpty()) return null
+        val byId = accounts.associateBy { it.id }
+
+        // 1. Cocokkan baris rekaman live langsung
+        val matchedRec = recordings.firstOrNull { rec ->
+            rec.filePath.isNotBlank() &&
+                (rec.filePath == localPath || (displayName.isNotBlank() && rec.filePath == displayName))
+        }
+        if (matchedRec != null) {
+            byId[matchedRec.accountId]?.let { return it }
+            val recHandle = sanitizeHandle(matchedRec.handle)
+            if (recHandle.isNotBlank()) {
+                accounts.firstOrNull { acc ->
+                    acc.platform.equals(matchedRec.platform, ignoreCase = true) &&
+                        sanitizeHandle(acc.handle) == recHandle
+                }?.let { return it }
+            }
+        }
+
+        // 2. Cocokkan baris postingan (termasuk unduhan manual yang author+platform-nya cocok akun pantauan)
+        val matchedPost = posts.firstOrNull { post ->
+            if (post.status == "DELETED" || post.filePaths.isBlank()) return@firstOrNull false
+            post.filePaths.lineSequence().map { it.trim() }.any { line ->
+                line.isNotEmpty() && (line == localPath || (displayName.isNotBlank() && line == displayName))
+            }
+        }
+        if (matchedPost != null) {
+            if (matchedPost.accountId > 0L) {
+                byId[matchedPost.accountId]?.let { return it }
+            }
+            val authorHandle = sanitizeHandle(matchedPost.author)
+            if (authorHandle.isNotBlank()) {
+                val postPlatform = platformFromSource(matchedPost.sourceUrl, matchedPost.postId)
+                if (postPlatform != null) {
+                    accounts.firstOrNull { acc ->
+                        acc.platform.equals(postPlatform, ignoreCase = true) &&
+                            sanitizeHandle(acc.handle) == authorHandle
+                    }?.let { return it }
+                }
+            }
+        }
+
+        // 3. Parse nama berkas standar `<plat>_<type>_<handle>_<hari>_<tgl>...`
+        val cleanStem = displayName.substringBeforeLast('.').trim()
+            .replace(DUP_PAREN_REGEX, "")
+            .trim()
+        val std = STD_NAME_REGEX.find(cleanStem)
+        if (std != null) {
+            val plat = platformFromCode(std.groupValues[1]) ?: return null
+            val fileHandle = sanitizeHandle(std.groupValues[3])
+            if (fileHandle.isNotBlank()) {
+                return accounts.firstOrNull { acc ->
+                    acc.platform.equals(plat, ignoreCase = true) &&
+                        sanitizeHandle(acc.handle) == fileHandle
+                }
+            }
+            return null
+        }
+
+        // 4. Fallback folder kreator lama hanya jika tidak ambigu di daftar akun
+        val folderHandle = relativeDir.trimEnd('/').substringAfterLast('/').let(::sanitizeHandle)
+        if (folderHandle.isNotBlank() && folderHandle !in IGNORED_DIRS) {
+            val candidates = accounts.filter { sanitizeHandle(it.handle) == folderHandle }
+            if (candidates.size == 1) return candidates[0]
+        }
+        return null
+    }
+
+    fun shouldDeleteLocalForEntry(
+        localPath: String,
+        displayName: String,
+        relativeDir: String,
+        accounts: List<Account>,
+        posts: List<Post>,
+        recordings: List<Recording>,
+    ): Boolean = resolveOwningAccount(
+        localPath = localPath,
+        displayName = displayName,
+        relativeDir = relativeDir,
+        accounts = accounts,
+        posts = posts,
+        recordings = recordings,
+    )?.deleteAfterUpload == true
 }

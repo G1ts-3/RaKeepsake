@@ -4,6 +4,9 @@ import id.rakeepsake.cloud.CloudSettings
 import id.rakeepsake.cloud.data.CloudUpload
 import id.rakeepsake.cloud.data.UploadState
 import id.rakeepsake.cloud.data.UploadStateConverters
+import id.rakeepsake.data.Account
+import id.rakeepsake.data.Post
+import id.rakeepsake.data.Recording
 import id.rakeepsake.util.Storage
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -107,9 +110,155 @@ class UploadWorkerRulesTest {
         assertFalse(def.autoUpload)
         assertTrue(def.wifiOnly)
         assertFalse(def.chargingOnly)
-        assertFalse(def.deleteAfterUpload)
         assertNull(def.driveFolderId)
         assertNull(def.connectedAccountEmail)
+    }
+
+    @Test
+    fun cloudLocalDeletePolicy_isolatesDeleteAfterUploadPerAccountAndPlatform() {
+        val ttKeep = Account(
+            id = 1L,
+            platform = "TIKTOK",
+            handle = "jkt48.aralie",
+            displayName = "Aralie",
+            deleteAfterUpload = false,
+        )
+        val igDelete = Account(
+            id = 2L,
+            platform = "INSTAGRAM",
+            handle = "jkt48.aralie",
+            displayName = "Aralie",
+            deleteAfterUpload = true,
+        )
+        val srDelete = Account(
+            id = 3L,
+            platform = "SHOWROOM",
+            handle = "JKT48_Ella",
+            displayName = "Ella",
+            deleteAfterUpload = true,
+        )
+        val accounts = listOf(ttKeep, igDelete, srDelete)
+
+        val postTtKeep = Post(
+            id = 10L,
+            postId = "tt_999",
+            accountId = 1L,
+            author = "jkt48.aralie",
+            filePaths = "content://media/external/video/media/10",
+            status = "DONE",
+        )
+        val postIgManual = Post(
+            id = 11L,
+            postId = "manual_ig_11",
+            accountId = 0L,
+            author = "@jkt48.aralie",
+            sourceUrl = "https://www.instagram.com/reel/C8AbCdEf/",
+            filePaths = "content://media/external/video/media/11",
+            status = "DONE",
+        )
+        val postExternal = Post(
+            id = 12L,
+            postId = "manual_12",
+            accountId = 0L,
+            author = "random_user",
+            sourceUrl = "https://example.org/clip",
+            filePaths = "content://media/external/video/media/12",
+            status = "DONE",
+        )
+        val recSr = Recording(
+            id = 20L,
+            accountId = 3L,
+            platform = "SHOWROOM",
+            handle = "JKT48_Ella",
+            startedAt = 1000L,
+            filePath = "content://media/external/video/media/20",
+            status = "DONE",
+        )
+
+        val posts = listOf(postTtKeep, postIgManual, postExternal)
+        val recordings = listOf(recSr)
+
+        // 1. Cocokkan persis baris Recording dengan akun auto-delete aktif -> hapus diizinkan
+        assertTrue(
+            CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = "content://media/external/video/media/20",
+                displayName = "sr_live_jkt48_ella_senin_22-12-2026.mp4",
+                relativeDir = "Movies/RaKeepsake/",
+                accounts = accounts,
+                posts = posts,
+                recordings = recordings,
+            ),
+        )
+
+        // 2. Same handle di TikTok (false) vs Instagram (true): Post ID / URI TikTok wajib ditahan!
+        assertFalse(
+            CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = "content://media/external/video/media/10",
+                displayName = "tt_post_jkt48.aralie_senin_22-12-2026.mp4",
+                relativeDir = "Movies/RaKeepsake/",
+                accounts = accounts,
+                posts = posts,
+                recordings = recordings,
+            ),
+        )
+
+        // 3. Unduhan manual IG dengan author akun yang sama (true) -> ikut terhapus sesuai opsi IG akunnya
+        assertTrue(
+            CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = "content://media/external/video/media/11",
+                displayName = "ig_post_jkt48.aralie_senin_22-12-2026.mp4",
+                relativeDir = "Movies/RaKeepsake/",
+                accounts = accounts,
+                posts = posts,
+                recordings = recordings,
+            ),
+        )
+
+        // 4. Penamaan standar tanpa baris Post/Recording tetap memisahkan platform (ig_ -> true, tt_ -> false)
+        assertTrue(
+            CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = "content://media/external/video/media/991",
+                displayName = "ig_story_jkt48.aralie_rabu_24-12-2026_02 (1).mp4",
+                relativeDir = "Pictures/RaKeepsake/",
+                accounts = accounts,
+                posts = emptyList(),
+                recordings = emptyList(),
+            ),
+        )
+        assertFalse(
+            CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = "content://media/external/video/media/992",
+                displayName = "tt_post_jkt48.aralie_rabu_24-12-2026_02.mp4",
+                relativeDir = "Movies/RaKeepsake/",
+                accounts = accounts,
+                posts = emptyList(),
+                recordings = emptyList(),
+            ),
+        )
+
+        // 5. Unduhan manual / eksternal tanpa akun pantauan tidak pernah boleh auto-hapus
+        assertFalse(
+            CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = "content://media/external/video/media/12",
+                displayName = "ext_post_external_senin_22-12-2026.mp4",
+                relativeDir = "Movies/RaKeepsake/",
+                accounts = accounts,
+                posts = posts,
+                recordings = recordings,
+            ),
+        )
+
+        // 6. Folder legacy ambigu (dipakai 2 platform untuk handle sama) tidak menghapus tanpa kepastian platform
+        assertFalse(
+            CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = "content://media/external/video/media/777",
+                displayName = "legacy_clip.mp4",
+                relativeDir = "Movies/RaKeepsake/jkt48.aralie/",
+                accounts = accounts,
+                posts = emptyList(),
+                recordings = emptyList(),
+            ),
+        )
     }
 
     @Test

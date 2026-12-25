@@ -68,6 +68,7 @@ data class Account(
     val recordLive: Boolean = true,
     val watchPosts: Boolean = false,
     val notifyOnly: Boolean = false,
+    val deleteAfterUpload: Boolean = false,
     val lastPostId: String? = null,
     val lastLiveAt: Long = 0,
     val createdAt: Long = System.currentTimeMillis(),
@@ -124,6 +125,9 @@ interface AccountDao {
 
     @Query("UPDATE accounts SET watchPosts = :watchPosts WHERE id IN (:ids) AND platform IN ('TIKTOK', 'TWITTER', 'INSTAGRAM')")
     suspend fun setWatchPostsBulk(ids: List<Long>, watchPosts: Boolean)
+
+    @Query("UPDATE accounts SET deleteAfterUpload = :deleteAfterUpload WHERE id IN (:ids)")
+    suspend fun setDeleteAfterUploadBulk(ids: List<Long>, deleteAfterUpload: Boolean)
 
     @Query("SELECT * FROM accounts WHERE id = :id")
     suspend fun byId(id: Long): Account?
@@ -221,6 +225,9 @@ interface RecordingDao {
     @Query("SELECT * FROM recordings ORDER BY startedAt DESC LIMIT :limit")
     fun recent(limit: Int = 200): Flow<List<Recording>>
 
+    @Query("SELECT * FROM recordings ORDER BY startedAt DESC")
+    suspend fun allOnce(): List<Recording>
+
     @Query("SELECT * FROM recordings WHERE status = 'RECORDING'")
     fun active(): Flow<List<Recording>>
 
@@ -276,9 +283,15 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
     }
 }
 
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE accounts ADD COLUMN deleteAfterUpload INTEGER NOT NULL DEFAULT 0")
+    }
+}
+
 @Database(
     entities = [Account::class, Post::class, Recording::class, CloudUpload::class],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 @TypeConverters(UploadStateConverters::class)
@@ -294,7 +307,7 @@ abstract class AppDatabase : RoomDatabase() {
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
     val db: AppDatabase = Room.databaseBuilder(appContext, AppDatabase::class.java, "rakeepsake.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
         .fallbackToDestructiveMigration()
         .build()
 
