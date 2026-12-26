@@ -121,5 +121,5 @@ Karena Apple tidak mengizinkan pemasangan berkas `.ipa` langsung dari Safari sep
 
 dibuat oleh [@G1ts-3](https://github.com/G1ts-3)
 
-<sub>© 2026 G1ts-3. All rights reserved.</sub>
+<sub>© 2026 G1ts-3. All rights reserved. · <a href="PRIVACY.md">Privacy Policy</a> · <a href="TERMS.md">Terms of Service</a></sub>
 </div>

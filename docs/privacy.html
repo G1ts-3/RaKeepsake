@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light dark">
+  <title>Privacy Policy — RaKeepsake</title>
+  <meta name="description" content="Kebijakan Privasi RaKeepsake dan kepatuhan Google API Services User Data Policy (Limited Use) untuk integrasi Google Drive.">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <a href="#main-content" class="skip-link">Lewati ke konten utama</a>
+
+  <header class="site-header">
+    <div class="container header-inner">
+      <a href="index.html" class="brand">
+        <span class="brand-mark" aria-hidden="true">Ra</span>
+        <span>RaKeepsake</span>
+      </a>
+      <nav aria-label="Utama">
+        <ul class="nav-list">
+          <li><a href="index.html" class="nav-link">Beranda</a></li>
+          <li><a href="privacy.html" class="nav-link" aria-current="page">Kebijakan Privasi</a></li>
+          <li><a href="terms.html" class="nav-link">Ketentuan Layanan</a></li>
+        </ul>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main-content" class="site-main" tabindex="-1">
+    <div class="container">
+      <section class="hero">
+        <h1>Privacy Policy / Kebijakan Privasi</h1>
+        <p class="lead">Penjelasan cara RaKeepsake menangani data perangkat lokal dan integrasi Google Drive OAuth.</p>
+        <p class="meta">Terakhir diperbarui: 26 Desember 2026</p>
+      </section>
+
+      <article class="card" lang="en">
+        <h2>English — Google API &amp; User Data Policy</h2>
+        <h3>1. Overview</h3>
+        <p>RaKeepsake is a personal archive app (Android &amp; iOS) without any developer-operated backend server, advertising SDK, or third-party analytics tracker.</p>
+
+        <h3>2. Data Stored Locally on Device</h3>
+        <ul>
+          <li>Monitored handles, archive history, preferences, and optional user-entered session credentials remain strictly on your device (Room Database and DataStore on Android; app sandbox on iOS).</li>
+          <li>Sensitive credentials are excluded from Android cloud auto-backup (<code>noBackupFilesDir</code>) and protected with <code>FLAG_SECURE</code> on settings views.</li>
+        </ul>
+
+        <h3>3. Google Drive Access &amp; Limited Use</h3>
+        <ul>
+          <li><strong>Scope Requested:</strong> RaKeepsake requests only <code>https://www.googleapis.com/auth/drive.file</code> (per-app file access). It only creates, uploads, verifies, and manages items created by RaKeepsake itself and cannot read or modify unrelated Drive files.</li>
+          <li><strong>Account Info &amp; Tokens:</strong> Your Google account email may be stored locally in app preferences solely to display connection status. OAuth access tokens remain in memory via Google Play Services Identity API and are never sent to third-party servers.</li>
+          <li><strong>Direct Transfers:</strong> Archives upload directly over HTTPS from your device to Google Drive REST API v3.</li>
+          <li><strong>Limited Use Compliance:</strong> RaKeepsake's use and transfer to any other app of information received from Google APIs will adhere to the <a href="https://developers.google.com/terms/api-services-user-data-policy">Google API Services User Data Policy</a>, including the Limited Use requirements.</li>
+        </ul>
+
+        <h3>4. Revocation &amp; Data Deletion</h3>
+        <p>You may disconnect Google Drive anytime inside the app's Settings screen, revoke access via <a href="https://myaccount.google.com/permissions">Google Account Permissions</a>, or clear local data and uninstall the app.</p>
+
+        <h3>5. Contact</h3>
+        <p>Questions or privacy requests: <a href="https://github.com/G1ts-3/RaKeepsake/issues">github.com/G1ts-3/RaKeepsake/issues</a></p>
+      </article>
+
+      <article class="card">
+        <h2>Bahasa Indonesia</h2>
+        <h3>1. Data Lokal di Perangkat</h3>
+        <p>Seluruh daftar akun pantauan, riwayat unduhan, pengaturan aplikasi, serta kredensial sesi opsional tersimpan <strong>hanya di perangkatmu</strong> tanpa dikirim ke server pengembang.</p>
+
+        <h3>2. Izin Google Drive (<code>drive.file</code>)</h3>
+        <ul>
+          <li>RaKeepsake hanya meminta akses terbatas <code>drive.file</code> untuk membuat folder dan mengunggah berkas milik aplikasi sendiri, bukan mengakses berkas pribadi lain di Google Drive-mu.</li>
+          <li>Email akun Google hanya disimpan lokal untuk tampilan status koneksi, sedangkan access token disimpan sementara di memori oleh Google Play Services.</li>
+          <li>Data tidak pernah dijual, dibagikan ke pihak ketiga, atau digunakan untuk iklan maupun analitik.</li>
+        </ul>
+
+        <h3>3. Penghapusan &amp; Pencabutan Izin</h3>
+        <p>Kamu dapat memutuskan koneksi Drive kapan saja di menu <strong>Setelan</strong> atau dari <a href="https://myaccount.google.com/permissions">Izin Akun Google</a>, serta menghapus seluruh data lokal dengan menghapus data aplikasi atau meng-uninstall RaKeepsake.</p>
+      </article>
+    </div>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>RaKeepsake · G1ts-3</span>
+      <span><a href="index.html">Beranda</a> · <a href="terms.html">Terms of Service</a></span>
+    </div>
+  </footer>
+</body>
+</html>
