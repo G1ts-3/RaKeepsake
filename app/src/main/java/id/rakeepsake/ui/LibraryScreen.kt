@@ -250,7 +250,30 @@ fun LibraryScreen(
     val cloudSettings by container.cloudSettingsFlow.collectAsState()
     val cloudUploads by container.cloudUploadsFlow.collectAsState()
     val cloudProgressMap by CloudUploadProgressHolder.progress.collectAsState()
-    val cloudByPath = remember(cloudUploads) { cloudUploads.associateBy { it.localPath } }
+    val cloudByPath = remember(
+        cloudUploads,
+        cloudSettings.cloudEnabled,
+        cloudSettings.connectedAccountEmail,
+        cloudSettings.lastConnectedEmail,
+    ) {
+        if (!cloudSettings.cloudEnabled) {
+            emptyMap()
+        } else {
+            cloudUploads.mapNotNull { row ->
+                if (row.state == UploadState.DONE &&
+                    !CloudUploadScheduler.isUploadedForAccount(
+                        row = row,
+                        activeEmail = cloudSettings.connectedAccountEmail,
+                        lastConnectedEmail = cloudSettings.lastConnectedEmail,
+                    )
+                ) {
+                    null
+                } else {
+                    row.localPath to row
+                }
+            }.toMap()
+        }
+    }
 
     val settings by container.settingsFlow.collectAsState()
     val favoriteMedia = settings.favoriteMedia

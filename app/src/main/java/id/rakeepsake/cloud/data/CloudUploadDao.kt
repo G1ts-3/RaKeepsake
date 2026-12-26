@@ -59,4 +59,19 @@ interface CloudUploadDao {
 
     @Query("DELETE FROM cloud_upload WHERE localPath = :localPath")
     suspend fun deleteByLocalPath(localPath: String)
+
+    @Query("SELECT COUNT(*) FROM cloud_upload WHERE state = :doneState AND (accountEmail IS NULL OR LOWER(accountEmail) != LOWER(:email))")
+    suspend fun countDoneNotOwnedBy(
+        email: String,
+        doneState: UploadState = UploadState.DONE,
+    ): Int
+
+    @Query("DELETE FROM cloud_upload WHERE accountEmail IS NULL OR LOWER(accountEmail) != LOWER(:email)")
+    suspend fun deleteNotOwnedBy(email: String)
+
+    @Query("UPDATE cloud_upload SET accountEmail = :email WHERE accountEmail IS NULL AND state = :doneState")
+    suspend fun assignLegacyDoneAccount(
+        email: String,
+        doneState: UploadState = UploadState.DONE,
+    )
 }

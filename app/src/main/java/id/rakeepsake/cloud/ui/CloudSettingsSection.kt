@@ -8,20 +8,30 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Cloud
 import androidx.compose.material.icons.filled.CloudDone
 import androidx.compose.material.icons.filled.CloudOff
+import androidx.compose.material.icons.filled.PersonAdd
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -29,8 +39,10 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -43,11 +55,19 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.google.android.gms.common.api.ApiException
+import kotlin.math.abs
 import id.rakeepsake.cloud.data.UploadState
 import id.rakeepsake.cloud.drive.GoogleAuthManager
 import id.rakeepsake.data.AppContainer
@@ -74,6 +94,7 @@ fun CloudSettingsSection(container: AppContainer) {
 
     var connecting by remember { mutableStateOf(false) }
     var disconnecting by remember { mutableStateOf(false) }
+    var showAccountChooser by remember { mutableStateOf(false) }
     var pendingPickedEmail by rememberSaveable { mutableStateOf<String?>(null) }
     var unregisteredSha1Dialog by remember { mutableStateOf<String?>(null) }
 
@@ -104,6 +125,18 @@ fun CloudSettingsSection(container: AppContainer) {
     fun formatAuthApiError(e: ApiException): GoogleAuthManager.AuthFailureInfo =
         GoogleAuthManager.classifyAuthorizationError(e, signingSha1)
 
+    fun showGrantToast(outcome: GoogleAuthManager.GrantOutcome, emailHint: String?) {
+        val msg = when {
+            !outcome.granted -> "Gagal mendapatkan izin Google Drive."
+            outcome.switchedAccount && outcome.queuedLocalCount > 0 ->
+                "Terhubung ke Drive baru (${emailHint ?: "akun Google"}). ${outcome.queuedLocalCount} berkas lokal mulai diunggah."
+            outcome.switchedAccount ->
+                "Terhubung ke akun Google baru (${emailHint ?: "akun Google"})."
+            else -> "Google Drive berhasil terhubung."
+        }
+        Toast.makeText(context, msg, if (outcome.switchedAccount) Toast.LENGTH_LONG else Toast.LENGTH_SHORT).show()
+    }
+
     val authLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult(),
     ) { activityResult ->
@@ -124,12 +157,8 @@ fun CloudSettingsSection(container: AppContainer) {
         scope.launch {
             try {
                 val res = container.googleAuthManager.getAuthorizationResultFromIntent(context, data)
-                val granted = container.googleAuthManager.onAuthorizationGranted(res, fallbackAccountEmail = pickedFallback)
-                Toast.makeText(
-                    context,
-                    if (granted) "Google Drive berhasil terhubung." else "Gagal mendapatkan izin Google Drive.",
-                    Toast.LENGTH_SHORT,
-                ).show()
+                val outcome = container.googleAuthManager.onAuthorizationGranted(res, fallbackAccountEmail = pickedFallback)
+                showGrantToast(outcome, pickedFallback)
             } catch (e: ApiException) {
                 val info = formatAuthApiError(e)
                 Log.w("CloudSettings", "authLauncher ApiException statusCode=${e.statusCode} kind=${info.kind} sha1=${info.signingSha1}")
@@ -148,6 +177,8 @@ fun CloudSettingsSection(container: AppContainer) {
     }
 
     fun authorizeAccount(accountEmail: String?) {
+        connecting = true
+        pendingPickedEmail = accountEmail
         scope.launch {
             try {
                 val authResult = container.googleAuthManager.requestAuthorization(
@@ -158,17 +189,13 @@ fun CloudSettingsSection(container: AppContainer) {
                     val sender = container.googleAuthManager.buildResolutionIntentSender(authResult)
                     authLauncher.launch(IntentSenderRequest.Builder(sender).build())
                 } else {
-                    val granted = container.googleAuthManager.onAuthorizationGranted(
+                    val outcome = container.googleAuthManager.onAuthorizationGranted(
                         authResult,
                         fallbackAccountEmail = accountEmail,
                     )
                     connecting = false
                     pendingPickedEmail = null
-                    Toast.makeText(
-                        context,
-                        if (granted) "Google Drive berhasil terhubung." else "Izin akses Drive belum diberikan.",
-                        Toast.LENGTH_SHORT,
-                    ).show()
+                    showGrantToast(outcome, accountEmail)
                 }
             } catch (e: ApiException) {
                 connecting = false
@@ -204,11 +231,11 @@ fun CloudSettingsSection(container: AppContainer) {
             Toast.makeText(context, "Akun Google tidak terbaca dari pemilih akun.", Toast.LENGTH_SHORT).show()
             return@rememberLauncherForActivityResult
         }
-        pendingPickedEmail = selectedEmail
+        scope.launch { container.cloudSettings.addKnownGoogleAccount(selectedEmail) }
         authorizeAccount(selectedEmail)
     }
 
-    fun startConnectFlow() {
+    fun launchSystemAccountPicker() {
         if (connecting || disconnecting) return
         connecting = true
         pendingPickedEmail = null
@@ -220,6 +247,11 @@ fun CloudSettingsSection(container: AppContainer) {
         } catch (_: ActivityNotFoundException) {
             authorizeAccount(accountEmail = if (cloud.cloudEnabled) cloud.connectedAccountEmail else null)
         }
+    }
+
+    fun startConnectFlow() {
+        if (connecting || disconnecting) return
+        showAccountChooser = true
     }
 
     SectionLabel("Cloud")
@@ -311,7 +343,17 @@ fun CloudSettingsSection(container: AppContainer) {
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                         ) {
-                            Text("Hubungkan Google Drive", style = MaterialTheme.typography.labelLarge)
+                            Text("Hubungkan Ulang", style = MaterialTheme.typography.labelLarge)
+                        }
+                    } else {
+                        OutlinedButton(
+                            enabled = !connecting && !disconnecting,
+                            onClick = { startConnectFlow() },
+                            border = BorderStroke(1.dp, Ra.colors.sun.copy(alpha = 0.6f)),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Text("Ganti Akun", style = MaterialTheme.typography.labelLarge, color = Ra.colors.sun)
                         }
                     }
                     OutlinedButton(
@@ -329,7 +371,7 @@ fun CloudSettingsSection(container: AppContainer) {
                         },
                         border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.55f)),
                         shape = RoundedCornerShape(12.dp),
-                        modifier = (if (hasNeedsReconnect) Modifier.weight(1f) else Modifier.fillMaxWidth()).heightIn(min = 48.dp),
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
                     ) {
                         Text(
                             "Putuskan",
@@ -383,6 +425,40 @@ fun CloudSettingsSection(container: AppContainer) {
         )
     }
 
+    if (showAccountChooser) {
+        val selectableAccounts = remember(cloud, showAccountChooser) {
+            container.googleAuthManager.listSelectableGoogleAccounts(cloud)
+        }
+        GoogleAccountChooserDialog(
+            accounts = selectableAccounts,
+            activeEmail = if (cloud.cloudEnabled) cloud.connectedAccountEmail else null,
+            lastUsedEmail = if (!cloud.cloudEnabled) cloud.lastConnectedEmail else null,
+            onSelectAccount = { pickedEmail ->
+                showAccountChooser = false
+                authorizeAccount(pickedEmail)
+            },
+            onPickFromDevice = {
+                showAccountChooser = false
+                launchSystemAccountPicker()
+            },
+            onDisconnect = if (cloud.cloudEnabled) {
+                {
+                    showAccountChooser = false
+                    disconnecting = true
+                    scope.launch {
+                        try {
+                            container.googleAuthManager.disconnect()
+                            Toast.makeText(context, "Koneksi Google Drive diputus.", Toast.LENGTH_SHORT).show()
+                        } finally {
+                            disconnecting = false
+                        }
+                    }
+                }
+            } else null,
+            onDismiss = { showAccountChooser = false },
+        )
+    }
+
     unregisteredSha1Dialog?.let { sha1 ->
         AlertDialog(
             onDismissRequest = { unregisteredSha1Dialog = null },
@@ -428,5 +504,291 @@ fun CloudSettingsSection(container: AppContainer) {
                 }
             },
         )
+    }
+}
+
+@Composable
+private fun GoogleAccountChooserDialog(
+    accounts: List<String>,
+    activeEmail: String?,
+    lastUsedEmail: String?,
+    onSelectAccount: (String) -> Unit,
+    onPickFromDevice: () -> Unit,
+    onDisconnect: (() -> Unit)?,
+    onDismiss: () -> Unit,
+) {
+    val heroEmail = activeEmail?.takeIf { it.isNotBlank() }
+        ?: lastUsedEmail?.takeIf { it.isNotBlank() }
+        ?: accounts.firstOrNull()
+    val otherAccounts = remember(accounts, heroEmail) {
+        accounts.filterNot { heroEmail != null && it.equals(heroEmail, ignoreCase = true) }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Surface(
+            color = Ra.colors.surface,
+            shape = RoundedCornerShape(28.dp),
+            border = BorderStroke(1.dp, Ra.colors.outline.copy(alpha = 0.65f)),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 20.dp)
+                .widthIn(max = 420.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Box(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        text = "Akun Google Drive",
+                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        color = Ra.colors.text,
+                        modifier = Modifier.align(Alignment.Center),
+                    )
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.align(Alignment.CenterEnd).size(36.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Tutup",
+                            tint = Ra.colors.textSecondary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+
+                if (heroEmail != null) {
+                    val isHeroConnected = activeEmail != null && heroEmail.equals(activeEmail, ignoreCase = true)
+                    Surface(
+                        color = Ra.colors.surfaceAlt,
+                        shape = RoundedCornerShape(22.dp),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isHeroConnected) Ra.colors.sun.copy(alpha = 0.55f) else Ra.colors.outline.copy(alpha = 0.45f),
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(22.dp))
+                            .clickable { onSelectAccount(heroEmail) },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            GoogleAccountAvatar(email = heroEmail, size = 46.dp, highlighted = isHeroConnected)
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    Text(
+                                        text = formatGoogleDisplayName(heroEmail),
+                                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = Ra.colors.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    Surface(
+                                        color = if (isHeroConnected) Ra.colors.sunSoft else Ra.colors.surfaceHigh,
+                                        shape = RoundedCornerShape(8.dp),
+                                    ) {
+                                        Text(
+                                            text = if (isHeroConnected) "Aktif" else "Terakhir dipakai",
+                                            style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = if (isHeroConnected) Ra.colors.sun else Ra.colors.textMuted,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = heroEmail,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Ra.colors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val totalRows = otherAccounts.size + 1
+                    otherAccounts.forEachIndexed { idx, email ->
+                        val itemShape = stackedSegmentShape(index = idx, total = totalRows)
+                        Surface(
+                            color = Ra.colors.surfaceAlt,
+                            shape = itemShape,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(itemShape)
+                                .clickable { onSelectAccount(email) },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                GoogleAccountAvatar(email = email, size = 36.dp, highlighted = false)
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                    Text(
+                                        text = formatGoogleDisplayName(email),
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = Ra.colors.text,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = email,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Ra.colors.textMuted,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val addShape = stackedSegmentShape(index = otherAccounts.size, total = totalRows)
+                    Surface(
+                        color = Ra.colors.surfaceAlt,
+                        shape = addShape,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(addShape)
+                            .clickable(onClick = onPickFromDevice),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(36.dp)
+                                    .clip(CircleShape)
+                                    .background(Ra.colors.sunSoft),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PersonAdd,
+                                    contentDescription = null,
+                                    tint = Ra.colors.sun,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+                                Text(
+                                    text = "Pilih / tambahkan akun Google lain",
+                                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                    color = Ra.colors.text,
+                                )
+                                Text(
+                                    text = "Lihat semua akun di perangkat atau masuk akun baru",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Ra.colors.textMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                if (onDisconnect != null) {
+                    Surface(
+                        color = Ra.colors.surfaceAlt,
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.45f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(20.dp))
+                            .clickable(onClick = onDisconnect),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.CloudOff,
+                                contentDescription = null,
+                                tint = Ra.colors.danger,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(
+                                text = "Putuskan koneksi Google Drive",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Ra.colors.danger,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun GoogleAccountAvatar(
+    email: String,
+    size: Dp,
+    highlighted: Boolean,
+) {
+    val palette = listOf(
+        Color(0xFF4285F4),
+        Color(0xFF0F9D58),
+        Color(0xFFE06C75),
+        Color(0xFFAB47BC),
+        Color(0xFF26A69A),
+        Color(0xFFE67C2B),
+    )
+    val bgColor = remember(email) { palette[abs(email.lowercase().hashCode()) % palette.size] }
+    val initial = remember(email) { email.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "G" }
+
+    Box(
+        modifier = Modifier
+            .size(size)
+            .then(
+                if (highlighted) {
+                    Modifier
+                        .clip(CircleShape)
+                        .background(Ra.colors.sun)
+                        .padding(2.dp)
+                } else {
+                    Modifier
+                },
+            )
+            .clip(CircleShape)
+            .background(bgColor),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = initial,
+            style = if (size >= 44.dp) MaterialTheme.typography.titleMedium else MaterialTheme.typography.labelLarge,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+        )
+    }
+}
+
+private fun formatGoogleDisplayName(email: String): String =
+    email.substringBefore('@').ifBlank { email }
+
+private fun stackedSegmentShape(index: Int, total: Int): RoundedCornerShape {
+    val large = 20.dp
+    val small = 6.dp
+    return when {
+        total <= 1 -> RoundedCornerShape(large)
+        index == 0 -> RoundedCornerShape(topStart = large, topEnd = large, bottomStart = small, bottomEnd = small)
+        index == total - 1 -> RoundedCornerShape(topStart = small, topEnd = small, bottomStart = large, bottomEnd = large)
+        else -> RoundedCornerShape(small)
     }
 }

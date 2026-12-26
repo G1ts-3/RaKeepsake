@@ -84,6 +84,21 @@ internal data class LocalMediaMeta(
 
 object CloudUploadScheduler {
 
+    internal fun isUploadedForAccount(
+        row: CloudUpload?,
+        activeEmail: String?,
+        lastConnectedEmail: String?,
+    ): Boolean {
+        if (row == null || row.state != UploadState.DONE) return false
+        val active = activeEmail?.trim()?.takeIf { it.isNotEmpty() } ?: return true
+        val rowOwner = row.accountEmail?.trim()?.takeIf { it.isNotEmpty() }
+        if (rowOwner != null) {
+            return rowOwner.equals(active, ignoreCase = true)
+        }
+        val legacyOwner = lastConnectedEmail?.trim()?.takeIf { it.isNotEmpty() }
+        return legacyOwner != null && legacyOwner.equals(active, ignoreCase = true)
+    }
+
     internal fun uniqueWorkName(localPath: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(localPath.toByteArray(Charsets.UTF_8))
         val hex = digest.joinToString("") { "%02x".format(it) }.take(24)
@@ -156,14 +171,20 @@ object CloudUploadScheduler {
             return false
         }
 
-        if (existing?.state == UploadState.DONE && !forceReset) {
+        val uploadedByCurrentAccount = isUploadedForAccount(
+            row = existing,
+            activeEmail = snap.connectedAccountEmail,
+            lastConnectedEmail = snap.lastConnectedEmail,
+        )
+        if (uploadedByCurrentAccount && !forceReset) {
             return false
         }
         if (existing?.state == UploadState.UPLOADING && !forceReset) {
             return false
         }
 
-        val shouldResetAttempts = forceReset || existing == null || existing.state in setOf(
+        val shouldResetRemote = forceReset || !uploadedByCurrentAccount
+        val shouldResetAttempts = shouldResetRemote || existing == null || existing.state in setOf(
             UploadState.FAILED,
             UploadState.NEEDS_RECONNECT,
             UploadState.QUOTA_FULL,
@@ -175,10 +196,11 @@ object CloudUploadScheduler {
                 mimeType = resolvedMime,
                 sizeBytes = resolvedSize,
                 state = UploadState.QUEUED,
-                remoteId = if (forceReset) null else existing?.remoteId,
-                sessionUri = existing?.sessionUri,
+                remoteId = if (shouldResetRemote) null else existing?.remoteId,
+                sessionUri = if (shouldResetRemote) null else existing?.sessionUri,
                 attempts = if (shouldResetAttempts) 0 else existing!!.attempts,
                 lastError = null,
+                accountEmail = snap.connectedAccountEmail,
                 updatedAt = System.currentTimeMillis(),
             ),
         )
@@ -236,7 +258,9 @@ object CloudUploadScheduler {
         val accounts = container.db.accounts().allOnce()
         if (accounts.none { it.deleteAfterUpload }) return false
 
-        val doneRows = container.db.cloudUploads().allOnce().filter { it.state == UploadState.DONE }
+        val doneRows = container.db.cloudUploads().allOnce().filter {
+            isUploadedForAccount(it, snap.connectedAccountEmail, snap.lastConnectedEmail)
+        }
         if (doneRows.isEmpty()) return false
 
         val entries = container.libraryEntries.value ?: Storage.queryLibrary(appCtx)
@@ -274,11 +298,10 @@ object CloudUploadScheduler {
         for (entry in entries) {
             val key = entry.uri.toString()
             val cur = existingByPath[key]
-            val skip = cur != null && cur.state in setOf(
-                UploadState.DONE,
-                UploadState.QUEUED,
-                UploadState.UPLOADING,
-            )
+            val skip = cur != null && (
+                isUploadedForAccount(cur, snap.connectedAccountEmail, snap.lastConnectedEmail) ||
+                    cur.state in setOf(UploadState.QUEUED, UploadState.UPLOADING)
+                )
             if (skip) continue
             if (enqueue(appCtx, key, entry.name, entry.mime, entry.size, forceReset = false)) {
                 queuedCount++

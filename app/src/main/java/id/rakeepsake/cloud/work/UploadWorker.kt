@@ -117,6 +117,7 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
                 state = UploadState.UPLOADING,
                 attempts = nextAttempt,
                 lastError = null,
+                accountEmail = settingsSnap.connectedAccountEmail ?: entry.accountEmail,
                 updatedAt = System.currentTimeMillis(),
             ),
         )
@@ -153,6 +154,9 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
             when (container.storageProvider.verifyDetailed(remoteId, registeredSize)) {
                 VerifyOutcome.VERIFIED -> {
                     val latestBeforeDone = dao.byLocalPath(localPath) ?: entry
+                    val currentEmail = container.cloudSettings.snapshot().connectedAccountEmail
+                        ?: settingsSnap.connectedAccountEmail
+                        ?: latestBeforeDone.accountEmail
                     dao.upsert(
                         latestBeforeDone.copy(
                             displayName = resolvedName,
@@ -163,6 +167,7 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
                             sessionUri = null,
                             attempts = nextAttempt,
                             lastError = null,
+                            accountEmail = currentEmail,
                             updatedAt = System.currentTimeMillis(),
                         ),
                     )

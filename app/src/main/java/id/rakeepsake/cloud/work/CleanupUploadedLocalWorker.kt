@@ -33,7 +33,9 @@ class CleanupUploadedLocalWorker(appContext: Context, params: WorkerParameters) 
         }
 
         val dao = container.db.cloudUploads()
-        val doneRows = dao.allOnce().filter { it.state == UploadState.DONE }
+        val doneRows = dao.allOnce().filter {
+            CloudUploadScheduler.isUploadedForAccount(it, snap.connectedAccountEmail, snap.lastConnectedEmail)
+        }
         if (doneRows.isEmpty()) {
             return@withContext Result.success()
         }

@@ -184,5 +184,33 @@ class DriveStorageProviderTest {
         assertFalse(GoogleAuthManager.didAccountSwitch("Sama@gmail.com", "sama@gmail.com"))
         assertFalse(GoogleAuthManager.didAccountSwitch(null, "baru@gmail.com"))
         assertEquals(null, GoogleAuthManager.extractSelectedAccountName(null))
+
+        assertTrue(GoogleAuthManager.shouldResetUploadsForAccount("lama@gmail.com", "baru@gmail.com", 0))
+        assertTrue(GoogleAuthManager.shouldResetUploadsForAccount(null, "baru@gmail.com", 3))
+        assertFalse(GoogleAuthManager.shouldResetUploadsForAccount("sama@gmail.com", "sama@gmail.com", 0))
+
+        assertEquals(
+            listOf("a@gmail.com", "b@gmail.com", "c@gmail.com"),
+            GoogleAuthManager.mergeAccountEmails(
+                listOf("a@gmail.com", null, "  "),
+                listOf("A@gmail.com", "b@gmail.com"),
+                listOf("c@gmail.com"),
+            ),
+        )
+
+        val rowAkunA = id.rakeepsake.cloud.data.CloudUpload(
+            localPath = "content://media/1",
+            displayName = "vid1.mp4",
+            mimeType = "video/mp4",
+            sizeBytes = 1024L,
+            state = id.rakeepsake.cloud.data.UploadState.DONE,
+            accountEmail = "lama@gmail.com",
+        )
+        assertTrue(id.rakeepsake.cloud.work.CloudUploadScheduler.isUploadedForAccount(rowAkunA, "lama@gmail.com", null))
+        assertFalse(id.rakeepsake.cloud.work.CloudUploadScheduler.isUploadedForAccount(rowAkunA, "baru@gmail.com", "lama@gmail.com"))
+
+        val legacyNullRow = rowAkunA.copy(accountEmail = null)
+        assertFalse(id.rakeepsake.cloud.work.CloudUploadScheduler.isUploadedForAccount(legacyNullRow, "baru@gmail.com", null))
+        assertTrue(id.rakeepsake.cloud.work.CloudUploadScheduler.isUploadedForAccount(legacyNullRow, "lama@gmail.com", "lama@gmail.com"))
     }
 }

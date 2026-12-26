@@ -22,6 +22,7 @@ import com.google.android.gms.tasks.Task
 import id.rakeepsake.cloud.CloudSettings
 import id.rakeepsake.cloud.data.CloudUploadDao
 import id.rakeepsake.cloud.data.UploadState
+import id.rakeepsake.cloud.work.CloudUploadScheduler
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.suspendCancellableCoroutine
 import java.security.MessageDigest
@@ -48,6 +49,12 @@ class GoogleAuthManager(
         val kind: AuthFailureKind,
         val userMessage: String,
         val signingSha1: String? = null,
+    )
+
+    data class GrantOutcome(
+        val granted: Boolean,
+        val switchedAccount: Boolean = false,
+        val queuedLocalCount: Int = 0,
     )
 
     companion object {
@@ -120,6 +127,27 @@ class GoogleAuthManager(
             !previousEmail.isNullOrBlank() &&
                 !nextEmail.isNullOrBlank() &&
                 !previousEmail.trim().equals(nextEmail.trim(), ignoreCase = true)
+
+        internal fun shouldResetUploadsForAccount(
+            previousRefEmail: String?,
+            nextEmail: String?,
+            foreignDoneCount: Int,
+        ): Boolean = didAccountSwitch(previousRefEmail, nextEmail) ||
+            (!nextEmail.isNullOrBlank() && foreignDoneCount > 0)
+
+        internal fun mergeAccountEmails(vararg sources: Collection<String?>): List<String> {
+            val seen = HashSet<String>()
+            val out = ArrayList<String>()
+            for (src in sources) {
+                for (raw in src) {
+                    val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: continue
+                    if (seen.add(clean.lowercase())) {
+                        out.add(clean)
+                    }
+                }
+            }
+            return out
+        }
 
         @Suppress("DEPRECATION")
         fun readSigningCertSha1(context: Context): String? = runCatching {
@@ -232,27 +260,68 @@ class GoogleAuthManager(
         cloudSettings.setConnectedAccountEmail(email)
     }
 
-    /** Menandai sesi terhubung & menyimpan email akun (jika tersedia) setelah otorisasi UI berhasil. */
+    fun listSelectableGoogleAccounts(snapshot: CloudSettings.Snapshot): List<String> {
+        val visibleDeviceEmails = runCatching {
+            AccountManager.get(appContext)
+                .getAccountsByType("com.google")
+                .map { it.name }
+        }.getOrDefault(emptyList())
+        return mergeAccountEmails(
+            listOf(snapshot.connectedAccountEmail, snapshot.lastConnectedEmail),
+            snapshot.knownGoogleAccounts.sorted(),
+            visibleDeviceEmails.sorted(),
+        )
+    }
+
+    /** Menandai sesi terhubung, mereset status upload akun lama bila berganti akun, & mengantrekan ulang file lokal. */
     suspend fun onAuthorizationGranted(
         result: AuthorizationResult,
         fallbackAccountEmail: String? = null,
-    ): Boolean {
+    ): GrantOutcome {
         val tokenPresent = !result.accessToken.isNullOrBlank()
-        if (!tokenPresent) return false
-        val previousEmail = cloudSettings.snapshot().connectedAccountEmail
+        if (!tokenPresent) return GrantOutcome(granted = false)
+        val snapBefore = cloudSettings.snapshot()
         val resolvedEmail = resolveGrantedAccountEmail(
             googleSignInEmail = extractAuthorizedEmail(result),
             pickedEmail = fallbackAccountEmail,
         )
-        if (didAccountSwitch(previousEmail, resolvedEmail)) {
+        val previousRefEmail = snapBefore.connectedAccountEmail ?: snapBefore.lastConnectedEmail
+        val switched = didAccountSwitch(previousRefEmail, resolvedEmail)
+
+        if (!previousRefEmail.isNullOrBlank() && !switched &&
+            (resolvedEmail == null || resolvedEmail.equals(previousRefEmail, ignoreCase = true))
+        ) {
+            cloudUploadDao.assignLegacyDoneAccount(previousRefEmail)
+        }
+
+        val foreignDoneCount = if (resolvedEmail != null) {
+            cloudUploadDao.countDoneNotOwnedBy(resolvedEmail)
+        } else 0
+        val needRequeueForAccount = shouldResetUploadsForAccount(
+            previousRefEmail = previousRefEmail,
+            nextEmail = resolvedEmail,
+            foreignDoneCount = foreignDoneCount,
+        )
+        if (needRequeueForAccount) {
             cloudSettings.setDriveFolderId(null)
+            if (resolvedEmail != null) {
+                cloudUploadDao.deleteNotOwnedBy(resolvedEmail)
+            }
         }
         if (resolvedEmail != null) {
             saveConnectedAccountEmail(resolvedEmail)
         }
         cloudSettings.setCloudEnabled(true)
         cloudUploadDao.resetState(UploadState.NEEDS_RECONNECT, UploadState.PENDING)
-        return true
+
+        val queued = if (needRequeueForAccount) {
+            runCatching { CloudUploadScheduler.enqueueAllPending(appContext) }.getOrDefault(0)
+        } else 0
+        return GrantOutcome(
+            granted = true,
+            switchedAccount = needRequeueForAccount,
+            queuedLocalCount = queued,
+        )
     }
 
     /** Menghapus cache token akses di Google Play Services (dipakai saat HTTP 401 untuk 1x refresh). */

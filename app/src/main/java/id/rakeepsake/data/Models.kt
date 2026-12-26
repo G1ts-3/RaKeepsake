@@ -289,9 +289,15 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
     }
 }
 
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override fun migrate(db: SupportSQLiteDatabase) {
+        db.execSQL("ALTER TABLE cloud_upload ADD COLUMN accountEmail TEXT")
+    }
+}
+
 @Database(
     entities = [Account::class, Post::class, Recording::class, CloudUpload::class],
-    version = 5,
+    version = 6,
     exportSchema = false,
 )
 @TypeConverters(UploadStateConverters::class)
@@ -307,7 +313,7 @@ abstract class AppDatabase : RoomDatabase() {
 class AppContainer(context: Context) {
     val appContext: Context = context.applicationContext
     val db: AppDatabase = Room.databaseBuilder(appContext, AppDatabase::class.java, "rakeepsake.db")
-        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+        .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
         .fallbackToDestructiveMigration()
         .build()
 

@@ -16,5 +16,6 @@ data class CloudUpload(
     val sessionUri: String? = null,
     val attempts: Int = 0,
     val lastError: String? = null,
+    val accountEmail: String? = null,
     val updatedAt: Long = System.currentTimeMillis(),
 )

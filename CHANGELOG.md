@@ -1,5 +1,16 @@
 # Catatan Rilis RaKeepsake
 
+## v0.3.14
+
+### Ditambahkan
+- Tampilan baru `GoogleAccountChooserDialog` bergaya kartu gelap bertumpuk (avatar inisial, badge status aktif/terakhir dipakai, daftar akun tersimpan, opsi pilih/tambah akun dari perangkat, dan tombol putuskan terpisah) untuk menggantikan dialog radio lama.
+- Tombol **Ganti Akun** langsung di **Setelan → Cloud** saat Google Drive sedang terhubung.
+- Pelacakan kepemilikan akun pada setiap entri unggahan (`CloudUpload.accountEmail`) beserta `lastConnectedEmail` & `knownGoogleAccounts` di penyimpanan lokal.
+
+### Diubah & Diperbaiki
+- Ketika menghubungkan atau berpindah ke akun Google Drive yang berbeda, status `DONE` dari akun lama dibersihkan otomatis dari basis data (berkas lokal tetap aman) dan seluruh berkas yang masih tersimpan di perangkat langsung diantrekan ulang untuk diunggah ke Google Drive akun baru.
+- Memperbaiki tampilan lencana status Google Drive pada tab Pustaka agar selalu menyesuaikan akun Drive yang sedang aktif.
+
 ## v0.3.13
 
 ### Ditambahkan
