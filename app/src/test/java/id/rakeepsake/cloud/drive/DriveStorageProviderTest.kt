@@ -165,4 +165,24 @@ class DriveStorageProviderTest {
         assertEquals(GoogleAuthManager.AuthFailureKind.OTHER, other.kind)
         assertTrue(other.userMessage.contains("INTERNAL_ERROR"))
     }
+
+    @Test
+    fun googleAuthAccountSelectionHelpers_handleFallbackAndAccountSwitch() {
+        assertEquals(
+            "baru@gmail.com",
+            GoogleAuthManager.resolveGrantedAccountEmail(googleSignInEmail = null, pickedEmail = " baru@gmail.com "),
+        )
+        assertEquals(
+            "resmi@gmail.com",
+            GoogleAuthManager.resolveGrantedAccountEmail(googleSignInEmail = " resmi@gmail.com ", pickedEmail = "baru@gmail.com"),
+        )
+        assertEquals(
+            null,
+            GoogleAuthManager.resolveGrantedAccountEmail(googleSignInEmail = "  ", pickedEmail = null),
+        )
+        assertTrue(GoogleAuthManager.didAccountSwitch("lama@gmail.com", "baru@gmail.com"))
+        assertFalse(GoogleAuthManager.didAccountSwitch("Sama@gmail.com", "sama@gmail.com"))
+        assertFalse(GoogleAuthManager.didAccountSwitch(null, "baru@gmail.com"))
+        assertEquals(null, GoogleAuthManager.extractSelectedAccountName(null))
+    }
 }

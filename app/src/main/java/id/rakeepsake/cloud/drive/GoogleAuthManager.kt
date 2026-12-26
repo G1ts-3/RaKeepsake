@@ -1,6 +1,7 @@
 package id.rakeepsake.cloud.drive
 
 import android.accounts.Account
+import android.accounts.AccountManager
 import android.content.Context
 import android.content.Intent
 import android.content.IntentSender
@@ -13,6 +14,7 @@ import com.google.android.gms.auth.api.identity.AuthorizationResult
 import com.google.android.gms.auth.api.identity.ClearTokenRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.auth.api.identity.RevokeAccessRequest
+import com.google.android.gms.common.AccountPicker
 import com.google.android.gms.common.api.ApiException
 import com.google.android.gms.common.api.CommonStatusCodes
 import com.google.android.gms.common.api.Scope
@@ -105,6 +107,20 @@ class GoogleAuthManager(
                 signingSha1 = signingSha1,
             )
 
+        internal fun extractSelectedAccountName(data: Intent?): String? =
+            data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME)?.trim()?.takeIf { it.isNotEmpty() }
+
+        internal fun resolveGrantedAccountEmail(
+            googleSignInEmail: String?,
+            pickedEmail: String?,
+        ): String? = googleSignInEmail?.trim()?.takeIf { it.isNotEmpty() }
+            ?: pickedEmail?.trim()?.takeIf { it.isNotEmpty() }
+
+        internal fun didAccountSwitch(previousEmail: String?, nextEmail: String?): Boolean =
+            !previousEmail.isNullOrBlank() &&
+                !nextEmail.isNullOrBlank() &&
+                !previousEmail.trim().equals(nextEmail.trim(), ignoreCase = true)
+
         @Suppress("DEPRECATION")
         fun readSigningCertSha1(context: Context): String? = runCatching {
             val pm = context.packageManager
@@ -177,9 +193,28 @@ class GoogleAuthManager(
         return token
     }
 
+    /** Membentuk Intent pemilih akun Google Android agar pengguna selalu dapat memilih / mengganti akun. */
+    fun buildChooseGoogleAccountIntent(selectedEmailHint: String? = null): Intent {
+        val builder = AccountPicker.AccountChooserOptions.Builder()
+            .setAllowableAccountsTypes(listOf("com.google"))
+            .setAlwaysShowAccountPicker(true)
+            .setTitleOverrideText("Pilih akun Google Drive")
+        selectedEmailHint?.trim()?.takeIf { it.isNotEmpty() }?.let { email ->
+            builder.setSelectedAccount(Account(email, "com.google"))
+        }
+        return AccountPicker.newChooseAccountIntent(builder.build())
+    }
+
     /** Memulai permintaan otorisasi penuh (dipakai dari UI saat pengguna menekan Hubungkan). */
-    suspend fun requestAuthorization(context: Context = appContext): AuthorizationResult =
-        authorizeInternal(context, emailHint = null)
+    suspend fun requestAuthorization(
+        context: Context = appContext,
+        accountEmail: String? = null,
+        forceSelectPrompt: Boolean = accountEmail.isNullOrBlank(),
+    ): AuthorizationResult = authorizeInternal(
+        context = context,
+        emailHint = accountEmail,
+        forceSelectPrompt = forceSelectPrompt,
+    )
 
     /** Mengubah [AuthorizationResult] berstatus `hasResolution()` menjadi [IntentSender] untuk Activity launcher. */
     fun buildResolutionIntentSender(result: AuthorizationResult): IntentSender {
@@ -198,10 +233,23 @@ class GoogleAuthManager(
     }
 
     /** Menandai sesi terhubung & menyimpan email akun (jika tersedia) setelah otorisasi UI berhasil. */
-    suspend fun onAuthorizationGranted(result: AuthorizationResult): Boolean {
+    suspend fun onAuthorizationGranted(
+        result: AuthorizationResult,
+        fallbackAccountEmail: String? = null,
+    ): Boolean {
         val tokenPresent = !result.accessToken.isNullOrBlank()
         if (!tokenPresent) return false
-        persistAccountEmailIfPresent(result)
+        val previousEmail = cloudSettings.snapshot().connectedAccountEmail
+        val resolvedEmail = resolveGrantedAccountEmail(
+            googleSignInEmail = extractAuthorizedEmail(result),
+            pickedEmail = fallbackAccountEmail,
+        )
+        if (didAccountSwitch(previousEmail, resolvedEmail)) {
+            cloudSettings.setDriveFolderId(null)
+        }
+        if (resolvedEmail != null) {
+            saveConnectedAccountEmail(resolvedEmail)
+        }
         cloudSettings.setCloudEnabled(true)
         cloudUploadDao.resetState(UploadState.NEEDS_RECONNECT, UploadState.PENDING)
         return true
@@ -218,18 +266,34 @@ class GoogleAuthManager(
 
     /**
      * Memutus koneksi Google Drive:
+     * bersihkan cache access token lokal (`clearToken`), cabut akses di Google Play Services (`revokeAccess`),
      * hapus status terhubung di [CloudSettings], batalkan seluruh worker upload,
      * dan ubah antrean yang belum `DONE` menjadi [UploadState.NEEDS_RECONNECT].
      */
     suspend fun disconnect() {
-        val email = cloudSettings.snapshot().connectedAccountEmail
-        if (!email.isNullOrBlank()) {
+        val storedEmail = cloudSettings.snapshot().connectedAccountEmail
+        val silentResult = runCatching {
+            authorizeInternal(appContext, emailHint = storedEmail, forceSelectPrompt = false)
+        }.getOrNull()
+        val cachedToken = silentResult?.accessToken?.takeIf { it.isNotBlank() }
+        val detectedEmail = extractAuthorizedEmail(silentResult)
+
+        if (!cachedToken.isNullOrBlank()) {
+            invalidateAccessToken(appContext, cachedToken)
+        }
+        val emailsToRevoke = linkedSetOf<String>().apply {
+            storedEmail?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+            detectedEmail?.trim()?.takeIf { it.isNotEmpty() }?.let { add(it) }
+        }
+        for (email in emailsToRevoke) {
             runCatching {
                 val req = RevokeAccessRequest.builder()
                     .setScopes(listOf(Scope(DRIVE_FILE_SCOPE)))
                     .setAccount(Account(email, "com.google"))
                     .build()
                 Identity.getAuthorizationClient(appContext).revokeAccess(req).awaitTask()
+            }.onFailure { err ->
+                Log.w(TAG, "revokeAccess gagal ($email): ${err.message}")
             }
         }
         WorkManager.getInstance(appContext).cancelAllWorkByTag(CLOUD_UPLOAD_WORK_TAG)
@@ -237,20 +301,31 @@ class GoogleAuthManager(
         cloudUploadDao.markUnfinishedAs(UploadState.NEEDS_RECONNECT, MSG_AUTH_LOST)
     }
 
-    private suspend fun authorizeInternal(context: Context, emailHint: String?): AuthorizationResult {
+    private suspend fun authorizeInternal(
+        context: Context,
+        emailHint: String?,
+        forceSelectPrompt: Boolean = false,
+    ): AuthorizationResult {
         val reqBuilder = AuthorizationRequest.builder()
             .setRequestedScopes(listOf(Scope(DRIVE_FILE_SCOPE)))
         if (!emailHint.isNullOrBlank()) {
             reqBuilder.setAccount(Account(emailHint, "com.google"))
+        } else if (forceSelectPrompt) {
+            reqBuilder.setPrompt(AuthorizationRequest.Prompt.SELECT_ACCOUNT)
         }
         val req = reqBuilder.build()
         return Identity.getAuthorizationClient(context).authorize(req).awaitTask()
     }
 
-    private suspend fun persistAccountEmailIfPresent(result: AuthorizationResult) {
-        val email = runCatching { result.toGoogleSignInAccount()?.email }
+    @Suppress("DEPRECATION")
+    private fun extractAuthorizedEmail(result: AuthorizationResult?): String? =
+        runCatching { result?.toGoogleSignInAccount()?.email }
             .getOrNull()
-            ?.takeIf { it.isNotBlank() }
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    private suspend fun persistAccountEmailIfPresent(result: AuthorizationResult) {
+        val email = extractAuthorizedEmail(result)
         if (email != null) {
             saveConnectedAccountEmail(email)
         }

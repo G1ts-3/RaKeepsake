@@ -1,6 +1,7 @@
 package id.rakeepsake.cloud.ui
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.util.Log
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -38,6 +39,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,6 +74,7 @@ fun CloudSettingsSection(container: AppContainer) {
 
     var connecting by remember { mutableStateOf(false) }
     var disconnecting by remember { mutableStateOf(false) }
+    var pendingPickedEmail by rememberSaveable { mutableStateOf<String?>(null) }
     var unregisteredSha1Dialog by remember { mutableStateOf<String?>(null) }
 
     var signingSha1 by remember { mutableStateOf<String?>(null) }
@@ -105,8 +108,10 @@ fun CloudSettingsSection(container: AppContainer) {
         ActivityResultContracts.StartIntentSenderForResult(),
     ) { activityResult ->
         val data = activityResult.data
+        val pickedFallback = pendingPickedEmail
         if (data == null) {
             connecting = false
+            pendingPickedEmail = null
             val msg = if (activityResult.resultCode == Activity.RESULT_CANCELED) {
                 "Otorisasi Google Drive dibatalkan."
             } else {
@@ -119,7 +124,7 @@ fun CloudSettingsSection(container: AppContainer) {
         scope.launch {
             try {
                 val res = container.googleAuthManager.getAuthorizationResultFromIntent(context, data)
-                val granted = container.googleAuthManager.onAuthorizationGranted(res)
+                val granted = container.googleAuthManager.onAuthorizationGranted(res, fallbackAccountEmail = pickedFallback)
                 Toast.makeText(
                     context,
                     if (granted) "Google Drive berhasil terhubung." else "Gagal mendapatkan izin Google Drive.",
@@ -137,22 +142,28 @@ fun CloudSettingsSection(container: AppContainer) {
                 Toast.makeText(context, "Gagal menghubungkan: ${t.message}", Toast.LENGTH_SHORT).show()
             } finally {
                 connecting = false
+                pendingPickedEmail = null
             }
         }
     }
 
-    fun startConnectFlow() {
-        if (connecting || disconnecting) return
-        connecting = true
+    fun authorizeAccount(accountEmail: String?) {
         scope.launch {
             try {
-                val authResult = container.googleAuthManager.requestAuthorization(context)
+                val authResult = container.googleAuthManager.requestAuthorization(
+                    context = context,
+                    accountEmail = accountEmail,
+                )
                 if (authResult.hasResolution()) {
                     val sender = container.googleAuthManager.buildResolutionIntentSender(authResult)
                     authLauncher.launch(IntentSenderRequest.Builder(sender).build())
                 } else {
-                    val granted = container.googleAuthManager.onAuthorizationGranted(authResult)
+                    val granted = container.googleAuthManager.onAuthorizationGranted(
+                        authResult,
+                        fallbackAccountEmail = accountEmail,
+                    )
                     connecting = false
+                    pendingPickedEmail = null
                     Toast.makeText(
                         context,
                         if (granted) "Google Drive berhasil terhubung." else "Izin akses Drive belum diberikan.",
@@ -161,17 +172,53 @@ fun CloudSettingsSection(container: AppContainer) {
                 }
             } catch (e: ApiException) {
                 connecting = false
+                pendingPickedEmail = null
                 val info = formatAuthApiError(e)
-                Log.w("CloudSettings", "startConnectFlow ApiException statusCode=${e.statusCode} kind=${info.kind} sha1=${info.signingSha1}")
+                Log.w("CloudSettings", "authorizeAccount ApiException statusCode=${e.statusCode} kind=${info.kind} sha1=${info.signingSha1}")
                 if (info.kind == GoogleAuthManager.AuthFailureKind.UNREGISTERED_APP) {
                     unregisteredSha1Dialog = info.signingSha1 ?: signingSha1 ?: "Tidak terbaca"
                 }
                 Toast.makeText(context, info.userMessage, Toast.LENGTH_LONG).show()
             } catch (t: Throwable) {
                 connecting = false
-                Log.w("CloudSettings", "startConnectFlow error: ${t.javaClass.simpleName}")
+                pendingPickedEmail = null
+                Log.w("CloudSettings", "authorizeAccount error: ${t.javaClass.simpleName}")
                 Toast.makeText(context, "Gagal menghubungkan: ${t.message}", Toast.LENGTH_SHORT).show()
             }
+        }
+    }
+
+    val accountPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult(),
+    ) { pickerResult ->
+        if (pickerResult.resultCode != Activity.RESULT_OK) {
+            connecting = false
+            pendingPickedEmail = null
+            Toast.makeText(context, "Pemilihan akun Google dibatalkan.", Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        val selectedEmail = GoogleAuthManager.extractSelectedAccountName(pickerResult.data)
+        if (selectedEmail == null) {
+            connecting = false
+            pendingPickedEmail = null
+            Toast.makeText(context, "Akun Google tidak terbaca dari pemilih akun.", Toast.LENGTH_SHORT).show()
+            return@rememberLauncherForActivityResult
+        }
+        pendingPickedEmail = selectedEmail
+        authorizeAccount(selectedEmail)
+    }
+
+    fun startConnectFlow() {
+        if (connecting || disconnecting) return
+        connecting = true
+        pendingPickedEmail = null
+        val pickerIntent = container.googleAuthManager.buildChooseGoogleAccountIntent(
+            selectedEmailHint = if (cloud.cloudEnabled) cloud.connectedAccountEmail else null,
+        )
+        try {
+            accountPickerLauncher.launch(pickerIntent)
+        } catch (_: ActivityNotFoundException) {
+            authorizeAccount(accountEmail = if (cloud.cloudEnabled) cloud.connectedAccountEmail else null)
         }
     }
 

@@ -1,5 +1,15 @@
 # Catatan Rilis RaKeepsake
 
+## v0.3.13
+
+### Ditambahkan
+- Pemilih akun Google Drive (`AccountPicker`) saat menekan *Hubungkan Google Drive*, sehingga selalu muncul pilihan akun Google tanpa langsung masuk kembali ke akun lama.
+- Dokumen Kebijakan Privasi (`PRIVACY.md`) dan Ketentuan Layanan (`TERMS.md`) beserta situs statis siap GitHub Pages (`docs/`).
+
+### Diubah & Diperbaiki
+- Memperbaiki *Putuskan* koneksi Google Drive agar membersihkan cache token lokal (`clearToken`) dan mencabut izin (`revokeAccess`) untuk email tersimpan maupun yang terdeteksi dari token.
+- Menyimpan email akun terpilih sebagai cadangan bila Play Services tidak mengembalikannya, serta mereset ID folder Drive saat berpindah ke akun Google berbeda.
+
 ## v0.3.12
 
 ### Ditambahkan
