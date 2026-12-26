@@ -303,6 +303,8 @@ class GoogleAuthManager(
             foreignDoneCount = foreignDoneCount,
         )
         if (needRequeueForAccount) {
+            WorkManager.getInstance(appContext).cancelAllWorkByTag(CLOUD_UPLOAD_WORK_TAG)
+            DriveStorageProvider.invalidateFolderCache()
             cloudSettings.setDriveFolderId(null)
             if (resolvedEmail != null) {
                 cloudUploadDao.deleteNotOwnedBy(resolvedEmail)
@@ -366,6 +368,7 @@ class GoogleAuthManager(
             }
         }
         WorkManager.getInstance(appContext).cancelAllWorkByTag(CLOUD_UPLOAD_WORK_TAG)
+        DriveStorageProvider.invalidateFolderCache()
         cloudSettings.clearConnection()
         cloudUploadDao.markUnfinishedAs(UploadState.NEEDS_RECONNECT, MSG_AUTH_LOST)
     }

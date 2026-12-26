@@ -1,5 +1,12 @@
 # Catatan Rilis RaKeepsake
 
+## v0.3.15
+
+### Diubah & Diperbaiki
+- Mencegah pembuatan banyak folder `RaKeepsake` sekaligus di Google Drive ketika banyak berkas lokal diunggah bersamaan (menambahkan `folderMutex` dan cache ID folder terverifikasi per akun).
+- Mengurutkan pencarian folder utama di `My Drive` (`createdTime`) dan membersihkan otomatis folder duplikat `RaKeepsake` lain yang kosong tanpa menyentuh berkas yang sudah terunggah.
+- Membatalkan antrean worker Google Drive lama sebelum menjadwalkan ulang berkas ke akun Drive baru serta memakai `ExistingWorkPolicy.REPLACE`.
+
 ## v0.3.14
 
 ### Ditambahkan

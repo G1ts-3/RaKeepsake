@@ -219,7 +219,7 @@ object CloudUploadScheduler {
 
         WorkManager.getInstance(appCtx).enqueueUniqueWork(
             uniqueWorkName(localPath),
-            if (forceReset) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+            if (forceReset || shouldResetRemote) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
             request,
         )
         return true

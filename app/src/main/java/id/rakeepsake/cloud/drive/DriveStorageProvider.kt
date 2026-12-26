@@ -11,6 +11,8 @@ import id.rakeepsake.cloud.data.CloudUploadDao
 import id.rakeepsake.net.Http
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
@@ -288,17 +290,36 @@ class DriveStorageProvider(
 
     private suspend fun ensureRaKeepsakeFolder(
         withAuthRetry: suspend (suspend (String) -> Pair<Int, String?>) -> String?,
-    ): String {
-        val savedId = cloudSettings.snapshot().driveFolderId
+    ): String = folderMutex.withLock {
+        val snap = cloudSettings.snapshot()
+        val activeAccount = snap.connectedAccountEmail?.trim()?.lowercase().orEmpty()
+        val savedId = snap.driveFolderId
+        val now = System.currentTimeMillis()
+        if (!savedId.isNullOrBlank() &&
+            savedId == verifiedFolderId &&
+            activeAccount == verifiedFolderAccount &&
+            (now - verifiedFolderAtMs) < FOLDER_CACHE_TTL_MS
+        ) {
+            return@withLock savedId
+        }
         if (!savedId.isNullOrBlank()) {
             val validId = withAuthRetry { t -> verifyFolderNotTrashed(t, savedId) }
-            if (!validId.isNullOrBlank()) return validId
+            if (!validId.isNullOrBlank()) {
+                verifiedFolderId = validId
+                verifiedFolderAccount = activeAccount
+                verifiedFolderAtMs = System.currentTimeMillis()
+                return@withLock validId
+            }
             cloudSettings.setDriveFolderId(null)
+            invalidateFolderCache()
         }
         val folderId = withAuthRetry { t -> findOrCreateFolderWithToken(t, parentId = null, folderName = FOLDER_NAME) }
         if (!folderId.isNullOrBlank()) {
             cloudSettings.setDriveFolderId(folderId)
-            return folderId
+            verifiedFolderId = folderId
+            verifiedFolderAccount = activeAccount
+            verifiedFolderAtMs = System.currentTimeMillis()
+            return@withLock folderId
         }
         throw TransientCloudException("Gagal menyiapkan folder RaKeepsake di Drive.")
     }
@@ -325,16 +346,11 @@ class DriveStorageProvider(
         parentId: String?,
         folderName: String,
     ): Pair<Int, String?> {
-        val escapedName = folderName.replace("\\", "\\\\").replace("'", "\\'")
-        val qParts = buildString {
-            append("name='").append(escapedName).append("' and ")
-            if (!parentId.isNullOrBlank()) {
-                append("'").append(parentId).append("' in parents and ")
-            }
-            append("mimeType='").append(FOLDER_MIME).append("' and trashed=false")
-        }
+        val qParts = buildFolderSearchQuery(parentId = parentId, folderName = folderName)
         val searchReq = Request.Builder()
-            .url("$DRIVE_FILES_ENDPOINT?q=${Uri.encode(qParts)}&fields=files(id,name)&spaces=drive")
+            .url(
+                "$DRIVE_FILES_ENDPOINT?q=${Uri.encode(qParts)}&orderBy=createdTime&fields=files(id,name)&spaces=drive&pageSize=20",
+            )
             .header("Authorization", "Bearer $token")
             .get()
             .build()
@@ -345,9 +361,17 @@ class DriveStorageProvider(
         val files = runCatching {
             (json.parseToJsonElement(searchBody) as? JsonObject)?.get("files") as? JsonArray
         }.getOrNull()
-        val existingId = (files?.firstOrNull() as? JsonObject)
-            ?.get("id")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
-        if (existingId != null) return 200 to existingId
+        val existingIds = files?.mapNotNull { el ->
+            (el as? JsonObject)?.get("id")?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
+        }.orEmpty()
+        if (existingIds.isNotEmpty()) {
+            val canonicalId = if (existingIds.size == 1) {
+                existingIds.first()
+            } else {
+                pickAndPruneDuplicateFolders(token, existingIds)
+            }
+            return 200 to canonicalId
+        }
 
         val createJson = buildJsonObject {
             put("name", folderName)
@@ -370,6 +394,44 @@ class DriveStorageProvider(
         }.getOrNull()?.takeIf { it.isNotBlank() }
             ?: throw TransientCloudException("Respons pembuatan folder Drive tidak memuat ID.")
         return 200 to newId
+    }
+
+    private fun pickAndPruneDuplicateFolders(token: String, existingIds: List<String>): String {
+        val nonEmptyIds = existingIds.filter { folderId ->
+            runCatching { folderHasChildren(token, folderId) }.getOrDefault(true)
+        }
+        val canonicalId = nonEmptyIds.firstOrNull() ?: existingIds.first()
+        for (dupId in existingIds) {
+            if (dupId == canonicalId || dupId in nonEmptyIds) continue
+            runCatching {
+                val emptyConfirmed = !folderHasChildren(token, dupId)
+                if (emptyConfirmed) {
+                    val delReq = Request.Builder()
+                        .url("$DRIVE_FILES_ENDPOINT/${Uri.encode(dupId)}")
+                        .header("Authorization", "Bearer $token")
+                        .delete()
+                        .build()
+                    executeText(delReq)
+                }
+            }
+        }
+        return canonicalId
+    }
+
+    private fun folderHasChildren(token: String, folderId: String): Boolean {
+        val escapedId = folderId.replace("\\", "\\\\").replace("'", "\\'")
+        val q = "'$escapedId' in parents and trashed=false"
+        val req = Request.Builder()
+            .url("$DRIVE_FILES_ENDPOINT?q=${Uri.encode(q)}&fields=files(id)&spaces=drive&pageSize=1")
+            .header("Authorization", "Bearer $token")
+            .get()
+            .build()
+        val (code, body) = executeText(req)
+        if (code != 200) return true
+        val files = runCatching {
+            (json.parseToJsonElement(body) as? JsonObject)?.get("files") as? JsonArray
+        }.getOrNull()
+        return !files.isNullOrEmpty()
     }
 
     private fun startResumableSession(
@@ -652,11 +714,30 @@ class DriveStorageProvider(
         private const val FOLDER_MIME = "application/vnd.google-apps.folder"
         private const val DRIVE_FILES_ENDPOINT = "https://www.googleapis.com/drive/v3/files"
         private const val DRIVE_UPLOAD_ENDPOINT = "https://www.googleapis.com/upload/drive/v3/files"
+        private const val FOLDER_CACHE_TTL_MS = 30_000L
         private val JSON_MEDIA_TYPE = "application/json; charset=UTF-8".toMediaType()
         private val OCTET_STREAM = "application/octet-stream".toMediaType()
         private val EMPTY_BODY = ByteArray(0).toRequestBody(null)
         private val json = Json { ignoreUnknownKeys = true; isLenient = true }
         private val rangeHeaderRegex = Regex("""bytes=(\d+)-(\d+)""", RegexOption.IGNORE_CASE)
+        private val folderMutex = Mutex()
+        @Volatile private var verifiedFolderId: String? = null
+        @Volatile private var verifiedFolderAccount: String? = null
+        @Volatile private var verifiedFolderAtMs: Long = 0L
+
+        fun invalidateFolderCache() {
+            verifiedFolderId = null
+            verifiedFolderAccount = null
+            verifiedFolderAtMs = 0L
+        }
+
+        internal fun buildFolderSearchQuery(parentId: String?, folderName: String = FOLDER_NAME): String {
+            val escapedName = folderName.replace("\\", "\\\\").replace("'", "\\'")
+            val parentClause = parentId?.takeIf { it.isNotBlank() }
+                ?.let { "'${it.replace("\\", "\\\\").replace("'", "\\'")}' in parents" }
+                ?: "'root' in parents"
+            return "name='$escapedName' and $parentClause and mimeType='$FOLDER_MIME' and trashed=false"
+        }
 
         internal fun parseRangeNextByte(rangeHeader: String?, totalBytes: Long): Long =
             id.rakeepsake.shared.net.CloudVerify.parseRangeNextByte(rangeHeader, totalBytes)

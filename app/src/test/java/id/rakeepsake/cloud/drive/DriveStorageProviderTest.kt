@@ -212,5 +212,10 @@ class DriveStorageProviderTest {
         val legacyNullRow = rowAkunA.copy(accountEmail = null)
         assertFalse(id.rakeepsake.cloud.work.CloudUploadScheduler.isUploadedForAccount(legacyNullRow, "baru@gmail.com", null))
         assertTrue(id.rakeepsake.cloud.work.CloudUploadScheduler.isUploadedForAccount(legacyNullRow, "lama@gmail.com", "lama@gmail.com"))
+
+        val rootQuery = DriveStorageProvider.buildFolderSearchQuery(parentId = null)
+        assertTrue(rootQuery.contains("'root' in parents"))
+        assertTrue(rootQuery.contains("name='RaKeepsake'"))
+        assertTrue(rootQuery.contains("trashed=false"))
     }
 }
