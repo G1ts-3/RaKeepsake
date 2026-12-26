@@ -366,6 +366,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 cookie = cookie,
                 mediaCookies = mediaCookies,
                 referer = originReferer,
+                caption = caption.ifBlank { existing?.caption.orEmpty() },
                 publishedTracker = publishedSoFar,
                 activeTempFileNames = activeTempFileNames,
             )
@@ -449,6 +450,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                             cookie = cookie,
                             mediaCookies = resolved.mediaCookies ?: mediaCookies,
                             referer = originReferer,
+                            caption = resolved.caption,
                             publishedTracker = publishedSoFar,
                             activeTempFileNames = activeTempFileNames,
                         )
@@ -688,6 +690,7 @@ internal object MediaDownloadExecutor {
         cookie: String?,
         mediaCookies: String?,
         referer: String? = null,
+        caption: String? = null,
         publishedTracker: MutableList<PublishedMediaItem>? = null,
         activeTempFileNames: MutableSet<String> = DownloadWorker.activeTempFileNames,
         shouldStop: () -> Boolean = { false },
@@ -771,6 +774,7 @@ internal object MediaDownloadExecutor {
                         timestamp,
                         itemExt,
                         index = if (mediaUrls.size > 1) idx + 1 else null,
+                        caption = caption,
                     )
                     if (itemIsPhoto) {
                         Storage.publishImage(context, payload.file, targetDir, displayName)
@@ -811,7 +815,7 @@ internal object MediaDownloadExecutor {
                     val pubAudio = synchronized(Storage.filePublishLock) {
                         audioDisplayName = Storage.resolveUniqueFileName(
                             context, platform, if (isStory) "story" else "post", author,
-                            timestamp, "m4a", suffix = "audio",
+                            timestamp, "m4a", suffix = "audio", caption = caption,
                         )
                         Storage.publishAudio(context, payload.file, targetDir, audioDisplayName)
                     }

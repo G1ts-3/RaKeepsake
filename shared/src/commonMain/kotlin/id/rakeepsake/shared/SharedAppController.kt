@@ -776,6 +776,7 @@ class SharedAppController(
                 handle = author,
                 ext = guessedExt,
                 index = if (total > 1) idx + 1 else null,
+                caption = resolved.caption,
             )
             val savedPath = bridge.downloadToFile(mediaUrl, folder, fname, headers).getOrThrow()
             paths.add(savedPath)
@@ -799,7 +800,14 @@ class SharedAppController(
         val audioUrl = resolved.audioUrl
         if (wantAudio && !audioUrl.isNullOrBlank()) {
             val aExt = inferExtensionFromUrl(audioUrl, "mp3")
-            val aName = StorageNaming.buildFileName(platform, type, author, ext = aExt, suffix = "audio")
+            val aName = StorageNaming.buildFileName(
+                platform,
+                type,
+                author,
+                ext = aExt,
+                suffix = "audio",
+                caption = resolved.caption,
+            )
             bridge.downloadToFile(audioUrl, folder, aName, headers).onSuccess { paths.add(it) }
         }
         return paths

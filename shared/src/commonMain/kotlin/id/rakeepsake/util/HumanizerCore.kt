@@ -34,6 +34,108 @@ object StorageNaming {
         }
     }
 
+    private val PLACEHOLDER_TAG_CAPTION_REGEX = Regex("^(Postingan|Story)\\s+@\\S+$", RegexOption.IGNORE_CASE)
+    private val PLACEHOLDER_EXT_CAPTION_REGEX = Regex("^Video\\s+(?:ext_[0-9a-zA-Z_-]+|[0-9a-f]{8,})$", RegexOption.IGNORE_CASE)
+    private val URL_IN_CAPTION_REGEX = Regex("\\b(?:https?://|t\\.co/)\\S+", RegexOption.IGNORE_CASE)
+    private val FORBIDDEN_CAPTION_CHARS_REGEX = Regex("[\\\\/:*?\"<>|#%\\u0000-\\u001F\\u007F_]+")
+    private val MULTI_SPACE_REGEX = Regex("\\s+")
+
+    /**
+     * Membersihkan kalimat caption postingan agar aman disematkan di akhir nama berkas
+     * lintas sistem berkas (Android MediaStore/FUSE & iOS APFS) tanpa melampaui batas byte.
+     */
+    fun sanitizeCaptionSegment(
+        raw: String?,
+        maxLen: Int = 55,
+        maxUtf8Bytes: Int = 110,
+    ): String {
+        val initial = raw?.trim().orEmpty()
+        if (initial.isEmpty()) return ""
+        if (initial.equals("Mengambil info media...", ignoreCase = true) ||
+            initial.equals("Mengambil info media", ignoreCase = true) ||
+            PLACEHOLDER_TAG_CAPTION_REGEX.matches(initial) ||
+            PLACEHOLDER_EXT_CAPTION_REGEX.matches(initial)
+        ) {
+            return ""
+        }
+
+        val cleaned = initial
+            .replace(URL_IN_CAPTION_REGEX, " ")
+            .replace(FORBIDDEN_CAPTION_CHARS_REGEX, " ")
+            .replace(MULTI_SPACE_REGEX, " ")
+            .trim { it.isWhitespace() || it == '.' || it == '-' || it == '_' || it == ',' || it == ';' || it == ':' }
+        if (cleaned.isEmpty()) return ""
+
+        val capped = trimToLimits(cleaned, maxLen, maxUtf8Bytes)
+            .trim { it.isWhitespace() || it == '.' || it == '-' || it == '_' || it == ',' || it == ';' || it == ':' }
+        if (capped.isEmpty()) return ""
+        if (PLACEHOLDER_TAG_CAPTION_REGEX.matches(capped) || PLACEHOLDER_EXT_CAPTION_REGEX.matches(capped)) {
+            return ""
+        }
+        return capped
+    }
+
+    private fun trimToLimits(text: String, maxChars: Int, maxUtf8Bytes: Int): String {
+        if (text.length <= maxChars && utf8Length(text) <= maxUtf8Bytes) return text
+        var chars = 0
+        var bytes = 0
+        var lastSpaceEnd = 0
+        var idx = 0
+        while (idx < text.length) {
+            val ch = text[idx]
+            val stepChars: Int
+            val stepBytes: Int
+            if (ch.isHighSurrogate() && idx + 1 < text.length && text[idx + 1].isLowSurrogate()) {
+                stepChars = 2
+                stepBytes = 4
+            } else if (ch.isHighSurrogate() || ch.isLowSurrogate()) {
+                // Lewati surrogate yatim agar tidak merusak nama berkas UTF-8.
+                idx++
+                continue
+            } else {
+                stepChars = 1
+                val code = ch.code
+                stepBytes = when {
+                    code < 0x80 -> 1
+                    code < 0x800 -> 2
+                    else -> 3
+                }
+            }
+            if (chars + stepChars > maxChars || bytes + stepBytes > maxUtf8Bytes) break
+            chars += stepChars
+            bytes += stepBytes
+            if (ch == ' ') {
+                lastSpaceEnd = idx
+            }
+            idx += stepChars
+        }
+        if (idx < text.length && text[idx] != ' ' && lastSpaceEnd >= idx / 2 && lastSpaceEnd > 0) {
+            return text.substring(0, lastSpaceEnd)
+        }
+        return text.substring(0, idx)
+    }
+
+    private fun utf8Length(text: String): Int {
+        var bytes = 0
+        var idx = 0
+        while (idx < text.length) {
+            val ch = text[idx]
+            if (ch.isHighSurrogate() && idx + 1 < text.length && text[idx + 1].isLowSurrogate()) {
+                bytes += 4
+                idx += 2
+            } else {
+                val code = ch.code
+                bytes += when {
+                    code < 0x80 -> 1
+                    code < 0x800 -> 2
+                    else -> 3
+                }
+                idx++
+            }
+        }
+        return bytes
+    }
+
     fun buildFileName(
         platform: String,
         type: String,
@@ -42,6 +144,7 @@ object StorageNaming {
         ext: String = "mp4",
         index: Int? = null,
         suffix: String? = null,
+        caption: String? = null,
     ): String {
         val plat = when (platform.uppercase()) {
             "TIKTOK" -> "tt"
@@ -61,12 +164,19 @@ object StorageNaming {
         val hari = TimeUtil.dayOfWeekId(timestampMs)
         val tgl = TimeUtil.formatDdMmYyyy(timestampMs)
         val base = "${plat}_${typ}_${cleanHandle}_${hari}_${tgl}"
+        val cleanCap = sanitizeCaptionSegment(caption)
 
-        return when {
-            index != null -> "${base}_${TimeUtil.pad2(index)}.$ext"
-            !suffix.isNullOrBlank() -> "${base}_$suffix.$ext"
-            else -> "$base.$ext"
+        val stem = buildString {
+            append(base)
+            when {
+                index != null -> append("_${TimeUtil.pad2(index)}")
+                !suffix.isNullOrBlank() -> append("_$suffix")
+            }
+            if (cleanCap.isNotBlank()) {
+                append("_$cleanCap")
+            }
         }
+        return "$stem.$ext"
     }
 
     fun mimeFor(ext: String): String = when (ext.lowercase()) {
@@ -145,10 +255,20 @@ object HumanizerCore {
                 ?: displayNameByHandle.entries.firstOrNull { it.key.equals(handle, ignoreCase = true) }?.value
             val creatorLabel = mappedName?.takeIf { it.isNotBlank() } ?: "@$handle"
 
-            val isAudio = mime.startsWith("audio/") || extra.contains("audio", ignoreCase = true)
+            val extraTokens = extra.split('_').filter { it.isNotBlank() }
+            val firstToken = extraTokens.firstOrNull().orEmpty()
+            val isAudio = mime.startsWith("audio/") ||
+                firstToken.equals("audio", ignoreCase = true) ||
+                (!mime.startsWith("video/") && !mime.startsWith("image/") && extra.contains("audio", ignoreCase = true))
             val isPhoto = mime.startsWith("image/")
 
-            val tailNum = TAIL_NUM_REGEX.find(extra)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            val leadNum = firstToken.takeIf { it.length == 2 && it.all(Char::isDigit) }?.toIntOrNull()
+            val trailNum = if (extraTokens.size >= 2) {
+                extraTokens.last().takeIf { it.length == 2 && it.all(Char::isDigit) }?.toIntOrNull()
+            } else {
+                TAIL_NUM_REGEX.find(extra)?.groupValues?.getOrNull(1)?.toIntOrNull()
+            }
+            val tailNum = leadNum ?: trailNum
             if (versionTag == null && tailNum != null) {
                 versionTag = if (isPhoto) "Foto #$tailNum" else "Bagian #$tailNum"
             }

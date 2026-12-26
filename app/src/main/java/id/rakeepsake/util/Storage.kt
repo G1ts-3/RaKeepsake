@@ -126,7 +126,8 @@ object Storage {
         ext: String = "mp4",
         index: Int? = null,
         suffix: String? = null,
-    ): String = StorageNaming.buildFileName(platform, type, handle, timestampMs, ext, index, suffix)
+        caption: String? = null,
+    ): String = StorageNaming.buildFileName(platform, type, handle, timestampMs, ext, index, suffix, caption)
 
     /**
      * Menghasilkan nama berkas unik yang belum dipakai di Pustaka.
@@ -141,8 +142,9 @@ object Storage {
         ext: String = "mp4",
         index: Int? = null,
         suffix: String? = null,
+        caption: String? = null,
     ): String {
-        val baseName = buildFileName(platform, type, handle, timestampMs, ext, index, suffix)
+        val baseName = buildFileName(platform, type, handle, timestampMs, ext, index, suffix, caption)
 
         val existingNames = runCatching {
             queryLibrary(context).map { it.name.lowercase() }.toSet()

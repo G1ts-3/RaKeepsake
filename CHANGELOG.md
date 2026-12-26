@@ -1,5 +1,12 @@
 # Catatan Rilis RaKeepsake
 
+## v0.3.16
+
+### Ditambahkan & Diubah
+- Menyematkan kalimat caption postingan di bagian akhir nama berkas unduhan (bila tersedia dan valid) pada penamaan file lintas platform Android & iOS (`StorageNaming.buildFileName` / `Storage.resolveUniqueFileName`).
+- Membersihkan otomatis tautan URL, karakter tidak valid sistem berkas, garis bawah internal, placeholder bawaan (`Postingan @...` / `Story @...`), serta membatasi panjang teks aman UTF-8 dan surrogate pair.
+- Menjaga kompatibilitas penguraian judul & status hapus lokal di `HumanizerCore` serta `CloudLocalDeletePolicy` ketika nama berkas memuat akhiran caption.
+
 ## v0.3.15
 
 ### Diubah & Diperbaiki

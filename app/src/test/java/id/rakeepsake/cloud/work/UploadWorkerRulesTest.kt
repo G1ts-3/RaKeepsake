@@ -259,6 +259,45 @@ class UploadWorkerRulesTest {
                 recordings = emptyList(),
             ),
         )
+
+        // 7. Penamaan berkas baru dengan trailing caption tetap dikenali CloudLocalDeletePolicy secara akurat
+        val igWithCap = Storage.buildFileName(
+            platform = "INSTAGRAM",
+            type = "POST",
+            handle = "jkt48.aralie",
+            timestampMs = 1796083200_000L,
+            ext = "mp4",
+            caption = "Behind the scene latihan seru?",
+        )
+        val ttWithCap = Storage.buildFileName(
+            platform = "TIKTOK",
+            type = "POST",
+            handle = "jkt48.aralie",
+            timestampMs = 1796083200_000L,
+            ext = "mp4",
+            caption = "Behind the scene latihan seru?",
+        )
+        assertTrue("got=$igWithCap", igWithCap.endsWith("_Behind the scene latihan seru.mp4"))
+        assertTrue(
+            CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = "content://media/external/video/media/993",
+                displayName = igWithCap,
+                relativeDir = "Movies/RaKeepsake/",
+                accounts = accounts,
+                posts = emptyList(),
+                recordings = emptyList(),
+            ),
+        )
+        assertFalse(
+            CloudLocalDeletePolicy.shouldDeleteLocalForEntry(
+                localPath = "content://media/external/video/media/994",
+                displayName = ttWithCap,
+                relativeDir = "Movies/RaKeepsake/",
+                accounts = accounts,
+                posts = emptyList(),
+                recordings = emptyList(),
+            ),
+        )
     }
 
     @Test

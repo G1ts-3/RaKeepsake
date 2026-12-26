@@ -848,4 +848,103 @@ class SharedCoreTest {
         """.trimIndent()
         assertEquals("Pembaruan versi 0.3.11 tersedia.", AppReleaseParser.formatChangelog(installOnlyBody, "0.3.11"))
     }
+
+    @Test
+    fun storageNamingAppendsSanitizedCaptionAndHumanizerHandlesTrailingCaption() {
+        val ts = 1764000000000L
+
+        val withCaption = StorageNaming.buildFileName(
+            platform = Platform.TIKTOK.name,
+            type = "POST",
+            handle = "@jkt48.aralie",
+            timestampMs = ts,
+            ext = "mp4",
+            caption = "Latihan hari ini seru banget!\nhttps://vt.tiktok.com/abc #JKT48_26",
+        )
+        assertTrue(withCaption.endsWith("_Latihan hari ini seru banget! JKT48 26.mp4"), "got=$withCaption")
+
+        val audioVideoWithWordAudio = HumanizerCore.humanizeRaw(
+            name = withCaption.replace("_Latihan", "_Cek audio baru 26"),
+            relativeDir = "Movies/RaKeepsake/Postingan",
+            dateModified = ts / 1000L,
+            mime = "video/mp4",
+            kind = "POSTINGAN",
+            displayNameByHandle = mapOf("jkt48.aralie" to "Aralie"),
+        )
+        assertEquals(MediaType.POST, audioVideoWithWordAudio.mediaType)
+        assertTrue(audioVideoWithWordAudio.title.startsWith("Postingan Aralie"))
+        assertEquals(null, audioVideoWithWordAudio.versionTag)
+
+        val slideWithCaption = StorageNaming.buildFileName(
+            platform = Platform.INSTAGRAM.name,
+            type = "POST",
+            handle = "jkt48.aralie",
+            timestampMs = ts,
+            ext = "jpg",
+            index = 2,
+            caption = "Kenangan sore 26",
+        )
+        assertTrue(slideWithCaption.endsWith("_02_Kenangan sore 26.jpg"), "got=$slideWithCaption")
+        val slideInfo = HumanizerCore.humanizeRaw(
+            name = slideWithCaption,
+            relativeDir = "Pictures/RaKeepsake/Postingan",
+            dateModified = ts / 1000L,
+            mime = "image/jpeg",
+            kind = "POSTINGAN",
+            displayNameByHandle = mapOf("jkt48.aralie" to "Aralie"),
+        )
+        assertEquals("Foto #2", slideInfo.versionTag)
+
+        val audioTrackWithCaption = StorageNaming.buildFileName(
+            platform = Platform.TIKTOK.name,
+            type = "POST",
+            handle = "jkt48.aralie",
+            timestampMs = ts,
+            ext = "m4a",
+            suffix = "audio",
+            caption = "Musik latar malam",
+        )
+        assertTrue(audioTrackWithCaption.endsWith("_audio_Musik latar malam.m4a"), "got=$audioTrackWithCaption")
+        val audioInfo = HumanizerCore.humanizeRaw(
+            name = audioTrackWithCaption,
+            relativeDir = "Music/RaKeepsake/Postingan",
+            dateModified = ts / 1000L,
+            mime = "audio/mp4",
+            kind = "POSTINGAN",
+            displayNameByHandle = emptyMap(),
+        )
+        assertTrue(audioInfo.title.startsWith("Audio Postingan"))
+
+        val placeholderName = StorageNaming.buildFileName(
+            platform = Platform.TWITTER.name,
+            type = "POST",
+            handle = "creator",
+            timestampMs = ts,
+            ext = "mp4",
+            caption = "Postingan @creator",
+        )
+        assertFalse(placeholderName.contains("Postingan"))
+
+        val urlOnlyName = StorageNaming.buildFileName(
+            platform = Platform.INSTAGRAM.name,
+            type = "STORY",
+            handle = "creator",
+            timestampMs = ts,
+            ext = "mp4",
+            caption = "https://www.instagram.com/stories/creator/123456/",
+        )
+        assertFalse(urlOnlyName.contains("https"))
+
+        val longCaption = "Ini adalah kalimat caption yang sangat panjang sekali untuk memastikan pemotongan batas nama berkas berjalan aman ${"panjang ".repeat(15)} 😊😊😊"
+        val longName = StorageNaming.buildFileName(
+            platform = Platform.TIKTOK.name,
+            type = "POST",
+            handle = "creator",
+            timestampMs = ts,
+            ext = "mp4",
+            caption = longCaption,
+        )
+        assertTrue(longName.length <= 120)
+        assertTrue(longName.endsWith(".mp4"))
+    }
 }
