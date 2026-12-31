@@ -7,7 +7,6 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import android.util.Log
-import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkManager
@@ -272,8 +271,7 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val title = "Mengunggah ke Drive ($n dari $total)"
-        val notif = NotificationCompat.Builder(applicationContext, Notifier.CH_CLOUD_UPLOAD)
-            .setSmallIcon(android.R.drawable.stat_sys_upload)
+        val notif = Notifier.styledBuilder(applicationContext, Notifier.CH_CLOUD_UPLOAD)
             .setContentTitle(title)
             .setContentText(fileName)
             .setOngoing(true)

@@ -23,9 +23,19 @@ import id.rakeepsake.cloud.CloudSettings
 import id.rakeepsake.cloud.data.CloudUploadDao
 import id.rakeepsake.cloud.data.UploadState
 import id.rakeepsake.cloud.work.CloudUploadScheduler
+import id.rakeepsake.net.Http
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.Request
 import java.security.MessageDigest
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -60,8 +70,45 @@ class GoogleAuthManager(
     companion object {
         const val DRIVE_FILE_SCOPE = "https://www.googleapis.com/auth/drive.file"
         const val CLOUD_UPLOAD_WORK_TAG = "cloud_upload"
+        private const val DRIVE_ABOUT_USER_URL =
+            "https://www.googleapis.com/drive/v3/about?fields=user(displayName,emailAddress,photoLink)"
         private const val TAG = "RaDriveAuth"
         private const val MSG_AUTH_LOST = "Izin Google Drive hilang. Hubungkan ulang."
+        private val profileJson = Json { ignoreUnknownKeys = true; isLenient = true }
+        private val googlePhotoSizeSuffixRegex = Regex("=s\\d{2,3}(-c)?$", RegexOption.IGNORE_CASE)
+
+        data class DriveUserProfile(
+            val email: String? = null,
+            val displayName: String? = null,
+            val photoUrl: String? = null,
+        )
+
+        internal fun normalizeGooglePhotoUrl(raw: String?): String? {
+            val clean = raw?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val https = when {
+                clean.startsWith("//") -> "https:$clean"
+                clean.startsWith("http://", ignoreCase = true) -> "https://" + clean.substring(7)
+                clean.startsWith("https://", ignoreCase = true) -> clean
+                else -> return null
+            }
+            return if (https.contains("googleusercontent.com", ignoreCase = true) &&
+                googlePhotoSizeSuffixRegex.containsMatchIn(https)
+            ) {
+                https.replace(googlePhotoSizeSuffixRegex, "=s160-c")
+            } else {
+                https
+            }
+        }
+
+        internal fun parseDriveAboutUserJson(body: String): DriveUserProfile? = runCatching {
+            val root = profileJson.parseToJsonElement(body) as? JsonObject ?: return@runCatching null
+            val user = root["user"] as? JsonObject ?: return@runCatching null
+            val email = user["emailAddress"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val name = user["displayName"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+            val photo = normalizeGooglePhotoUrl(user["photoLink"]?.jsonPrimitive?.contentOrNull)
+            if (email == null && name == null && photo == null) null
+            else DriveUserProfile(email = email, displayName = name, photoUrl = photo)
+        }.getOrNull()
 
         fun classifyAuthorizationError(
             statusCode: Int?,
@@ -278,13 +325,26 @@ class GoogleAuthManager(
         result: AuthorizationResult,
         fallbackAccountEmail: String? = null,
     ): GrantOutcome {
-        val tokenPresent = !result.accessToken.isNullOrBlank()
-        if (!tokenPresent) return GrantOutcome(granted = false)
+        val accessToken = result.accessToken?.takeIf { it.isNotBlank() } ?: return GrantOutcome(granted = false)
         val snapBefore = cloudSettings.snapshot()
-        val resolvedEmail = resolveGrantedAccountEmail(
+        var resolvedEmail = resolveGrantedAccountEmail(
             googleSignInEmail = extractAuthorizedEmail(result),
             pickedEmail = fallbackAccountEmail,
         )
+        var resolvedPhoto = extractAuthorizedPhotoUrl(result)
+        var resolvedDisplayName = extractAuthorizedDisplayName(result)
+
+        if (resolvedPhoto == null || resolvedDisplayName == null || resolvedEmail == null) {
+            val aboutProfile = withTimeoutOrNull(3500L) {
+                fetchDriveUserProfile(accessToken)
+            }
+            if (aboutProfile != null) {
+                if (resolvedEmail == null) resolvedEmail = aboutProfile.email
+                if (resolvedDisplayName == null) resolvedDisplayName = aboutProfile.displayName
+                if (resolvedPhoto == null) resolvedPhoto = aboutProfile.photoUrl
+            }
+        }
+
         val previousRefEmail = snapBefore.connectedAccountEmail ?: snapBefore.lastConnectedEmail
         val switched = didAccountSwitch(previousRefEmail, resolvedEmail)
 
@@ -312,6 +372,11 @@ class GoogleAuthManager(
         }
         if (resolvedEmail != null) {
             saveConnectedAccountEmail(resolvedEmail)
+            cloudSettings.saveAccountProfile(
+                email = resolvedEmail,
+                displayName = resolvedDisplayName,
+                photoUrl = resolvedPhoto,
+            )
         }
         cloudSettings.setCloudEnabled(true)
         cloudUploadDao.resetState(UploadState.NEEDS_RECONNECT, UploadState.PENDING)
@@ -324,6 +389,68 @@ class GoogleAuthManager(
             switchedAccount = needRequeueForAccount,
             queuedLocalCount = queued,
         )
+    }
+
+    /**
+     * Memperbarui foto profil & nama akun Google yang sedang terhubung secara senyap (tanpa dialog)
+     * apabila belum tersimpan di cache lokal.
+     */
+    suspend fun refreshConnectedProfileIfMissing() {
+        val snap = cloudSettings.snapshot()
+        if (!snap.cloudEnabled) return
+        val email = snap.connectedAccountEmail?.takeIf { it.isNotBlank() } ?: return
+        if (snap.photoFor(email) != null && snap.displayNameFor(email) != null) return
+        val token = getAccessTokenOrNull(appContext) ?: return
+        val profile = fetchDriveUserProfile(token) ?: return
+        cloudSettings.saveAccountProfile(
+            email = profile.email ?: email,
+            displayName = profile.displayName,
+            photoUrl = profile.photoUrl,
+        )
+    }
+
+    /**
+     * Mengambil foto profil & nama untuk akun perangkat tertentu secara senyap ONLY jika akun
+     * sudah memiliki izin `drive.file` di Play Services (tanpa pernah membuka dialog OAuth).
+     */
+    suspend fun prefetchProfileSilentlyIfConsented(email: String) {
+        val clean = email.trim().takeIf { it.isNotEmpty() } ?: return
+        val snap = cloudSettings.snapshot()
+        if (snap.photoFor(clean) != null && snap.displayNameFor(clean) != null) return
+        val authRes = runCatching {
+            authorizeInternal(appContext, emailHint = clean, forceSelectPrompt = false)
+        }.getOrNull() ?: return
+        if (authRes.hasResolution()) return
+        val token = authRes.accessToken?.takeIf { it.isNotBlank() } ?: return
+        var name = extractAuthorizedDisplayName(authRes)
+        var photo = extractAuthorizedPhotoUrl(authRes)
+        if (photo == null || name == null) {
+            val about = withTimeoutOrNull(2500L) { fetchDriveUserProfile(token) }
+            if (about != null) {
+                if (name == null) name = about.displayName
+                if (photo == null) photo = about.photoUrl
+            }
+        }
+        if (name != null || photo != null) {
+            cloudSettings.saveAccountProfile(email = clean, displayName = name, photoUrl = photo)
+        }
+    }
+
+    private suspend fun fetchDriveUserProfile(accessToken: String): DriveUserProfile? = withContext(Dispatchers.IO) {
+        runCatching {
+            val client = Http.client.newBuilder()
+                .callTimeout(5, TimeUnit.SECONDS)
+                .build()
+            val req = Request.Builder()
+                .url(DRIVE_ABOUT_USER_URL)
+                .header("Authorization", "Bearer $accessToken")
+                .get()
+                .build()
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@runCatching null
+                parseDriveAboutUserJson(resp.body?.string().orEmpty())
+            }
+        }.getOrNull()
     }
 
     /** Menghapus cache token akses di Google Play Services (dipakai saat HTTP 401 untuk 1x refresh). */
@@ -396,10 +523,28 @@ class GoogleAuthManager(
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
 
+    @Suppress("DEPRECATION")
+    private fun extractAuthorizedDisplayName(result: AuthorizationResult?): String? =
+        runCatching { result?.toGoogleSignInAccount()?.displayName }
+            .getOrNull()
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+
+    @Suppress("DEPRECATION")
+    private fun extractAuthorizedPhotoUrl(result: AuthorizationResult?): String? =
+        normalizeGooglePhotoUrl(
+            runCatching { result?.toGoogleSignInAccount()?.photoUrl?.toString() }.getOrNull(),
+        )
+
     private suspend fun persistAccountEmailIfPresent(result: AuthorizationResult) {
         val email = extractAuthorizedEmail(result)
         if (email != null) {
             saveConnectedAccountEmail(email)
+            cloudSettings.saveAccountProfile(
+                email = email,
+                displayName = extractAuthorizedDisplayName(result),
+                photoUrl = extractAuthorizedPhotoUrl(result),
+            )
         }
     }
 

@@ -26,6 +26,13 @@ object Notifier {
     const val ID_DOWNLOAD_BASE = 300
     const val ID_CLOUD_UPLOAD_BASE = 400
     const val ID_DOWNLOAD_FOREGROUND_BASE = 500
+    const val APP_ACCENT_COLOR: Int = 0xFFFFC85A.toInt()
+    val APP_SMALL_ICON: Int get() = R.drawable.ic_notif_rakeepsake
+
+    fun styledBuilder(context: Context, channel: String): NotificationCompat.Builder =
+        NotificationCompat.Builder(context, channel)
+            .setSmallIcon(APP_SMALL_ICON)
+            .setColor(APP_ACCENT_COLOR)
 
     fun ensureChannels(context: Context) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
@@ -84,8 +91,7 @@ object Notifier {
         actionLabel: String? = null,
     ) {
         val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-        val builder = NotificationCompat.Builder(context, channel)
-            .setSmallIcon(android.R.drawable.stat_sys_download_done)
+        val builder = styledBuilder(context, channel)
             .setContentTitle(title)
             .setContentText(text)
             .setStyle(NotificationCompat.BigTextStyle().bigText(text))

@@ -8,7 +8,6 @@ import android.net.wifi.WifiManager
 import android.os.IBinder
 import android.os.PowerManager
 import androidx.core.app.ServiceCompat
-import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
@@ -169,8 +168,7 @@ class LiveMonitorService : LifecycleService() {
 
     private fun monitorNotification(text: String = buildNotificationText()): android.app.Notification {
         val open = Intent(this, id.rakeepsake.MainActivity::class.java)
-        return NotificationCompat.Builder(this, Notifier.CH_MONITOR)
-            .setSmallIcon(android.R.drawable.stat_notify_sync)
+        return Notifier.styledBuilder(this, Notifier.CH_MONITOR)
             .setContentTitle("RaKeepsake")
             .setContentText(text)
             .setOngoing(true)

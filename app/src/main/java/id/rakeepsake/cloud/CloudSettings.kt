@@ -17,6 +17,8 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 
 private val Context.cloudDataStore by preferencesDataStore(name = "cloud_settings")
@@ -42,7 +44,7 @@ class CloudSettings(private val context: Context) {
                     lastUpdateTimeMs = lastUpdateMs,
                 )
                 if (action == LegacySecretsMigrationAction.SCRUB_AUTO_BACKUP_RESTORE) {
-                    clearConnection()
+                    context.cloudDataStore.edit { p -> p.clear() }
                 }
                 markerFile.parentFile?.mkdirs()
                 runCatching { markerFile.writeText("1") }
@@ -72,6 +74,8 @@ class CloudSettings(private val context: Context) {
         val CONNECTED_ACCOUNT_EMAIL = stringPreferencesKey("connected_account_email")
         val LAST_CONNECTED_EMAIL = stringPreferencesKey("last_connected_email")
         val KNOWN_GOOGLE_ACCOUNTS = stringSetPreferencesKey("known_google_accounts")
+        val ACCOUNT_PHOTOS_JSON = stringPreferencesKey("account_photos_json")
+        val ACCOUNT_NAMES_JSON = stringPreferencesKey("account_names_json")
     }
 
     @Immutable
@@ -84,7 +88,19 @@ class CloudSettings(private val context: Context) {
         val connectedAccountEmail: String? = null,
         val lastConnectedEmail: String? = null,
         val knownGoogleAccounts: Set<String> = emptySet(),
-    )
+        val accountPhotos: Map<String, String> = emptyMap(),
+        val accountNames: Map<String, String> = emptyMap(),
+    ) {
+        fun photoFor(email: String?): String? {
+            val key = email?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            return accountPhotos[key] ?: accountPhotos.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
+        }
+
+        fun displayNameFor(email: String?): String? {
+            val key = email?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return null
+            return accountNames[key] ?: accountNames.entries.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
+        }
+    }
 
     private fun fromPrefs(p: Preferences): Snapshot = Snapshot(
         cloudEnabled = p[Keys.CLOUD_ENABLED] ?: false,
@@ -97,6 +113,8 @@ class CloudSettings(private val context: Context) {
         knownGoogleAccounts = p[Keys.KNOWN_GOOGLE_ACCOUNTS].orEmpty()
             .mapNotNull { it.trim().takeIf { e -> e.isNotEmpty() } }
             .toSet(),
+        accountPhotos = decodeProfileMap(p[Keys.ACCOUNT_PHOTOS_JSON]),
+        accountNames = decodeProfileMap(p[Keys.ACCOUNT_NAMES_JSON]),
     )
 
     val snapshotFlow: Flow<Snapshot> = flow {
@@ -156,10 +174,54 @@ class CloudSettings(private val context: Context) {
         }
     }
 
+    suspend fun saveAccountProfile(
+        email: String,
+        displayName: String? = null,
+        photoUrl: String? = null,
+    ) = context.cloudDataStore.edit { p ->
+        val cleanEmail = email.trim()
+        if (cleanEmail.isEmpty()) return@edit
+        val key = cleanEmail.lowercase()
+        val curKnown = p[Keys.KNOWN_GOOGLE_ACCOUNTS].orEmpty()
+        if (curKnown.none { it.equals(cleanEmail, ignoreCase = true) }) {
+            p[Keys.KNOWN_GOOGLE_ACCOUNTS] = curKnown + cleanEmail
+        }
+        val cleanPhoto = photoUrl?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanPhoto != null) {
+            val photos = decodeProfileMap(p[Keys.ACCOUNT_PHOTOS_JSON]).toMutableMap()
+            photos[key] = cleanPhoto
+            p[Keys.ACCOUNT_PHOTOS_JSON] = profileJson.encodeToString(photos)
+        }
+        val cleanName = displayName?.trim()?.takeIf { it.isNotEmpty() }
+        if (cleanName != null) {
+            val names = decodeProfileMap(p[Keys.ACCOUNT_NAMES_JSON]).toMutableMap()
+            names[key] = cleanName
+            p[Keys.ACCOUNT_NAMES_JSON] = profileJson.encodeToString(names)
+        }
+    }
+
     /** Menghapus status akun terhubung & folder Drive tersimpan saat pengguna memutus koneksi. */
     suspend fun clearConnection() = context.cloudDataStore.edit {
         it[Keys.CLOUD_ENABLED] = false
         it.remove(Keys.CONNECTED_ACCOUNT_EMAIL)
         it.remove(Keys.DRIVE_FOLDER_ID)
+    }
+
+    companion object {
+        private val profileJson = Json { ignoreUnknownKeys = true; isLenient = true }
+
+        internal fun decodeProfileMap(raw: String?): Map<String, String> {
+            val text = raw?.trim().orEmpty()
+            if (text.isEmpty()) return emptyMap()
+            return runCatching {
+                profileJson.decodeFromString<Map<String, String>>(text)
+                    .mapNotNull { (k, v) ->
+                        val ck = k.trim().lowercase()
+                        val cv = v.trim()
+                        if (ck.isNotEmpty() && cv.isNotEmpty()) ck to cv else null
+                    }
+                    .toMap()
+            }.getOrDefault(emptyMap())
+        }
     }
 }

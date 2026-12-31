@@ -264,7 +264,9 @@ class SharedCoreTest {
             assertEquals(24f, tab.activeIcon.viewportHeight)
             assertEquals(24f, tab.inactiveIcon.viewportWidth)
             assertEquals(24f, tab.inactiveIcon.viewportHeight)
-            assertEquals(tab.activeIcon.name, tab.inactiveIcon.name)
+            assertTrue(tab.activeIcon != tab.inactiveIcon)
+            assertTrue(tab.activeIcon.name.endsWith("Active"))
+            assertTrue(tab.inactiveIcon.name.endsWith("Inactive"))
         }
     }
 

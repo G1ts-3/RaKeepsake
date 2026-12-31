@@ -6,7 +6,6 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.composed
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
@@ -45,7 +44,9 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
@@ -63,8 +64,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathFillType
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
@@ -103,7 +106,7 @@ data class RaNavPrimaryAction(
     val onClick: () -> Unit,
 )
 
-/** Ikon vektor kustom lintas-platform (Android & iOS) identik dengan bentuk ikon asli RaKeepsake (`ic_nav_*.xml`). */
+/** Ikon SF-Symbol-inspired lintas-platform (Android & iOS) dengan varian aktif (Filled) dan nonaktif (Outline). */
 private object RaNavIcons {
     private val White = SolidColor(Color.White)
 
@@ -118,65 +121,116 @@ private object RaNavIcons {
         viewportHeight = 24f,
     ).apply(block).build()
 
-    private fun ImageVector.Builder.strokePath(pathData: String) {
+    private fun ImageVector.Builder.strokePath(
+        pathData: String,
+        width: Float = 1.85f,
+    ) {
         addPath(
             pathData = addPathNodes(pathData),
             stroke = White,
-            strokeLineWidth = 2f,
+            strokeLineWidth = width,
             strokeLineCap = StrokeCap.Round,
             strokeLineJoin = StrokeJoin.Round,
         )
     }
 
-    private fun ImageVector.Builder.fillPath(pathData: String) {
+    private fun ImageVector.Builder.fillPath(
+        pathData: String,
+        fillType: PathFillType = PathFillType.NonZero,
+    ) {
         addPath(
             pathData = addPathNodes(pathData),
             fill = White,
+            pathFillType = fillType,
         )
     }
 
-    val Live: ImageVector by lazy {
-        buildIcon("RaNavLive") {
-            strokePath("M 4.93,19.07 A 10,10 0 1,1 19.07,19.07")
-            strokePath("M 7.76,16.24 A 6,6 0 1,1 16.24,16.24")
-            fillPath("M 12,10 A 1,1 0 1,1 12,12 A 1,1 0 1,1 12,10 Z")
-            strokePath("M 12,12 L 12,19")
+    val LiveInactive: ImageVector by lazy {
+        buildIcon("RaNavLiveInactive") {
+            strokePath("M 4.93,18.7 A 9.8,9.8 0 1,1 19.07,18.7", width = 1.8f)
+            strokePath("M 7.85,15.85 A 5.8,5.8 0 1,1 16.15,15.85", width = 1.8f)
+            strokePath("M 12,10.2 A 1.7,1.7 0 1,1 11.99,13.6 A 1.7,1.7 0 1,1 12,10.2 Z", width = 1.8f)
+            strokePath("M 12,13.7 L 12,19.2", width = 1.85f)
         }
     }
 
-    val Postingan: ImageVector by lazy {
-        buildIcon("RaNavPostingan") {
-            strokePath("M 4.5,3 L 8.5,3 A 1.5,1.5 0 0,1 10,4.5 L 10,8.5 A 1.5,1.5 0 0,1 8.5,10 L 4.5,10 A 1.5,1.5 0 0,1 3,8.5 L 3,4.5 A 1.5,1.5 0 0,1 4.5,3 Z")
-            strokePath("M 15.5,3 L 19.5,3 A 1.5,1.5 0 0,1 21,4.5 L 21,8.5 A 1.5,1.5 0 0,1 19.5,10 L 15.5,10 A 1.5,1.5 0 0,1 14,8.5 L 14,4.5 A 1.5,1.5 0 0,1 15.5,3 Z")
-            strokePath("M 15.5,14 L 19.5,14 A 1.5,1.5 0 0,1 21,15.5 L 21,19.5 A 1.5,1.5 0 0,1 19.5,21 L 15.5,21 A 1.5,1.5 0 0,1 14,19.5 L 14,15.5 A 1.5,1.5 0 0,1 15.5,14 Z")
-            strokePath("M 4.5,14 L 8.5,14 A 1.5,1.5 0 0,1 10,15.5 L 10,19.5 A 1.5,1.5 0 0,1 8.5,21 L 4.5,21 A 1.5,1.5 0 0,1 3,19.5 L 3,15.5 A 1.5,1.5 0 0,1 4.5,14 Z")
+    val LiveActive: ImageVector by lazy {
+        buildIcon("RaNavLiveActive") {
+            strokePath("M 4.8,18.8 A 9.9,9.9 0 1,1 19.2,18.8", width = 2.25f)
+            strokePath("M 7.75,15.9 A 5.9,5.9 0 1,1 16.25,15.9", width = 2.15f)
+            fillPath("M 12,9.3 A 2.4,2.4 0 1,1 11.99,14.1 A 2.4,2.4 0 1,1 12,9.3 Z")
+            fillPath("M 10.9,13.4 L 13.1,13.4 L 13.1,18.8 A 1.1,1.1 0 0,1 12,19.9 A 1.1,1.1 0 0,1 10.9,18.8 Z")
         }
     }
 
-    val Pustaka: ImageVector by lazy {
-        buildIcon("RaNavPustaka") {
-            strokePath("M 9,3 L 19,3 A 2,2 0 0,1 21,5 L 21,13 A 2,2 0 0,1 19,15 L 9,15 A 2,2 0 0,1 7,13 L 7,5 A 2,2 0 0,1 9,3 Z")
-            fillPath("M 12,6.5 L 17,9.5 L 12,12.5 Z")
-            strokePath("M 3,7 L 3,17 A 2,2 0 0,0 5,19 L 16,19")
+    val PostinganInactive: ImageVector by lazy {
+        buildIcon("RaNavPostinganInactive") {
+            strokePath("M 5.4,3.4 L 8.6,3.4 A 2,2 0 0,1 10.6,5.4 L 10.6,8.6 A 2,2 0 0,1 8.6,10.6 L 5.4,10.6 A 2,2 0 0,1 3.4,8.6 L 3.4,5.4 A 2,2 0 0,1 5.4,3.4 Z", width = 1.8f)
+            strokePath("M 15.4,3.4 L 18.6,3.4 A 2,2 0 0,1 20.6,5.4 L 20.6,8.6 A 2,2 0 0,1 18.6,10.6 L 15.4,10.6 A 2,2 0 0,1 13.4,8.6 L 13.4,5.4 A 2,2 0 0,1 15.4,3.4 Z", width = 1.8f)
+            strokePath("M 15.4,13.4 L 18.6,13.4 A 2,2 0 0,1 20.6,15.4 L 20.6,18.6 A 2,2 0 0,1 18.6,20.6 L 15.4,20.6 A 2,2 0 0,1 13.4,18.6 L 13.4,15.4 A 2,2 0 0,1 15.4,13.4 Z", width = 1.8f)
+            strokePath("M 5.4,13.4 L 8.6,13.4 A 2,2 0 0,1 10.6,15.4 L 10.6,18.6 A 2,2 0 0,1 8.6,20.6 L 5.4,20.6 A 2,2 0 0,1 3.4,18.6 L 3.4,15.4 A 2,2 0 0,1 5.4,13.4 Z", width = 1.8f)
         }
     }
 
-    val Akun: ImageVector by lazy {
-        buildIcon("RaNavAkun") {
-            strokePath("M 12,4 A 4,4 0 1,1 12,12 A 4,4 0 1,1 12,4")
-            strokePath("M 6,20 L 6,19 A 5,5 0 0,1 11,14 L 13,14 A 5,5 0 0,1 18,19 L 18,20")
+    val PostinganActive: ImageVector by lazy {
+        buildIcon("RaNavPostinganActive") {
+            fillPath("M 5.3,3.1 L 8.7,3.1 A 2.2,2.2 0 0,1 10.9,5.3 L 10.9,8.7 A 2.2,2.2 0 0,1 8.7,10.9 L 5.3,10.9 A 2.2,2.2 0 0,1 3.1,8.7 L 3.1,5.3 A 2.2,2.2 0 0,1 5.3,3.1 Z")
+            fillPath("M 15.3,3.1 L 18.7,3.1 A 2.2,2.2 0 0,1 20.9,5.3 L 20.9,8.7 A 2.2,2.2 0 0,1 18.7,10.9 L 15.3,10.9 A 2.2,2.2 0 0,1 13.1,8.7 L 13.1,5.3 A 2.2,2.2 0 0,1 15.3,3.1 Z")
+            fillPath("M 15.3,13.1 L 18.7,13.1 A 2.2,2.2 0 0,1 20.9,15.3 L 20.9,18.7 A 2.2,2.2 0 0,1 18.7,20.9 L 15.3,20.9 A 2.2,2.2 0 0,1 13.1,18.7 L 13.1,15.3 A 2.2,2.2 0 0,1 15.3,13.1 Z")
+            fillPath("M 5.3,13.1 L 8.7,13.1 A 2.2,2.2 0 0,1 10.9,15.3 L 10.9,18.7 A 2.2,2.2 0 0,1 8.7,20.9 L 5.3,20.9 A 2.2,2.2 0 0,1 3.1,18.7 L 3.1,15.3 A 2.2,2.2 0 0,1 5.3,13.1 Z")
         }
     }
 
-    val Setelan: ImageVector by lazy {
-        buildIcon("RaNavSetelan") {
-            strokePath("M 12.22,2 L 11.78,2 A 2,2 0 0,0 9.78,4 L 9.78,4.18 A 2,2 0 0,1 8.78,5.91 L 8.35,6.16 A 2,2 0 0,1 6.35,6.16 L 6.2,6.08 A 2,2 0 0,0 3.47,6.81 L 3.25,7.19 A 2,2 0 0,0 3.98,9.92 L 4.13,10.02 A 2,2 0 0,1 5.13,11.74 L 5.13,12.25 A 2,2 0 0,1 4.13,13.99 L 3.98,14.08 A 2,2 0 0,0 3.25,16.81 L 3.47,17.19 A 2,2 0 0,0 6.2,17.92 L 6.35,17.84 A 2,2 0 0,1 8.35,17.84 L 8.78,18.09 A 2,2 0 0,1 9.78,19.82 L 9.78,20 A 2,2 0 0,0 11.78,22 L 12.22,22 A 2,2 0 0,0 14.22,20 L 14.22,19.82 A 2,2 0 0,1 15.22,18.09 L 15.65,17.84 A 2,2 0 0,1 17.65,17.84 L 17.8,17.92 A 2,2 0 0,0 20.53,17.19 L 20.75,16.81 A 2,2 0 0,0 20.02,14.08 L 19.87,13.99 A 2,2 0 0,1 18.87,12.25 L 18.87,11.74 A 2,2 0 0,1 19.87,10.02 L 20.02,9.92 A 2,2 0 0,0 20.75,7.19 L 20.53,6.81 A 2,2 0 0,0 17.8,6.08 L 17.65,6.16 A 2,2 0 0,1 15.65,6.16 L 15.22,5.91 A 2,2 0 0,1 14.22,4.18 L 14.22,4 A 2,2 0 0,0 12.22,2 Z")
-            strokePath("M 12,9 A 3,3 0 1,1 12,15 A 3,3 0 1,1 12,9")
+    val PustakaInactive: ImageVector by lazy {
+        buildIcon("RaNavPustakaInactive") {
+            strokePath("M 9.5,3.2 L 18.5,3.2 A 2.4,2.4 0 0,1 20.9,5.6 L 20.9,13.6 A 2.4,2.4 0 0,1 18.5,16.0 L 9.5,16.0 A 2.4,2.4 0 0,1 7.1,13.6 L 7.1,5.6 A 2.4,2.4 0 0,1 9.5,3.2 Z", width = 1.8f)
+            fillPath("M 12.1,6.9 C 12.1,6.52 12.52,6.29 12.84,6.49 L 16.9,8.98 C 17.21,9.17 17.21,9.63 16.9,9.82 L 12.84,12.31 C 12.52,12.51 12.1,12.28 12.1,11.9 Z")
+            strokePath("M 3.5,7.8 L 3.5,17.2 A 2.8,2.8 0 0,0 6.3,20.0 L 16.2,20.0", width = 1.85f)
+        }
+    }
+
+    val PustakaActive: ImageVector by lazy {
+        buildIcon("RaNavPustakaActive") {
+            fillPath(
+                "M 9.4,2.9 L 18.6,2.9 A 2.5,2.5 0 0,1 21.1,5.4 L 21.1,13.8 A 2.5,2.5 0 0,1 18.6,16.3 L 9.4,16.3 A 2.5,2.5 0 0,1 6.9,13.8 L 6.9,5.4 A 2.5,2.5 0 0,1 9.4,2.9 Z M 12.1,6.8 C 12.1,6.42 12.52,6.19 12.84,6.39 L 16.9,8.88 C 17.21,9.07 17.21,9.53 16.9,9.72 L 12.84,12.21 C 12.52,12.41 12.1,12.18 12.1,11.8 Z",
+                fillType = PathFillType.EvenOdd,
+            )
+            strokePath("M 3.5,7.8 L 3.5,17.2 A 2.8,2.8 0 0,0 6.3,20.0 L 16.2,20.0", width = 2.15f)
+        }
+    }
+
+    val AkunInactive: ImageVector by lazy {
+        buildIcon("RaNavAkunInactive") {
+            strokePath("M 12,3.8 A 3.9,3.9 0 1,1 11.99,11.6 A 3.9,3.9 0 1,1 12,3.8 Z", width = 1.8f)
+            strokePath("M 5.4,19.8 C 5.4,16.0 8.3,13.9 12,13.9 C 15.7,13.9 18.6,16.0 18.6,19.8", width = 1.85f)
+        }
+    }
+
+    val AkunActive: ImageVector by lazy {
+        buildIcon("RaNavAkunActive") {
+            fillPath("M 12,3.4 A 4.1,4.1 0 1,1 11.99,11.6 A 4.1,4.1 0 1,1 12,3.4 Z")
+            fillPath("M 4.9,19.4 C 4.9,15.4 7.9,13.4 12,13.4 C 16.1,13.4 19.1,15.4 19.1,19.4 A 1.3,1.3 0 0,1 17.8,20.7 L 6.2,20.7 A 1.3,1.3 0 0,1 4.9,19.4 Z")
+        }
+    }
+
+    val SetelanInactive: ImageVector by lazy {
+        buildIcon("RaNavSetelanInactive") {
+            strokePath("M 12.22,2 L 11.78,2 A 2,2 0 0,0 9.78,4 L 9.78,4.18 A 2,2 0 0,1 8.78,5.91 L 8.35,6.16 A 2,2 0 0,1 6.35,6.16 L 6.2,6.08 A 2,2 0 0,0 3.47,6.81 L 3.25,7.19 A 2,2 0 0,0 3.98,9.92 L 4.13,10.02 A 2,2 0 0,1 5.13,11.74 L 5.13,12.25 A 2,2 0 0,1 4.13,13.99 L 3.98,14.08 A 2,2 0 0,0 3.25,16.81 L 3.47,17.19 A 2,2 0 0,0 6.2,17.92 L 6.35,17.84 A 2,2 0 0,1 8.35,17.84 L 8.78,18.09 A 2,2 0 0,1 9.78,19.82 L 9.78,20 A 2,2 0 0,0 11.78,22 L 12.22,22 A 2,2 0 0,0 14.22,20 L 14.22,19.82 A 2,2 0 0,1 15.22,18.09 L 15.65,17.84 A 2,2 0 0,1 17.65,17.84 L 17.8,17.92 A 2,2 0 0,0 20.53,17.19 L 20.75,16.81 A 2,2 0 0,0 20.02,14.08 L 19.87,13.99 A 2,2 0 0,1 18.87,12.25 L 18.87,11.74 A 2,2 0 0,1 19.87,10.02 L 20.02,9.92 A 2,2 0 0,0 20.75,7.19 L 20.53,6.81 A 2,2 0 0,0 17.8,6.08 L 17.65,6.16 A 2,2 0 0,1 15.65,6.16 L 15.22,5.91 A 2,2 0 0,1 14.22,4.18 L 14.22,4 A 2,2 0 0,0 12.22,2 Z", width = 1.75f)
+            strokePath("M 12,8.8 A 3.2,3.2 0 1,1 11.99,15.2 A 3.2,3.2 0 1,1 12,8.8 Z", width = 1.75f)
+        }
+    }
+
+    val SetelanActive: ImageVector by lazy {
+        buildIcon("RaNavSetelanActive") {
+            fillPath(
+                "M 12.22,2 L 11.78,2 A 2,2 0 0,0 9.78,4 L 9.78,4.18 A 2,2 0 0,1 8.78,5.91 L 8.35,6.16 A 2,2 0 0,1 6.35,6.16 L 6.2,6.08 A 2,2 0 0,0 3.47,6.81 L 3.25,7.19 A 2,2 0 0,0 3.98,9.92 L 4.13,10.02 A 2,2 0 0,1 5.13,11.74 L 5.13,12.25 A 2,2 0 0,1 4.13,13.99 L 3.98,14.08 A 2,2 0 0,0 3.25,16.81 L 3.47,17.19 A 2,2 0 0,0 6.2,17.92 L 6.35,17.84 A 2,2 0 0,1 8.35,17.84 L 8.78,18.09 A 2,2 0 0,1 9.78,19.82 L 9.78,20 A 2,2 0 0,0 11.78,22 L 12.22,22 A 2,2 0 0,0 14.22,20 L 14.22,19.82 A 2,2 0 0,1 15.22,18.09 L 15.65,17.84 A 2,2 0 0,1 17.65,17.84 L 17.8,17.92 A 2,2 0 0,0 20.53,17.19 L 20.75,16.81 A 2,2 0 0,0 20.02,14.08 L 19.87,13.99 A 2,2 0 0,1 18.87,12.25 L 18.87,11.74 A 2,2 0 0,1 19.87,10.02 L 20.02,9.92 A 2,2 0 0,0 20.75,7.19 L 20.53,6.81 A 2,2 0 0,0 17.8,6.08 L 17.65,6.16 A 2,2 0 0,1 15.65,6.16 L 15.22,5.91 A 2,2 0 0,1 14.22,4.18 L 14.22,4 A 2,2 0 0,0 12.22,2 Z M 12,8.7 A 3.3,3.3 0 1,1 11.99,15.3 A 3.3,3.3 0 1,1 12,8.7 Z",
+                fillType = PathFillType.EvenOdd,
+            )
         }
     }
 }
 
-/** Daftar 5 tab default RaKeepsake dengan bentuk ikon kustom konsisten (Android & iOS). */
+/** Daftar 5 tab default RaKeepsake bergaya iOS UI Kit (aktif filled, nonaktif outline). */
 fun defaultRaNavTabs(
     liveId: Int = 0,
     postsId: Int = 1,
@@ -188,33 +242,33 @@ fun defaultRaNavTabs(
     RaNavTabItem(
         id = liveId,
         label = "Live",
-        activeIcon = RaNavIcons.Live,
-        inactiveIcon = RaNavIcons.Live,
+        activeIcon = RaNavIcons.LiveActive,
+        inactiveIcon = RaNavIcons.LiveInactive,
         showDot = hasActiveLive,
     ),
     RaNavTabItem(
         id = postsId,
         label = "Postingan",
-        activeIcon = RaNavIcons.Postingan,
-        inactiveIcon = RaNavIcons.Postingan,
+        activeIcon = RaNavIcons.PostinganActive,
+        inactiveIcon = RaNavIcons.PostinganInactive,
     ),
     RaNavTabItem(
         id = libraryId,
         label = "Pustaka",
-        activeIcon = RaNavIcons.Pustaka,
-        inactiveIcon = RaNavIcons.Pustaka,
+        activeIcon = RaNavIcons.PustakaActive,
+        inactiveIcon = RaNavIcons.PustakaInactive,
     ),
     RaNavTabItem(
         id = accountsId,
         label = "Akun",
-        activeIcon = RaNavIcons.Akun,
-        inactiveIcon = RaNavIcons.Akun,
+        activeIcon = RaNavIcons.AkunActive,
+        inactiveIcon = RaNavIcons.AkunInactive,
     ),
     RaNavTabItem(
         id = settingsId,
         label = "Setelan",
-        activeIcon = RaNavIcons.Setelan,
-        inactiveIcon = RaNavIcons.Setelan,
+        activeIcon = RaNavIcons.SetelanActive,
+        inactiveIcon = RaNavIcons.SetelanInactive,
     ),
 )
 
@@ -342,29 +396,38 @@ fun rememberRaNavScrollState(): RaNavScrollState {
     }
 }
 
-private val NavPillSpring = spring<Float>(dampingRatio = 0.84f, stiffness = 420f)
-private val NavGlassSpring = spring<Float>(dampingRatio = 0.78f, stiffness = 480f)
+private val NavPillSpring = spring<Float>(
+    dampingRatio = 0.86f,
+    stiffness = 460f,
+    visibilityThreshold = 0.002f,
+)
+private val NavGlassSpring = spring<Float>(
+    dampingRatio = 0.88f,
+    stiffness = 480f,
+    visibilityThreshold = 0.002f,
+)
 private val NavPageSettleSpring = spring<Float>(
     dampingRatio = 0.92f,
-    stiffness = 460f,
-    visibilityThreshold = 0.001f,
+    stiffness = 500f,
+    visibilityThreshold = 0.002f,
 )
 private val NavCollapseTween = tween<Float>(durationMillis = 220, easing = FastOutSlowInEasing)
 private val NavCollapseOrigin = TransformOrigin(0.08f, 0.5f)
-private val NavInactiveColor = Color.White.copy(alpha = 0.72f)
+private val NavInactiveColor = Color.White.copy(alpha = 0.68f)
 
 private val GlassSurfaceBrush = Brush.verticalGradient(
     colors = listOf(
-        Color(0xFF2B221D).copy(alpha = 0.90f),
-        Color(0xFF17120F).copy(alpha = 0.88f),
-        Color(0xFF110D0B).copy(alpha = 0.92f),
+        Color(0xFF28211E).copy(alpha = 0.89f),
+        Color(0xFF1A1412).copy(alpha = 0.90f),
+        Color(0xFF110D0C).copy(alpha = 0.94f),
     ),
 )
 
 private val GlassBorderBrush = Brush.verticalGradient(
     colors = listOf(
-        Color.White.copy(alpha = 0.16f),
-        Color.White.copy(alpha = 0.07f),
+        Color.White.copy(alpha = 0.22f),
+        Color.White.copy(alpha = 0.09f),
+        Color.White.copy(alpha = 0.05f),
     ),
 )
 
@@ -976,7 +1039,15 @@ private fun ExpandedGlassCapsuleNav(
     val tabCount = tabs.size.coerceAtLeast(1)
     val slotWidthPx = innerWidthPx.toFloat() / tabCount
     val slotWidthDp = with(density) { slotWidthPx.toDp() }
-    val pillColor = remember(accentColor) { accentColor.copy(alpha = 0.17f) }
+    val pillRestRimBrush = remember(accentColor) {
+        Brush.verticalGradient(
+            colors = listOf(
+                Color.White.copy(alpha = 0.18f),
+                accentColor.copy(alpha = 0.24f),
+                Color.Transparent,
+            ),
+        )
+    }
     val capsuleScrubRimBrush = remember {
         Brush.verticalGradient(
             colors = listOf(
@@ -1009,36 +1080,57 @@ private fun ExpandedGlassCapsuleNav(
             .height(RaNavCapsuleHeight)
             .graphicsLayer {
                 val p = progressProvider()
-                val s = glassScrubAnim.value
                 transformOrigin = if (p > 0.001f) NavCollapseOrigin else TransformOrigin.Center
-                scaleX = (1f - 0.81f * p) * (1f + 0.015f * s)
-                scaleY = (1f - 0.16f * p) * (1f + 0.025f * s)
+                scaleX = 1f - 0.81f * p
+                scaleY = 1f - 0.16f * p
                 alpha = (1f - p * 1.35f).coerceIn(0f, 1f)
             }
-            .background(GlassSurfaceBrush, CircleShape)
             .drawBehind {
-                val s = glassScrubAnim.value
+                val corner = CornerRadius(size.height / 2f, size.height / 2f)
+                drawRoundRect(
+                    brush = GlassSurfaceBrush,
+                    cornerRadius = corner,
+                )
+                val borderStroke = 1.15.dp.toPx()
+                drawRoundRect(
+                    brush = GlassBorderBrush,
+                    topLeft = Offset(borderStroke / 2f, borderStroke / 2f),
+                    size = Size(
+                        (size.width - borderStroke).coerceAtLeast(0f),
+                        (size.height - borderStroke).coerceAtLeast(0f),
+                    ),
+                    cornerRadius = corner,
+                    style = Stroke(width = borderStroke),
+                )
+                val s = glassScrubAnim.value.coerceIn(0f, 1f)
                 if (s > 0.01f) {
-                    val corner = size.height / 2f
+                    val scrubStroke = 1.25.dp.toPx()
                     drawRoundRect(
                         brush = capsuleScrubRimBrush,
                         alpha = s,
-                        cornerRadius = CornerRadius(corner, corner),
-                        style = Stroke(width = 1.25.dp.toPx()),
+                        topLeft = Offset(scrubStroke / 2f, scrubStroke / 2f),
+                        size = Size(
+                            (size.width - scrubStroke).coerceAtLeast(0f),
+                            (size.height - scrubStroke).coerceAtLeast(0f),
+                        ),
+                        cornerRadius = corner,
+                        style = Stroke(width = scrubStroke),
                     )
                 }
             }
-            .border(1.15.dp, GlassBorderBrush, CircleShape)
-            .clip(CircleShape)
-            .padding(horizontal = 6.dp)
+            .padding(horizontal = 8.dp)
             .onSizeChanged { if (innerWidthPx != it.width) innerWidthPx = it.width },
     ) {
         if (slotWidthPx > 0f) {
+            val restHeightDp = minOf((slotWidthDp - 2.dp).coerceAtLeast(0.dp), 66.dp)
+            val restWidthDp = minOf((slotWidthDp + 8.dp).coerceAtLeast(0.dp), restHeightDp + 12.dp)
+            val heldWidthDp = (restWidthDp + 8.dp).coerceAtLeast(84.dp)
+            val heldHeightDp = (RaNavCapsuleHeight + 8.dp).coerceAtLeast(restHeightDp + 16.dp)
             Box(
                 modifier = Modifier
+                    .width(slotWidthDp)
                     .fillMaxHeight()
                     .graphicsLayer {
-                        val s = glassScrubAnim.value
                         val activePos = when {
                             isScrubbingActive -> dragPillFloat
                             isSwipeActive && swipeOffsetProvider != null -> swipeOffsetProvider()
@@ -1048,33 +1140,68 @@ private fun ExpandedGlassCapsuleNav(
                         }
                         handoff.lastPos = activePos
                         val maxIdx = (tabCount - 1).toFloat()
-                        val clampedPos = activePos.coerceIn(-0.14f, maxIdx + 0.14f)
+                        val clampedPos = activePos.coerceIn(-0.10f, maxIdx + 0.10f)
                         translationX = clampedPos * slotWidthPx
-                        scaleX = 1f + 0.10f * s
-                        scaleY = 1f + 0.12f * s
-                    }
-                    .padding(horizontal = 4.dp, vertical = 8.dp)
-                    .size(width = (slotWidthDp - 8.dp).coerceAtLeast(0.dp), height = 58.dp)
-                    .drawBehind {
-                        val s = glassScrubAnim.value
-                        val r = size.height / 2f
-                        val corner = CornerRadius(r, r)
-                        drawRoundRect(color = pillColor, cornerRadius = corner)
-                        if (s > 0.01f) {
-                            drawRoundRect(
-                                brush = pillScrubFillBrush,
-                                alpha = s,
-                                cornerRadius = corner,
-                            )
-                            drawRoundRect(
-                                brush = pillScrubRimBrush,
-                                alpha = s,
-                                cornerRadius = corner,
-                                style = Stroke(width = 1.2.dp.toPx()),
-                            )
-                        }
                     },
-            )
+                contentAlignment = Alignment.Center,
+            ) {
+                Box(
+                    modifier = Modifier
+                        .requiredSize(width = heldWidthDp, height = heldHeightDp)
+                        .drawBehind {
+                            val s = glassScrubAnim.value.coerceIn(0f, 1.06f)
+                            val restW = restWidthDp.toPx()
+                            val restH = restHeightDp.toPx()
+                            val heldW = heldWidthDp.toPx()
+                            val heldH = heldHeightDp.toPx()
+                            val w = (restW + (heldW - restW) * s).coerceAtLeast(0f)
+                            val h = (restH + (heldH - restH) * s).coerceAtLeast(0f)
+                            if (w <= 0f || h <= 0f) return@drawBehind
+                            val topLeft = Offset((size.width - w) / 2f, (size.height - h) / 2f)
+                            val pillSize = Size(w, h)
+                            val corner = CornerRadius(h / 2f, h / 2f)
+                            drawRoundRect(
+                                color = accentColor.copy(alpha = 0.16f),
+                                topLeft = topLeft,
+                                size = pillSize,
+                                cornerRadius = corner,
+                            )
+                            val restStroke = 0.85.dp.toPx()
+                            drawRoundRect(
+                                brush = pillRestRimBrush,
+                                topLeft = Offset(topLeft.x + restStroke / 2f, topLeft.y + restStroke / 2f),
+                                size = Size(
+                                    (w - restStroke).coerceAtLeast(0f),
+                                    (h - restStroke).coerceAtLeast(0f),
+                                ),
+                                cornerRadius = corner,
+                                style = Stroke(width = restStroke),
+                            )
+                            val scrubAlpha = s.coerceIn(0f, 1f)
+                            if (scrubAlpha > 0.01f) {
+                                drawRoundRect(
+                                    brush = pillScrubFillBrush,
+                                    alpha = scrubAlpha,
+                                    topLeft = topLeft,
+                                    size = pillSize,
+                                    cornerRadius = corner,
+                                )
+                                val scrubStroke = 1.2.dp.toPx()
+                                drawRoundRect(
+                                    brush = pillScrubRimBrush,
+                                    alpha = scrubAlpha,
+                                    topLeft = Offset(topLeft.x + scrubStroke / 2f, topLeft.y + scrubStroke / 2f),
+                                    size = Size(
+                                        (w - scrubStroke).coerceAtLeast(0f),
+                                        (h - scrubStroke).coerceAtLeast(0f),
+                                    ),
+                                    cornerRadius = corner,
+                                    style = Stroke(width = scrubStroke),
+                                )
+                            }
+                        },
+                )
+            }
         }
 
         Row(
@@ -1086,8 +1213,8 @@ private fun ExpandedGlassCapsuleNav(
                         val raw = (xPx / slotWidthPx) - 0.5f
                         val maxIdx = (tabCount - 1).toFloat()
                         return when {
-                            raw < 0f -> (raw * 0.25f).coerceAtLeast(-0.14f)
-                            raw > maxIdx -> (maxIdx + (raw - maxIdx) * 0.25f).coerceAtMost(maxIdx + 0.14f)
+                            raw < 0f -> (raw * 0.25f).coerceAtLeast(-0.10f)
+                            raw > maxIdx -> (maxIdx + (raw - maxIdx) * 0.25f).coerceAtMost(maxIdx + 0.10f)
                             else -> raw
                         }
                     }
@@ -1114,7 +1241,7 @@ private fun ExpandedGlassCapsuleNav(
                                 val raw = continuousSlot(xPx)
                                 val travelRatio = (maxHorizontalTravel / (slotWidthPx * 0.65f)).coerceIn(0f, 1f)
                                 val maxIdx = curTabs.lastIndex.toFloat()
-                                return (raw - initialBias * (1f - travelRatio)).coerceIn(-0.14f, maxIdx + 0.14f)
+                                return (raw - initialBias * (1f - travelRatio)).coerceIn(-0.10f, maxIdx + 0.10f)
                             }
 
                             fun updateScrubSelection(nextIdx: Int) {
@@ -1122,9 +1249,10 @@ private fun ExpandedGlassCapsuleNav(
                                 lastHoveredIdx = nextIdx
                                 highlightedScrubIdx = nextIdx
                                 haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                // Tunda perpindahan layar penuh sampai jeda 190ms (atau rilis jari) agar geser kiri-kanan tetap 60fps tanpa jank.
                                 pendingSelectJob?.cancel()
                                 pendingSelectJob = coroutineScope.launch {
-                                    delay(45L)
+                                    delay(190L)
                                     if (!released) {
                                         latestOnSelect.value(curTabs[nextIdx].id)
                                     }
@@ -1149,7 +1277,7 @@ private fun ExpandedGlassCapsuleNav(
                             }
 
                             val holdJob = coroutineScope.launch {
-                                delay(150L)
+                                delay(120L)
                                 if (!released && !cancelledByVertical && !scrubbing) {
                                     activateScrub(lastX)
                                 }
@@ -1193,7 +1321,7 @@ private fun ExpandedGlassCapsuleNav(
                                 if (dist > maxMovement) maxMovement = dist
 
                                 if (!scrubbing && !cancelledByVertical) {
-                                    if (dx > touchSlop * 0.9f && dx >= dy) {
+                                    if (dx > touchSlop * 0.7f && dx >= dy) {
                                         holdJob.cancel()
                                         activateScrub(lastX)
                                     } else if (dy > touchSlop * 1.25f) {
@@ -1247,7 +1375,7 @@ private fun ExpandedGlassCapsuleNav(
                             }
                         }
                         .graphicsLayer {
-                            val s = glassScrubAnim.value
+                            val s = glassScrubAnim.value.coerceIn(0f, 1f)
                             if (s > 0.01f) {
                                 val activePos = if (isScrubbingActive) dragPillFloat else pillAnim.value
                                 val prox = (1f - abs(idx - activePos)).coerceIn(0f, 1f)

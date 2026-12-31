@@ -1,5 +1,16 @@
 # Catatan Rilis RaKeepsake
 
+## v0.3.17
+
+### Ditambahkan
+- Popup melayang ala iOS pada Setelan (Interval Cek Live, Kualitas Rekaman, Jadwal Rekam Otomatis, Batas Retensi Penyimpanan, Cek Pembaruan, Tentang, dan Info) serta dialog *Hubungkan Google Drive* bergaya iOS UI Kit.
+- Foto profil dan nama tampilan akun Google pada kartu Cloud serta dialog pemilih akun Google Drive (dengan fallback avatar inisial).
+- Ikon logo Polaroid RaKeepsake dengan warna aksen `#FFC85A` pada seluruh notifikasi Android (`DownloadWorker`, `PlatformArchiveWorker`, `UploadWorker`, `LiveMonitorService`, dan `Notifier`).
+
+### Diubah & Diperbaiki
+- Memperbarui tampilan dan interaksi navbar bawah (`SharedNavBar`): ikon aktif filled vs nonaktif outline, indikator pil horizontal konsentris saat diam yang mengembang halus saat ditahan/digeser, serta jeda pergantian halaman saat scrub agar geser kiri-kanan tetap mulus 60fps.
+- Merombak tampilan Setelan memakai kartu grup inset ala iOS tanpa ikon baris maupun efek blur berat agar scrolling tetap ringan dan bebas patah-patah.
+
 ## v0.3.16
 
 ### Ditambahkan & Diubah

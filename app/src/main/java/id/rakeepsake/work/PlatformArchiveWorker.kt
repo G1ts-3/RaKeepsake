@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.compose.runtime.Immutable
-import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.Data
 import androidx.work.ExistingWorkPolicy
@@ -551,8 +550,7 @@ class PlatformArchiveWorker(appContext: Context, params: WorkerParameters) :
         handle: String,
         subtitle: String,
     ): ForegroundInfo {
-        val notif = NotificationCompat.Builder(applicationContext, Notifier.CH_MONITOR)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+        val notif = Notifier.styledBuilder(applicationContext, Notifier.CH_MONITOR)
             .setContentTitle("Arsip $platformShort @$handle")
             .setContentText(subtitle)
             .setOngoing(true)

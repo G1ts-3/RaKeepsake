@@ -1,0 +1,27 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Tepi kartu foto di belakang (siluet bertumpuk khas app_logo.png) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M3.1,7.8 L4.1,7.5 L4.1,18.2 C4.1,19.15 4.7,19.9 5.5,20.25 L15.5,21.55 C15.25,22.05 14.7,22.35 14.05,22.25 L4.4,20.85 C3.15,20.65 2.25,19.55 2.25,18.3 L2.25,9.05 C2.25,8.45 2.6,7.95 3.1,7.8 Z" />
+    <!-- Pita kecil di atas bingkai Polaroid -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M9.4,2.1 L15.8,1.5 C16.3,1.45 16.75,1.82 16.8,2.32 L16.9,3.3 L8.75,4.1 L8.65,3.12 C8.6,2.62 8.92,2.15 9.4,2.1 Z" />
+    <!-- Bingkai Polaroid utama dengan jendela berlubang (evenOdd) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M6.8,4.0 L18.6,2.95 C19.8,2.84 20.85,3.72 20.96,4.92 L22.05,17.2 C22.16,18.4 21.28,19.45 20.08,19.56 L8.28,20.61 C7.08,20.72 6.03,19.84 5.92,18.64 L4.83,6.36 C4.72,5.16 5.6,4.11 6.8,4.0 Z M7.5,6.45 L8.2,14.3 C8.26,14.95 8.83,15.43 9.48,15.37 L18.3,14.58 C18.95,14.52 19.43,13.95 19.37,13.3 L18.67,5.45 C18.61,4.8 18.04,4.32 17.39,4.38 L8.57,5.17 C7.92,5.23 7.44,5.8 7.5,6.45 Z" />
+    <!-- Ikon Play di tengah jendela Polaroid -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M11.65,7.85 C11.65,7.42 12.12,7.15 12.49,7.37 L16.05,9.45 C16.42,9.67 16.42,10.21 16.05,10.43 L12.49,12.51 C12.12,12.73 11.65,12.46 11.65,12.03 Z" />
+    <!-- Titik REC kecil di pojok kanan atas -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M16.6,5.8 A0.95,0.95 0 1,1 16.59,7.7 A0.95,0.95 0 1,1 16.6,5.8 Z" />
+</vector>

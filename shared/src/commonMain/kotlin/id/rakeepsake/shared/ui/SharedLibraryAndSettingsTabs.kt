@@ -25,6 +25,8 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CollectionsBookmark
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -59,6 +61,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -379,7 +382,6 @@ fun SharedLibraryTab(
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SharedSettingsTab(
     controller: SharedAppController,
@@ -388,189 +390,204 @@ fun SharedSettingsTab(
     val settings by controller.settings.collectAsState()
     val updateState by controller.updateState.collectAsState()
     var showAdvanced by remember { mutableStateOf(false) }
+    var showQualityDialog by remember { mutableStateOf(false) }
+    var showIntervalDialog by remember { mutableStateOf(false) }
+
+    val qualityOptions = remember {
+        listOf(
+            IosOptionItem("ASLI", "Sumber asli", "Kualitas penuh sesuai siaran asli", badge = "Terbaik"),
+            IosOptionItem("1080", "1080p", "Full HD tajam & jernih"),
+            IosOptionItem("720", "720p", "Seimbang antara kualitas & ukuran berkas"),
+            IosOptionItem("480", "480p", "Hemat penyimpanan & kuota"),
+        )
+    }
+    val intervalOptions = remember {
+        listOf(
+            IosOptionItem(20, "20 detik", "Deteksi paling cepat saat live dimulai"),
+            IosOptionItem(45, "45 detik", "Responsif dan tetap hemat daya"),
+            IosOptionItem(60, "60 detik", "Interval standar pemantauan iOS", badge = "Disarankan"),
+            IosOptionItem(120, "120 detik", "Sangat hemat baterai di latar belakang"),
+        )
+    }
 
     LazyColumn(
         modifier = Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = bottomNavPadding + 16.dp),
+        contentPadding = PaddingValues(top = 16.dp, bottom = bottomNavPadding + 16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         item {
-            Column {
+            Column(modifier = Modifier.padding(horizontal = 16.dp)) {
                 Text("Setelan", style = MaterialTheme.typography.displayLarge, color = Ra.colors.text)
                 Text("Pengaturan perekam, Galeri iPhone, & sesi privat", style = MaterialTheme.typography.bodySmall, color = Ra.colors.textSecondary)
             }
         }
 
         item {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = Ra.colors.surface,
-                border = BorderStroke(1.dp, Ra.colors.outline),
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    SharedSectionLabel("Pembaruan Aplikasi")
-                    Text(
-                        "RaKeepsake v${controller.bridge.appVersionName} (build ${controller.bridge.appVersionCode})",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = Ra.colors.text,
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IosSectionLabel("Pembaruan Aplikasi")
+                IosSettingGroup {
+                    val subtitle = when (val st = updateState) {
+                        is SharedUpdateState.Checking -> "Memeriksa GitHub Releases..."
+                        is SharedUpdateState.Available -> "Versi baru v${st.info.versionName} tersedia"
+                        is SharedUpdateState.UpToDate -> st.note ?: "Sudah versi terbaru (v${controller.bridge.appVersionName})"
+                        is SharedUpdateState.Error -> st.message
+                        else -> "RaKeepsake v${controller.bridge.appVersionName} (build ${controller.bridge.appVersionCode})"
+                    }
+                    IosSettingRow(
+                        title = "Cek Pembaruan",
+                        subtitle = subtitle,
+                        value = when (updateState) {
+                            is SharedUpdateState.Checking -> "Memeriksa..."
+                            is SharedUpdateState.Available -> "Unduh"
+                            else -> "Cek"
+                        },
+                        valueColor = if (updateState is SharedUpdateState.Available) Ra.colors.sun else Ra.colors.textSecondary,
+                        showChevron = true,
+                        onClick = {
+                            val st = updateState
+                            if (st is SharedUpdateState.Available) {
+                                controller.bridge.openExternalUrl(st.info.apkUrl.ifBlank { st.info.htmlUrl })
+                            } else {
+                                controller.checkForUpdates(manual = true)
+                            }
+                        },
                     )
-                    when (val st = updateState) {
-                        is SharedUpdateState.Checking -> {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = Ra.colors.sun)
-                                Text("Memeriksa GitHub Releases...", style = MaterialTheme.typography.bodySmall, color = Ra.colors.textSecondary)
-                            }
-                        }
-                        is SharedUpdateState.Available -> {
-                            Button(
-                                onClick = { controller.bridge.openExternalUrl(st.info.apkUrl.ifBlank { st.info.htmlUrl }) },
-                                colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
-                            ) {
-                                Icon(Icons.Rounded.SystemUpdate, null, modifier = Modifier.size(16.dp))
-                                Spacer(Modifier.width(6.dp))
-                                Text("Unduh v${st.info.versionName} (${controller.bridge.assetExtension})")
-                            }
-                        }
-                        is SharedUpdateState.UpToDate -> {
-                            Text(st.note ?: "Sudah versi terbaru.", style = MaterialTheme.typography.bodySmall, color = Ra.colors.postFg)
-                        }
-                        is SharedUpdateState.Error -> {
-                            Text(st.message, style = MaterialTheme.typography.bodySmall, color = Ra.colors.danger)
-                        }
-                        else -> Unit
-                    }
-                    OutlinedButton(onClick = { controller.checkForUpdates(manual = true) }, modifier = Modifier.fillMaxWidth()) {
-                        Text("Periksa Pembaruan Sekarang")
-                    }
                 }
             }
         }
 
         item {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = Ra.colors.surface,
-                border = BorderStroke(1.dp, Ra.colors.outline),
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SharedSectionLabel("Perekaman & Penyimpanan iPhone")
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Simpan Otomatis ke Apple Photos", style = MaterialTheme.typography.titleSmall, color = Ra.colors.text)
-                            Text("Salin MP4/Foto ke Galeri Photos iPhone setelah diunduh", style = MaterialTheme.typography.bodySmall, color = Ra.colors.textSecondary)
-                        }
-                        Switch(checked = settings.autoSaveToPhotos, onCheckedChange = { v -> controller.updateSettings { it.copy(autoSaveToPhotos = v) } })
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text("Layar Tetap Menyala Saat Merekam", style = MaterialTheme.typography.titleSmall, color = Ra.colors.text)
-                            Text("Mencegah iOS memutus rekaman live berdurasi panjang", style = MaterialTheme.typography.bodySmall, color = Ra.colors.textSecondary)
-                        }
-                        Switch(checked = settings.keepAwakeOnLive, onCheckedChange = { v -> controller.updateSettings { it.copy(keepAwakeOnLive = v) } })
-                    }
-                    Text("Kualitas Video Live", style = MaterialTheme.typography.titleSmall, color = Ra.colors.text)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("ASLI", "1080", "720", "480").forEach { q ->
-                            FilterChip(
-                                selected = settings.quality == q,
-                                onClick = { controller.updateSettings { it.copy(quality = q) } },
-                                label = { Text(q) },
-                            )
-                        }
-                    }
-                    Text("Interval Cek Live", style = MaterialTheme.typography.titleSmall, color = Ra.colors.text)
-                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf(20, 45, 60, 120).forEach { sec ->
-                            FilterChip(
-                                selected = settings.pollSeconds == sec,
-                                onClick = { controller.updateSettings { it.copy(pollSeconds = sec) } },
-                                label = { Text("${sec}d") },
-                            )
-                        }
-                    }
-                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                        Text("Sertakan Audio saat Foto Slideshow", style = MaterialTheme.typography.bodyMedium, color = Ra.colors.text)
-                        Switch(checked = settings.includeAudioOnPhoto, onCheckedChange = { v -> controller.updateSettings { it.copy(includeAudioOnPhoto = v) } })
-                    }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IosSectionLabel("Perekaman & Penyimpanan iPhone")
+                IosSettingGroup {
+                    IosSettingRow(
+                        title = "Simpan Otomatis ke Apple Photos",
+                        subtitle = "Salin MP4/Foto ke Galeri Photos iPhone setelah diunduh",
+                        toggle = true,
+                        toggleValue = settings.autoSaveToPhotos,
+                        onToggle = { v -> controller.updateSettings { it.copy(autoSaveToPhotos = v) } },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Layar Tetap Menyala Saat Merekam",
+                        subtitle = "Mencegah iOS memutus rekaman live berdurasi panjang",
+                        toggle = true,
+                        toggleValue = settings.keepAwakeOnLive,
+                        onToggle = { v -> controller.updateSettings { it.copy(keepAwakeOnLive = v) } },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Kualitas Video Live",
+                        subtitle = "Resolusi prioritas saat merekam siaran",
+                        value = if (settings.quality == "ASLI") "Sumber asli" else "${settings.quality}p",
+                        valueColor = Ra.colors.sun,
+                        showChevron = true,
+                        onClick = { showQualityDialog = true },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Interval Cek Live",
+                        subtitle = "Seberapa sering pemantau memeriksa status live",
+                        value = "${settings.pollSeconds} detik",
+                        valueColor = Ra.colors.sun,
+                        showChevron = true,
+                        onClick = { showIntervalDialog = true },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Sertakan Audio saat Foto Slideshow",
+                        subtitle = "Simpan audio latar postingan slide jika tersedia",
+                        toggle = true,
+                        toggleValue = settings.includeAudioOnPhoto,
+                        onToggle = { v -> controller.updateSettings { it.copy(includeAudioOnPhoto = v) } },
+                    )
                 }
             }
         }
 
         item {
-            Surface(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                color = Ra.colors.surface,
-                border = BorderStroke(1.dp, Ra.colors.outline),
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IosSectionLabel("Lanjutan · Session Privat & Akun")
+                IosSettingGroup {
                     Row(
-                        modifier = Modifier.fillMaxWidth().clickable { showAdvanced = !showAdvanced },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showAdvanced = !showAdvanced }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column {
-                            SharedSectionLabel("Lanjutan · Session Privat & Akun")
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                "TikTok, X/Twitter, dan Instagram Session ID",
-                                style = MaterialTheme.typography.titleSmall,
+                                "Pengaturan Session Privat",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                                 color = Ra.colors.text,
                             )
+                            Text(
+                                "TikTok, X/Twitter, dan Instagram Session ID",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Ra.colors.textMuted,
+                            )
                         }
-                        Text(if (showAdvanced) "Tutup" else "Buka", style = MaterialTheme.typography.labelLarge, color = Ra.colors.sun)
+                        Icon(
+                            imageVector = if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                            contentDescription = null,
+                            tint = Ra.colors.textSecondary,
+                        )
                     }
 
                     if (showAdvanced) {
-                        SharedSecretField(
-                            label = "TikTok Session ID",
-                            placeholder = "Isi cookie sessionid...",
-                            helper = "Opsional untuk Story & konten dengan batas usia.",
-                            value = settings.tiktokCookie,
-                            onSave = { v ->
-                                controller.updateSettings { it.copy(tiktokCookie = v) }
-                                controller.showBanner(if (v.isBlank()) "Session ID TikTok dikosongkan." else "Session ID TikTok disimpan.")
-                            },
-                        )
-                        SharedSecretField(
-                            label = "Twitter / X Session ID",
-                            placeholder = "Isi cookie auth_token...",
-                            helper = "Untuk akun X privat yang sudah Anda follow dan ACC (opsional tambahkan ct0=...).",
-                            value = settings.twitterSession,
-                            onSave = { v ->
-                                controller.updateSettings { it.copy(twitterSession = v) }
-                                controller.showBanner(if (v.isBlank()) "Session ID X/Twitter dikosongkan." else "Session ID X/Twitter disimpan.")
-                            },
-                        )
-                        SharedSecretField(
-                            label = "Instagram Session ID",
-                            placeholder = "Isi cookie sessionid...",
-                            helper = "Untuk Post/Carousel/Reels/Story & Live akun Instagram privat yang sudah Anda follow dan ACC.",
-                            value = settings.instagramSession,
-                            onSave = { v ->
-                                val clean = id.rakeepsake.shared.net.SharedInstagramResolver.normalizeSessionInput(v)
-                                controller.updateSettings { it.copy(instagramSession = clean) }
-                                if (clean.isBlank()) {
-                                    controller.showBanner("Session ID Instagram dikosongkan.")
-                                } else {
-                                    controller.verifyInstagramSession(clean)
-                                }
-                            },
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedButton(
-                                onClick = {
-                                    controller.showBanner(
-                                        "Login WebView belum didukung di iOS. Masuk ke instagram.com lewat Safari, salin cookie sessionid, tempel di atas lalu tekan Tes Session IG.",
-                                    )
+                        IosSettingInsetDivider()
+                        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            SharedSecretField(
+                                label = "TikTok Session ID",
+                                placeholder = "Isi cookie sessionid...",
+                                helper = "Opsional untuk Story & konten dengan batas usia.",
+                                value = settings.tiktokCookie,
+                                onSave = { v ->
+                                    controller.updateSettings { it.copy(tiktokCookie = v) }
+                                    controller.showBanner(if (v.isBlank()) "Session ID TikTok dikosongkan." else "Session ID TikTok disimpan.")
                                 },
-                            ) {
-                                Text("Login Instagram")
-                            }
-                            if (settings.instagramSession.isNotBlank()) {
-                                OutlinedButton(onClick = { controller.verifyInstagramSession() }) {
-                                    Text("Tes Session IG")
+                            )
+                            SharedSecretField(
+                                label = "Twitter / X Session ID",
+                                placeholder = "Isi cookie auth_token...",
+                                helper = "Untuk akun X privat yang sudah Anda follow dan ACC (opsional tambahkan ct0=...).",
+                                value = settings.twitterSession,
+                                onSave = { v ->
+                                    controller.updateSettings { it.copy(twitterSession = v) }
+                                    controller.showBanner(if (v.isBlank()) "Session ID X/Twitter dikosongkan." else "Session ID X/Twitter disimpan.")
+                                },
+                            )
+                            SharedSecretField(
+                                label = "Instagram Session ID",
+                                placeholder = "Isi cookie sessionid...",
+                                helper = "Untuk Post/Carousel/Reels/Story & Live akun Instagram privat yang sudah Anda follow dan ACC.",
+                                value = settings.instagramSession,
+                                onSave = { v ->
+                                    val clean = id.rakeepsake.shared.net.SharedInstagramResolver.normalizeSessionInput(v)
+                                    controller.updateSettings { it.copy(instagramSession = clean) }
+                                    if (clean.isBlank()) {
+                                        controller.showBanner("Session ID Instagram dikosongkan.")
+                                    } else {
+                                        controller.verifyInstagramSession(clean)
+                                    }
+                                },
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                OutlinedButton(
+                                    onClick = {
+                                        controller.showBanner(
+                                            "Login WebView belum didukung di iOS. Masuk ke instagram.com lewat Safari, salin cookie sessionid, tempel di atas lalu tekan Tes Session IG.",
+                                        )
+                                    },
+                                ) {
+                                    Text("Login Instagram")
+                                }
+                                if (settings.instagramSession.isNotBlank()) {
+                                    OutlinedButton(onClick = { controller.verifyInstagramSession() }) {
+                                        Text("Tes Session IG")
+                                    }
                                 }
                             }
                         }
@@ -578,5 +595,33 @@ fun SharedSettingsTab(
                 }
             }
         }
+    }
+
+    if (showQualityDialog) {
+        IosFloatingOptionPickerDialog(
+            title = "Kualitas Video Live",
+            subtitle = "Pilih resolusi prioritas saat merekam",
+            options = qualityOptions,
+            selectedValue = settings.quality,
+            onSelect = { q ->
+                controller.updateSettings { it.copy(quality = q) }
+                showQualityDialog = false
+            },
+            onDismiss = { showQualityDialog = false },
+        )
+    }
+
+    if (showIntervalDialog) {
+        IosFloatingOptionPickerDialog(
+            title = "Interval Cek Live",
+            subtitle = "Frekuensi pemeriksaan status siaran kreator",
+            options = intervalOptions,
+            selectedValue = settings.pollSeconds,
+            onSelect = { sec ->
+                controller.updateSettings { it.copy(pollSeconds = sec) }
+                showIntervalDialog = false
+            },
+            onDismiss = { showIntervalDialog = false },
+        )
     }
 }

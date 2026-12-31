@@ -7,7 +7,6 @@ import android.content.pm.ServiceInfo
 import android.net.Uri
 import android.os.Build
 import androidx.compose.runtime.Immutable
-import androidx.core.app.NotificationCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
@@ -498,8 +497,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
         val label = author.removePrefix("@").takeIf { it.isNotBlank() }?.let { "@$it" } ?: "Postingan"
-        val notif = NotificationCompat.Builder(applicationContext, Notifier.CH_DOWNLOAD_PROGRESS)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
+        val notif = Notifier.styledBuilder(applicationContext, Notifier.CH_DOWNLOAD_PROGRESS)
             .setContentTitle("Mengunduh media")
             .setContentText("Menyimpan konten dari $label")
             .setOngoing(true)

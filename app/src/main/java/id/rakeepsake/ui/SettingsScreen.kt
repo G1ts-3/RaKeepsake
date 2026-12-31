@@ -34,14 +34,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.SystemUpdate
-import androidx.compose.material.icons.outlined.Info
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -69,6 +67,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -89,6 +88,14 @@ import id.rakeepsake.monitor.MonitorSurvivalHelper
 import id.rakeepsake.net.AppUpdater
 import id.rakeepsake.net.InstagramResolver
 import id.rakeepsake.shared.net.InstagramSessionStatus
+import id.rakeepsake.shared.ui.IosFloatingOptionPickerDialog
+import id.rakeepsake.shared.ui.IosFloatingPopupDialog
+import id.rakeepsake.shared.ui.IosOptionItem
+import id.rakeepsake.shared.ui.IosSectionLabel
+import id.rakeepsake.shared.ui.IosSettingGroup
+import id.rakeepsake.shared.ui.IosSettingInsetDivider
+import id.rakeepsake.shared.ui.IosSettingRow
+import id.rakeepsake.shared.ui.IosToggleSwitch
 import id.rakeepsake.util.Humanizer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
@@ -316,60 +323,65 @@ fun SettingsScreen(
 
         // ---- 1. KARTU MEREK & KENANGAN (dinaikkan ke atas sesuai Audit §4.7 #3) ----
         item(key = "brand") {
-            Surface(
-            onClick = { showAboutDialog = true },
-            color = Ra.colors.surfaceAlt,
-            shape = RoundedCornerShape(20.dp),
-            border = BorderStroke(1.dp, Ra.colors.sun.copy(alpha = 0.3f)),
-            modifier = Modifier.padding(horizontal = 16.dp).fillMaxWidth(),
-        ) {
-            Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
-                Box(contentAlignment = Alignment.TopCenter) {
-                    Image(
-                        painter = painterResource(R.drawable.app_logo),
-                        contentDescription = "Logo RaKeepsake",
-                        modifier = Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)),
-                    )
-                    Box(
-                        Modifier
-                            .width(24.dp)
-                            .height(6.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(Ra.colors.ribbon),
-                    )
-                }
-                Spacer(Modifier.width(14.dp))
-                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text("RaKeepsake v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleMedium, color = Ra.colors.text)
-                        val pendingInfo = when (val st = updateState) {
-                            is AppUpdater.UpdateState.Available -> st.info
-                            is AppUpdater.UpdateState.ReadyToInstall -> st.info
-                            else -> null
-                        }
-                        if (pendingInfo != null) {
-                            Surface(color = Ra.colors.sunSoft, shape = RoundedCornerShape(8.dp)) {
-                                Text(
-                                    "Update v${pendingInfo.versionName}",
-                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                    color = Ra.colors.sun,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                )
+            IosSettingGroup {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showAboutDialog = true }
+                        .padding(16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(contentAlignment = Alignment.TopCenter) {
+                        Image(
+                            painter = painterResource(R.drawable.app_logo),
+                            contentDescription = "Logo RaKeepsake",
+                            modifier = Modifier.size(56.dp).clip(RoundedCornerShape(14.dp)),
+                        )
+                        Box(
+                            Modifier
+                                .width(24.dp)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(Ra.colors.ribbon),
+                        )
+                    }
+                    Spacer(Modifier.width(14.dp))
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("RaKeepsake v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleMedium, color = Ra.colors.text)
+                            val pendingInfo = when (val st = updateState) {
+                                is AppUpdater.UpdateState.Available -> st.info
+                                is AppUpdater.UpdateState.ReadyToInstall -> st.info
+                                else -> null
+                            }
+                            if (pendingInfo != null) {
+                                Surface(color = Ra.colors.sunSoft, shape = RoundedCornerShape(8.dp)) {
+                                    Text(
+                                        "Update v${pendingInfo.versionName}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                        color = Ra.colors.sun,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                                    )
+                                }
                             }
                         }
+                        Text("Penjaga momen live & postingan kreator", style = MaterialTheme.typography.bodySmall, color = Ra.colors.sun)
+                        val statsText = totalMemStats?.let { (count, liveDur, _) ->
+                            "$count kenangan tersimpan" + if (liveDur > 0) " · ${Humanizer.formatLongHoursMinutes(liveDur)} rekaman live" else ""
+                        } ?: "Ketuk untuk lihat ringkasan & statistikmu"
+                        Text(statsText, style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp), color = Ra.colors.textMuted)
                     }
-                    Text("Penjaga momen live & postingan kreator", style = MaterialTheme.typography.bodySmall, color = Ra.colors.sun)
-                    val statsText = totalMemStats?.let { (count, liveDur, _) ->
-                        "$count kenangan tersimpan" + if (liveDur > 0) " · ${Humanizer.formatLongHoursMinutes(liveDur)} rekaman live" else ""
-                    } ?: "Ketuk untuk lihat ringkasan & statistikmu"
-                    Text(statsText, style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp), color = Ra.colors.textMuted)
+                    Icon(
+                        imageVector = Icons.Rounded.ChevronRight,
+                        contentDescription = "Tentang RaKeepsake",
+                        tint = Ra.colors.textMuted.copy(alpha = 0.72f),
+                        modifier = Modifier.size(20.dp),
+                    )
                 }
-                Icon(Icons.Outlined.Info, "Tentang RaKeepsake", tint = Ra.colors.textMuted, modifier = Modifier.size(20.dp))
             }
-        }
         }
 
         // ---- 1b. KARTU PEMBARUAN MENONJOL JIKA VERSI BARU TERSEDIA ----
@@ -384,8 +396,8 @@ fun SettingsScreen(
                 Surface(
                 onClick = { showUpdateDialog = true },
                 color = Ra.colors.sunDim,
-                shape = RoundedCornerShape(20.dp),
-                border = BorderStroke(1.dp, Ra.colors.sun.copy(alpha = 0.6f)),
+                shape = RoundedCornerShape(22.dp),
+                border = BorderStroke(1.dp, Ra.colors.sun.copy(alpha = 0.55f)),
                 modifier = Modifier.padding(horizontal = 16.dp).fillMaxWidth(),
             ) {
                 Row(
@@ -393,7 +405,6 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Icon(Icons.Filled.SystemUpdate, null, tint = Ra.colors.sun, modifier = Modifier.size(26.dp))
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
                             text = when (updateState) {
@@ -418,7 +429,7 @@ fun SettingsScreen(
                     }
                     Surface(
                         color = Ra.colors.sun,
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(12.dp),
                     ) {
                         Text(
                             text = when (updateState) {
@@ -438,395 +449,399 @@ fun SettingsScreen(
 
         // ---- 2. RINGKASAN PENYIMPANAN ----
         item(key = "storage") {
-            Surface(
-            color = Ra.colors.surface,
-            shape = RoundedCornerShape(20.dp),
-            modifier = Modifier.padding(horizontal = 16.dp).fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                val total = totalSpaceBytes.takeIf { it > 0L } ?: (64L * 1024L * 1024L * 1024L)
-                val free = freeSpaceBytes.coerceIn(0L, total)
-                val used = (total - free).coerceAtLeast(0L)
-                val usedPct = ((used * 100L) / total).coerceIn(0L, 100L).toInt()
-                val archiveBytes = remember(libraryEntries) { libraryEntries?.sumOf { it.size } ?: 0L }
-                val isLow = free < (minFreeMb * 1024L * 1024L)
+            IosSettingGroup {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    val total = totalSpaceBytes.takeIf { it > 0L } ?: (64L * 1024L * 1024L * 1024L)
+                    val free = freeSpaceBytes.coerceIn(0L, total)
+                    val used = (total - free).coerceAtLeast(0L)
+                    val usedPct = ((used * 100L) / total).coerceIn(0L, 100L).toInt()
+                    val archiveBytes = remember(libraryEntries) { libraryEntries?.sumOf { it.size } ?: 0L }
+                    val isLow = free < (minFreeMb * 1024L * 1024L)
 
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text("Penyimpanan Arsip", style = MaterialTheme.typography.titleMedium, color = Ra.colors.text)
-                    Surface(
-                        color = Ra.colors.sunDim,
-                        shape = RoundedCornerShape(8.dp),
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(
-                            "${formatBytes(archiveBytes)} arsip",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = Ra.colors.sun,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            "Penyimpanan Arsip",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Ra.colors.text,
+                        )
+                        Surface(
+                            color = Ra.colors.sunDim,
+                            shape = RoundedCornerShape(9.dp),
+                        ) {
+                            Text(
+                                "${formatBytes(archiveBytes)} arsip",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Ra.colors.sun,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                            )
+                        }
+                    }
+
+                    LinearProgressIndicator(
+                        progress = { (used.toFloat() / total.toFloat()).coerceIn(0.02f, 1f) },
+                        color = if (isLow || usedPct >= 92) Ra.colors.danger else Ra.colors.sun,
+                        trackColor = Ra.colors.surfaceHigh,
+                        modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
+                    )
+
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            "${formatBytes(used)} terpakai dari ${formatBytes(total)} ($usedPct%)",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            color = Ra.colors.textSecondary,
+                        )
+                        Text(
+                            "${formatBytes(free)} bebas",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = if (isLow) Ra.colors.danger else Ra.colors.sun,
                         )
                     }
-                }
 
-                LinearProgressIndicator(
-                    progress = { (used.toFloat() / total.toFloat()).coerceIn(0.02f, 1f) },
-                    color = if (isLow || usedPct >= 92) Ra.colors.danger else Ra.colors.sun,
-                    trackColor = Ra.colors.surfaceHigh,
-                    modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
-                )
-
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
                     Text(
-                        "${formatBytes(used)} terpakai dari ${formatBytes(total)} ($usedPct%)",
+                        "Batas aman: berhenti rekam otomatis bila sisa < ${minFreeMb} MB",
                         style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                        color = Ra.colors.textSecondary,
+                        color = Ra.colors.textMuted,
                     )
-                    Text(
-                        "${formatBytes(free)} bebas",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (isLow) Ra.colors.danger else Ra.colors.sun,
-                    )
-                }
 
-                Text(
-                    "Batas aman: berhenti rekam otomatis bila sisa < ${minFreeMb} MB",
-                    style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                    color = Ra.colors.textMuted,
-                )
-
-                if (internalTemp.totalBytes > 0L) {
-                    HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.35f))
-                    Text(
-                        "Penyimpanan sementara app: unduhan tertunda ${formatBytes(internalTemp.tmpPartBytes)} · mentah rekaman ${formatBytes(internalTemp.recRawBytes)}",
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                        color = Ra.colors.textSecondary,
-                    )
-                    if (internalTemp.tmpPartBytes > 0L) {
-                        OutlinedButton(
-                            onClick = {
-                                scope.launch {
-                                    val (cnt, freed) = container.cleanupInternalTempFilesNow()
-                                    Toast.makeText(
-                                        context,
-                                        if (cnt > 0) "Dibersihkan $cnt berkas sementara (${formatBytes(freed)})"
-                                        else "Tidak ada berkas sementara yang dapat dihapus sekarang",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
-                        ) {
-                            Text("Bersihkan Sisa Unduhan (${formatBytes(internalTemp.tmpPartBytes)})", color = Ra.colors.sun)
+                    if (internalTemp.totalBytes > 0L) {
+                        HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.35f))
+                        Text(
+                            "Penyimpanan sementara app: unduhan tertunda ${formatBytes(internalTemp.tmpPartBytes)} · mentah rekaman ${formatBytes(internalTemp.recRawBytes)}",
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            color = Ra.colors.textSecondary,
+                        )
+                        if (internalTemp.tmpPartBytes > 0L) {
+                            OutlinedButton(
+                                onClick = {
+                                    scope.launch {
+                                        val (cnt, freed) = container.cleanupInternalTempFilesNow()
+                                        Toast.makeText(
+                                            context,
+                                            if (cnt > 0) "Dibersihkan $cnt berkas sementara (${formatBytes(freed)})"
+                                            else "Tidak ada berkas sementara yang dapat dihapus sekarang",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                            ) {
+                                Text("Bersihkan Sisa Unduhan (${formatBytes(internalTemp.tmpPartBytes)})", color = Ra.colors.sun)
+                            }
                         }
                     }
                 }
             }
         }
-        }
 
         // ---- 2b. PEMBARUAN APLIKASI ----
         item(key = "sec_update") {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SectionLabel("PEMBARUAN APLIKASI")
-                SettingGroup {
-            val updateSubtitle = when (val st = updateState) {
-                is AppUpdater.UpdateState.Checking -> "Memeriksa rilis terbaru di GitHub…"
-                is AppUpdater.UpdateState.Available -> "Versi baru v${st.info.versionName} tersedia · ketuk untuk unduh"
-                is AppUpdater.UpdateState.Downloading -> {
-                    if (st.totalBytes > 0L) {
-                        val pct = ((st.downloadedBytes * 100L) / st.totalBytes).coerceIn(0L, 100L)
-                        "Mengunduh v${st.info.versionName} ($pct% · ${formatBytes(st.downloadedBytes)})"
-                    } else "Mengunduh v${st.info.versionName} (${formatBytes(st.downloadedBytes)})"
-                }
-                is AppUpdater.UpdateState.ReadyToInstall -> "v${st.info.versionName} siap dipasang — ketuk untuk instal"
-                is AppUpdater.UpdateState.UpToDate -> st.note ?: "Sudah menggunakan versi terbaru (v${BuildConfig.VERSION_NAME})"
-                is AppUpdater.UpdateState.Error -> st.message
-                AppUpdater.UpdateState.Idle -> "Versi terpasang v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})"
-            }
-            val updateActionLabel = when (val st = updateState) {
-                is AppUpdater.UpdateState.Checking -> "Memeriksa…"
-                is AppUpdater.UpdateState.Available -> "Update"
-                is AppUpdater.UpdateState.Downloading -> {
-                    if (st.totalBytes > 0L) "${((st.downloadedBytes * 100L) / st.totalBytes).coerceIn(0L, 100L)}%" else "Unduh…"
-                }
-                is AppUpdater.UpdateState.ReadyToInstall -> "Pasang"
-                else -> "Cek"
-            }
-            val updateActionColor = when (updateState) {
-                is AppUpdater.UpdateState.ReadyToInstall -> Ra.colors.postFg
-                else -> Ra.colors.sun
-            }
-            SettingRow(
-                title = "Cek Pembaruan",
-                subtitle = updateSubtitle,
-                value = updateActionLabel,
-                valueColor = updateActionColor,
-                onClick = {
-                    val cur = updateState
-                    if (cur !is AppUpdater.UpdateState.Available &&
-                        cur !is AppUpdater.UpdateState.Downloading &&
-                        cur !is AppUpdater.UpdateState.ReadyToInstall &&
-                        cur !is AppUpdater.UpdateState.Checking
-                    ) {
-                        container.updater.checkNowAsync(manual = true)
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IosSectionLabel("PEMBARUAN APLIKASI")
+                IosSettingGroup {
+                    val updateSubtitle = when (val st = updateState) {
+                        is AppUpdater.UpdateState.Checking -> "Memeriksa rilis terbaru di GitHub…"
+                        is AppUpdater.UpdateState.Available -> "Versi baru v${st.info.versionName} tersedia · ketuk untuk unduh"
+                        is AppUpdater.UpdateState.Downloading -> {
+                            if (st.totalBytes > 0L) {
+                                val pct = ((st.downloadedBytes * 100L) / st.totalBytes).coerceIn(0L, 100L)
+                                "Mengunduh v${st.info.versionName} ($pct% · ${formatBytes(st.downloadedBytes)})"
+                            } else "Mengunduh v${st.info.versionName} (${formatBytes(st.downloadedBytes)})"
+                        }
+                        is AppUpdater.UpdateState.ReadyToInstall -> "v${st.info.versionName} siap dipasang — ketuk untuk instal"
+                        is AppUpdater.UpdateState.UpToDate -> st.note ?: "Sudah menggunakan versi terbaru (v${BuildConfig.VERSION_NAME})"
+                        is AppUpdater.UpdateState.Error -> st.message
+                        AppUpdater.UpdateState.Idle -> "Versi terpasang v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})"
                     }
-                    showUpdateDialog = true
-                },
-            )
-            SettingRow(
-                title = "Cek pembaruan otomatis",
-                subtitle = "Periksa rilis baru secara ringan saat aplikasi dibuka",
-                toggle = true,
-                toggleValue = autoUpdateCheck,
-                onToggle = { on -> scope.launch { container.settings.setAutoUpdateCheck(on) } },
-            )
-        }
+                    val updateActionLabel = when (val st = updateState) {
+                        is AppUpdater.UpdateState.Checking -> "Memeriksa…"
+                        is AppUpdater.UpdateState.Available -> "Update"
+                        is AppUpdater.UpdateState.Downloading -> {
+                            if (st.totalBytes > 0L) "${((st.downloadedBytes * 100L) / st.totalBytes).coerceIn(0L, 100L)}%" else "Unduh…"
+                        }
+                        is AppUpdater.UpdateState.ReadyToInstall -> "Pasang"
+                        else -> "Cek"
+                    }
+                    val updateActionColor = when (updateState) {
+                        is AppUpdater.UpdateState.ReadyToInstall -> Ra.colors.postFg
+                        else -> Ra.colors.sun
+                    }
+                    IosSettingRow(
+                        title = "Cek Pembaruan",
+                        subtitle = updateSubtitle,
+                        value = updateActionLabel,
+                        valueColor = updateActionColor,
+                        showChevron = true,
+                        onClick = {
+                            val cur = updateState
+                            if (cur !is AppUpdater.UpdateState.Available &&
+                                cur !is AppUpdater.UpdateState.Downloading &&
+                                cur !is AppUpdater.UpdateState.ReadyToInstall &&
+                                cur !is AppUpdater.UpdateState.Checking
+                            ) {
+                                container.updater.checkNowAsync(manual = true)
+                            }
+                            showUpdateDialog = true
+                        },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Cek pembaruan otomatis",
+                        subtitle = "Periksa rilis baru secara ringan saat aplikasi dibuka",
+                        toggle = true,
+                        toggleValue = autoUpdateCheck,
+                        onToggle = { on -> scope.launch { container.settings.setAutoUpdateCheck(on) } },
+                    )
+                }
             }
         }
 
         // ---- 3. PEREKAMAN & PEMANTAUAN ----
         item(key = "sec_record") {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SectionLabel("PEREKAMAN & PEMANTAUAN")
-                SettingGroup {
-            SettingRow(
-                title = "Monitor aktif",
-                subtitle = "Cek status siaran kreator di latar belakang",
-                toggle = true,
-                toggleValue = monitorWanted,
-                onToggle = { on ->
-                    scope.launch {
-                        container.settings.setMonitorWanted(on)
-                        if (on) LiveMonitorService.start(context) else LiveMonitorService.stop(context)
-                    }
-                },
-            )
-            SettingRow(
-                title = "Rekam otomatis",
-                subtitle = "Mulai sendiri begitu kreator memulai live",
-                toggle = true,
-                toggleValue = autoRecord,
-                onToggle = { on -> scope.launch { container.settings.setAutoRecord(on) } },
-            )
-            SettingRow(
-                title = "Jadwal rekam",
-                subtitle = if (scheduleEnabled) "${ScheduleWindow.formatMinutes(scheduleStart)} - ${ScheduleWindow.formatMinutes(scheduleEnd)}" else "Sepanjang hari (24 jam)",
-                toggle = true,
-                toggleValue = scheduleEnabled,
-                onToggle = { on -> scope.launch { container.settings.setScheduleEnabled(on) } },
-                onClick = { showScheduleDialog = true },
-            )
-            SettingRow(
-                title = "Interval cek",
-                value = "$pollSeconds detik",
-                onClick = { showIntervalMenu = true },
-            )
-            if (showIntervalMenu) {
-                DropdownMenuRa(expanded = true, onDismiss = { showIntervalMenu = false }) {
-                    listOf(30, 60, 120, 300).forEach { s ->
-                        DropdownItemRa("$s detik") {
-                            scope.launch { container.settings.setPollSeconds(s) }
-                            showIntervalMenu = false
-                        }
-                    }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IosSectionLabel("PEREKAMAN & PEMANTAUAN")
+                IosSettingGroup {
+                    IosSettingRow(
+                        title = "Monitor aktif",
+                        subtitle = "Cek status siaran kreator di latar belakang",
+                        toggle = true,
+                        toggleValue = monitorWanted,
+                        onToggle = { on ->
+                            scope.launch {
+                                container.settings.setMonitorWanted(on)
+                                if (on) LiveMonitorService.start(context) else LiveMonitorService.stop(context)
+                            }
+                        },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Rekam otomatis",
+                        subtitle = "Mulai sendiri begitu kreator memulai live",
+                        toggle = true,
+                        toggleValue = autoRecord,
+                        onToggle = { on -> scope.launch { container.settings.setAutoRecord(on) } },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Jadwal rekam",
+                        subtitle = if (scheduleEnabled) "${ScheduleWindow.formatMinutes(scheduleStart)} - ${ScheduleWindow.formatMinutes(scheduleEnd)}" else "Sepanjang hari (24 jam) · ketuk atur jam",
+                        toggle = true,
+                        toggleValue = scheduleEnabled,
+                        onToggle = { on -> scope.launch { container.settings.setScheduleEnabled(on) } },
+                        onClick = { showScheduleDialog = true },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Interval cek",
+                        subtitle = "Frekuensi pengecekan live kreator",
+                        value = "$pollSeconds detik",
+                        valueColor = Ra.colors.sun,
+                        showChevron = true,
+                        onClick = { showIntervalMenu = true },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Kualitas rekaman",
+                        subtitle = "Resolusi video prioritas saat merekam",
+                        value = qualityLabel(quality),
+                        valueColor = Ra.colors.sun,
+                        showChevron = true,
+                        onClick = { showQualityMenu = true },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Mode hemat HP low-end",
+                        subtitle = "Batasi perekaman paralel menjadi 1 stream",
+                        toggle = true,
+                        toggleValue = maxParallel <= 1,
+                        onToggle = { on -> scope.launch { container.settings.setMaxParallel(if (on) 1 else 3) } },
+                    )
                 }
-            }
-            SettingRow(
-                title = "Kualitas rekaman",
-                value = qualityLabel(quality),
-                onClick = { showQualityMenu = true },
-            )
-            if (showQualityMenu) {
-                DropdownMenuRa(expanded = true, onDismiss = { showQualityMenu = false }) {
-                    listOf("ASLI", "1080", "720", "480").forEach { q ->
-                        DropdownItemRa(qualityLabel(q)) {
-                            scope.launch { container.settings.setQuality(q) }
-                            showQualityMenu = false
-                        }
-                    }
-                }
-            }
-            SettingRow(
-                title = "Mode hemat HP low-end",
-                subtitle = "Batasi perekaman paralel menjadi 1 stream",
-                toggle = true,
-                toggleValue = maxParallel <= 1,
-                onToggle = { on -> scope.launch { container.settings.setMaxParallel(if (on) 1 else 3) } },
-            )
-        }
             }
         }
 
         // ---- 4. UNDUHAN & PENYIMPANAN ----
         item(key = "sec_download") {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SectionLabel("UNDUHAN & PENYIMPANAN")
-                SettingGroup {
-            SettingRow(
-                title = "Hanya lewat Wi-Fi",
-                subtitle = "Tunda unduhan postingan saat memakai data seluler",
-                toggle = true,
-                toggleValue = wifiOnly,
-                onToggle = { on -> scope.launch { container.settings.setWifiOnly(on) } },
-            )
-            SettingRow(
-                title = "Download Audio juga",
-                subtitle = "Ikut mengunduh berkas audio (.m4a) di setiap postingan & story",
-                toggle = true,
-                toggleValue = audioOnly,
-                onToggle = { on -> scope.launch { container.settings.setAudioOnly(on) } },
-            )
-            SettingRow(
-                title = "Retensi otomatis",
-                subtitle = if (storageAutoDelete) "Maksimal ${storageMaxGb} GB atau > ${storageMaxDays} hari" else "Nonaktif (simpan semua)",
-                toggle = true,
-                toggleValue = storageAutoDelete,
-                onToggle = { on -> scope.launch { container.settings.setStorageAutoDelete(on) } },
-                onClick = { showRetentionDialog = true },
-            )
-            SettingRow(
-                title = "Hapus setelah dipindah",
-                subtitle = "Hapus berkas asli saat dipindah ke kartu SD / folder lain",
-                toggle = true,
-                toggleValue = deleteAfterMove,
-                onToggle = { on -> scope.launch { container.settings.setDeleteAfterMove(on) } },
-            )
-        }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IosSectionLabel("UNDUHAN & PENYIMPANAN")
+                IosSettingGroup {
+                    IosSettingRow(
+                        title = "Hanya lewat Wi-Fi",
+                        subtitle = "Tunda unduhan postingan saat memakai data seluler",
+                        toggle = true,
+                        toggleValue = wifiOnly,
+                        onToggle = { on -> scope.launch { container.settings.setWifiOnly(on) } },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Download Audio juga",
+                        subtitle = "Ikut mengunduh berkas audio (.m4a) di setiap postingan & story",
+                        toggle = true,
+                        toggleValue = audioOnly,
+                        onToggle = { on -> scope.launch { container.settings.setAudioOnly(on) } },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Retensi otomatis",
+                        subtitle = if (storageAutoDelete) "Maksimal ${storageMaxGb} GB atau > ${storageMaxDays} hari · ketuk ubah" else "Nonaktif (simpan semua) · ketuk atur batas",
+                        toggle = true,
+                        toggleValue = storageAutoDelete,
+                        onToggle = { on -> scope.launch { container.settings.setStorageAutoDelete(on) } },
+                        onClick = { showRetentionDialog = true },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Hapus setelah dipindah",
+                        subtitle = "Hapus berkas asli saat dipindah ke kartu SD / folder lain",
+                        toggle = true,
+                        toggleValue = deleteAfterMove,
+                        onToggle = { on -> scope.launch { container.settings.setDeleteAfterMove(on) } },
+                    )
+                }
             }
         }
 
         // ---- 4b. CLOUD (GOOGLE DRIVE) ----
         item(key = "sec_cloud") {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 CloudSettingsSection(container = container)
             }
         }
 
         // ---- 5. NOTIFIKASI & IZIN + KETAHANAN LATAR BELAKANG ----
         item(key = "sec_notif") {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SectionLabel("NOTIFIKASI & KETAHANAN")
-                SettingGroup {
-            SettingRow(
-                title = "Izin notifikasi",
-                subtitle = "Beritahu saat live mulai & unduhan selesai",
-                onClick = { onRequestNotif() },
-            )
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
-                SettingRow(
-                    title = "Akses Semua Berkas (Storage)",
-                    subtitle = if (hasAllFilesAccess) "Diizinkan (hapus & pindah langsung tanpa pop-up sistem)" else "Belum aktif (ketuk untuk beri izin penuh)",
-                    value = if (hasAllFilesAccess) "✓ Aktif" else "Perlu Izin",
-                    valueColor = if (hasAllFilesAccess) Ra.colors.postFg else Ra.colors.sun,
-                    onClick = {
-                        if (!hasAllFilesAccess) {
-                            runCatching {
-                                context.startActivity(
-                                    Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
-                                        .setData(Uri.parse("package:${context.packageName}")),
-                                )
-                            }.onFailure {
-                                runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
-                            }
-                        }
-                    },
-                )
-            }
-            SettingRow(
-                title = "Optimasi Baterai",
-                subtitle = "Cegah sistem mematikan pemantau di latar belakang",
-                value = if (batteryIgnored) "✓ Tidak dibatasi" else "Dibatasi",
-                valueColor = if (batteryIgnored) Ra.colors.postFg else Ra.colors.sun,
-                onClick = { MonitorSurvivalHelper.openBatteryOptimizationSettings(context) },
-            )
-
-            if (isXiaomi) {
-                HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable { expandBatteryGuide = !expandBatteryGuide }
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text("Panduan MIUI (Xiaomi / Redmi)", style = MaterialTheme.typography.titleMedium, color = Ra.colors.text)
-                            if (batteryIgnored) {
-                                Icon(Icons.Filled.CheckCircle, "Aman", tint = Ra.colors.postFg, modifier = Modifier.size(16.dp))
-                            }
-                        }
-                        Text(
-                            if (expandBatteryGuide) "Ketuk untuk tutup panduan" else "Langkah agar pemantau tidak dimatikan MIUI saat sleep",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Ra.colors.textMuted,
-                        )
-                    }
-                    Icon(
-                        imageVector = if (expandBatteryGuide) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                        contentDescription = null,
-                        tint = Ra.colors.textSecondary,
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IosSectionLabel("NOTIFIKASI & KETAHANAN")
+                IosSettingGroup {
+                    IosSettingRow(
+                        title = "Izin notifikasi",
+                        subtitle = "Beritahu saat live mulai & unduhan selesai",
+                        showChevron = true,
+                        onClick = { onRequestNotif() },
                     )
-                }
-                if (expandBatteryGuide) {
-                    Column(
-                        Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        Text(
-                            "1. Penghemat baterai: Set ke Tanpa pembatasan (wajib di MIUI agar tidak dipotong saat layar mati).\n" +
-                                "2. Aktifkan Autostart untuk RaKeepsake.\n" +
-                                "3. Di layar Recent Apps, tahan kartu RaKeepsake lalu aktifkan ikon gembok.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = Ra.colors.textMuted,
+                    if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                        IosSettingInsetDivider()
+                        IosSettingRow(
+                            title = "Akses Semua Berkas (Storage)",
+                            subtitle = if (hasAllFilesAccess) "Diizinkan (hapus & pindah langsung tanpa pop-up sistem)" else "Belum aktif (ketuk untuk beri izin penuh)",
+                            value = if (hasAllFilesAccess) "✓ Aktif" else "Perlu Izin",
+                            valueColor = if (hasAllFilesAccess) Ra.colors.postFg else Ra.colors.sun,
+                            showChevron = !hasAllFilesAccess,
+                            onClick = {
+                                if (!hasAllFilesAccess) {
+                                    runCatching {
+                                        context.startActivity(
+                                            Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION)
+                                                .setData(Uri.parse("package:${context.packageName}")),
+                                        )
+                                    }.onFailure {
+                                        runCatching { context.startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) }
+                                    }
+                                }
+                            },
                         )
-                        OutlinedButton(
-                            onClick = { MonitorSurvivalHelper.openMiuiBatterySaverSettings(context) },
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        ) { Text("Penghemat baterai MIUI (Tanpa pembatasan)", color = Ra.colors.sun) }
-                        OutlinedButton(
-                            onClick = { MonitorSurvivalHelper.openMiuiAutostartSettings(context) },
-                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        ) { Text("Buka pengaturan Autostart", color = Ra.colors.textSecondary) }
+                    }
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Optimasi Baterai",
+                        subtitle = "Cegah sistem mematikan pemantau di latar belakang",
+                        value = if (batteryIgnored) "✓ Tidak dibatasi" else "Dibatasi",
+                        valueColor = if (batteryIgnored) Ra.colors.postFg else Ra.colors.sun,
+                        showChevron = true,
+                        onClick = { MonitorSurvivalHelper.openBatteryOptimizationSettings(context) },
+                    )
+
+                    if (isXiaomi) {
+                        IosSettingInsetDivider()
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clickable { expandBatteryGuide = !expandBatteryGuide }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("Panduan MIUI (Xiaomi / Redmi)", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), color = Ra.colors.text)
+                                    if (batteryIgnored) {
+                                        Icon(Icons.Filled.CheckCircle, "Aman", tint = Ra.colors.postFg, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Text(
+                                    if (expandBatteryGuide) "Ketuk untuk tutup panduan" else "Langkah agar pemantau tidak dimatikan MIUI saat sleep",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Ra.colors.textMuted,
+                                )
+                            }
+                            Icon(
+                                imageVector = if (expandBatteryGuide) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                                contentDescription = null,
+                                tint = Ra.colors.textSecondary,
+                            )
+                        }
+                        if (expandBatteryGuide) {
+                            Column(
+                                Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    "1. Penghemat baterai: Set ke Tanpa pembatasan (wajib di MIUI agar tidak dipotong saat layar mati).\n" +
+                                        "2. Aktifkan Autostart untuk RaKeepsake.\n" +
+                                        "3. Di layar Recent Apps, tahan kartu RaKeepsake lalu aktifkan ikon gembok.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = Ra.colors.textMuted,
+                                )
+                                OutlinedButton(
+                                    onClick = { MonitorSurvivalHelper.openMiuiBatterySaverSettings(context) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                ) { Text("Penghemat baterai MIUI (Tanpa pembatasan)", color = Ra.colors.sun) }
+                                OutlinedButton(
+                                    onClick = { MonitorSurvivalHelper.openMiuiAutostartSettings(context) },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                ) { Text("Buka pengaturan Autostart", color = Ra.colors.textSecondary) }
+                            }
+                        }
                     }
                 }
-            }
-        }
             }
         }
 
         // ---- 6. LANJUTAN (Dilipat default dengan perlindungan Session ID - Audit §3.5 S1, §4.7 #1 & #2) ----
         item(key = "sec_adv") {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                SectionLabel("LANJUTAN")
-                SettingGroup {
-            Row(
-                Modifier
-                    .fillMaxWidth()
-                    .clickable { expandAdvanced = !expandAdvanced }
-                    .padding(horizontal = 16.dp, vertical = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text("Pengaturan Mahir & Keamanan", style = MaterialTheme.typography.titleMedium, color = Ra.colors.text)
-                    Text(
-                        if (expandAdvanced) "Session ID tersembunyi · FLAG_SECURE aktif" else "Untuk pengguna mahir (Session ID, Relay cadangan)",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Ra.colors.textMuted,
-                    )
-                }
-                Icon(
-                    imageVector = if (expandAdvanced) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
-                    contentDescription = if (expandAdvanced) "Tutup bagian lanjutan" else "Buka bagian lanjutan",
-                    tint = Ra.colors.textSecondary,
-                )
-            }
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                IosSectionLabel("LANJUTAN")
+                IosSettingGroup {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .clickable { expandAdvanced = !expandAdvanced }
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Pengaturan Mahir & Keamanan", style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold), color = Ra.colors.text)
+                            Text(
+                                if (expandAdvanced) "Session ID tersembunyi · FLAG_SECURE aktif" else "Untuk pengguna mahir (Session ID, Relay cadangan)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Ra.colors.textMuted,
+                            )
+                        }
+                        Icon(
+                            imageVector = if (expandAdvanced) Icons.Filled.ExpandLess else Icons.Filled.ExpandMore,
+                            contentDescription = if (expandAdvanced) "Tutup bagian lanjutan" else "Buka bagian lanjutan",
+                            tint = Ra.colors.textSecondary,
+                        )
+                    }
 
             if (expandAdvanced) {
                 HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.4f))
@@ -999,9 +1014,11 @@ fun SettingsScreen(
                             Text("Blokir screenshot di menu ini", style = MaterialTheme.typography.bodyMedium, color = Ra.colors.textSecondary)
                             Text("Mencegah Session ID terekam oleh aplikasi rekam layar", style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp), color = Ra.colors.textMuted)
                         }
-                        RaToggle(checked = hideSettingsScreenshots, labelDesc = "Blokir screenshot") { on ->
-                            scope.launch { container.settings.setHideSettingsScreenshots(on) }
-                        }
+                        IosToggleSwitch(
+                            checked = hideSettingsScreenshots,
+                            onCheckedChange = { on -> scope.launch { container.settings.setHideSettingsScreenshots(on) } },
+                            labelDesc = "Blokir screenshot",
+                        )
                     }
 
                     HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.35f))
@@ -1019,7 +1036,7 @@ fun SettingsScreen(
                             },
                             modifier = Modifier.size(48.dp),
                         ) {
-                            Icon(Icons.Outlined.Info, "Penjelasan Relay", tint = Ra.colors.sun, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Rounded.Info, "Penjelasan Relay", tint = Ra.colors.sun, modifier = Modifier.size(20.dp))
                         }
                     }
                     OutlinedTextField(
@@ -1101,7 +1118,53 @@ fun SettingsScreen(
         }
     }
 
-    // Dialog Pembaruan Aplikasi
+    // Popup Interval Cek ala iOS
+    if (showIntervalMenu) {
+        val intervalOptions = remember {
+            listOf(
+                IosOptionItem(30, "30 detik", "Deteksi paling cepat saat live dimulai"),
+                IosOptionItem(60, "60 detik", "Seimbang antara kecepatan & baterai", badge = "Disarankan"),
+                IosOptionItem(120, "120 detik", "Hemat baterai di latar belakang"),
+                IosOptionItem(300, "300 detik", "Pemantauan sangat hemat daya"),
+            )
+        }
+        IosFloatingOptionPickerDialog(
+            title = "Interval Cek Live",
+            subtitle = "Seberapa sering aplikasi mengecek siaran aktif",
+            options = intervalOptions,
+            selectedValue = pollSeconds,
+            onSelect = { sec ->
+                scope.launch { container.settings.setPollSeconds(sec) }
+                showIntervalMenu = false
+            },
+            onDismiss = { showIntervalMenu = false },
+        )
+    }
+
+    // Popup Kualitas Rekaman ala iOS
+    if (showQualityMenu) {
+        val qualityOptions = remember {
+            listOf(
+                IosOptionItem("ASLI", "Sumber asli", "Kualitas penuh tanpa kompresi", badge = "Terbaik"),
+                IosOptionItem("1080", "1080p", "Full HD jernih & tajam"),
+                IosOptionItem("720", "720p", "Seimbang kualitas & ukuran berkas"),
+                IosOptionItem("480", "480p", "Hemat penyimpanan & kuota"),
+            )
+        }
+        IosFloatingOptionPickerDialog(
+            title = "Kualitas Rekaman",
+            subtitle = "Resolusi video prioritas saat merekam live",
+            options = qualityOptions,
+            selectedValue = quality,
+            onSelect = { q ->
+                scope.launch { container.settings.setQuality(q) }
+                showQualityMenu = false
+            },
+            onDismiss = { showQualityMenu = false },
+        )
+    }
+
+    // Popup Pembaruan Aplikasi ala iOS
     if (showUpdateDialog) {
         AppUpdateDialog(
             state = updateState,
@@ -1129,68 +1192,81 @@ fun SettingsScreen(
         )
     }
 
-    // Dialog Tentang & Statistik Personal (Audit §4.7 #3 & §6 #5)
+    // Popup Tentang & Statistik Personal ala iOS
     if (showAboutDialog) {
-        AlertDialog(
-            onDismissRequest = { showAboutDialog = false },
-            containerColor = Ra.colors.surfaceAlt,
-            shape = RoundedCornerShape(24.dp),
-            title = {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Image(
-                        painter = painterResource(R.drawable.app_logo),
-                        contentDescription = null,
-                        modifier = Modifier.size(42.dp).clip(RoundedCornerShape(10.dp)),
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Column {
-                        Text("RaKeepsake v${BuildConfig.VERSION_NAME}", style = MaterialTheme.typography.titleLarge, color = Ra.colors.text)
-                        Text("Arsip Live & Postingan Kreator", style = MaterialTheme.typography.bodySmall, color = Ra.colors.sun)
-                    }
+        IosFloatingPopupDialog(
+            title = "RaKeepsake v${BuildConfig.VERSION_NAME}",
+            subtitle = "Arsip Live & Postingan Kreator",
+            onDismiss = { showAboutDialog = false },
+            footer = {
+                Button(
+                    onClick = { showAboutDialog = false },
+                    colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text("Tutup", fontWeight = FontWeight.Bold)
                 }
             },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        "\"Ra\" diambil dari nama Dewa Matahari Mesir Kuno yang melambangkan aksen emas hangat dan energi cerah. \"Keepsake\" berarti benda kenang-kenangan yang sentimental, manis, dan berharga.",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = Ra.colors.textSecondary,
-                    )
-                    Text(
-                        "Dibuat agar kamu tak pernah lagi melewatkan momen siaran langsung, story, maupun postingan kreator favorit di SHOWROOM, IDN Live, TikTok, Twitter / X, dan Instagram.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Ra.colors.textMuted,
-                    )
-                    totalMemStats?.let { (count, liveDur, free) ->
-                        Surface(color = Ra.colors.surface, shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
-                            Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Text("Statistik Kenanganmu", style = MaterialTheme.typography.labelLarge, color = Ra.colors.sun)
-                                Text("• $count item tersimpan di Pustaka lokal", style = MaterialTheme.typography.bodySmall, color = Ra.colors.text)
-                                Text("• Total durasi live terekam: ${Humanizer.formatLongHoursMinutes(liveDur)}", style = MaterialTheme.typography.bodySmall, color = Ra.colors.text)
-                                Text("• Ruang bebas tersisa: ${formatBytes(free)}", style = MaterialTheme.typography.bodySmall, color = Ra.colors.textMuted)
-                            }
-                        }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.app_logo),
+                    contentDescription = null,
+                    modifier = Modifier.size(48.dp).clip(RoundedCornerShape(12.dp)),
+                )
+                Text(
+                    "\"Ra\" melambangkan energi emas matahari, sedangkan \"Keepsake\" berarti kenangan berharga yang disimpan rapi.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Ra.colors.textSecondary,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Text(
+                "Dibuat agar kamu tak pernah melewatkan momen siaran langsung, story, maupun postingan kreator favorit di SHOWROOM, IDN Live, TikTok, Twitter / X, dan Instagram.",
+                style = MaterialTheme.typography.bodySmall,
+                color = Ra.colors.textMuted,
+            )
+            totalMemStats?.let { (count, liveDur, free) ->
+                Surface(
+                    color = Ra.colors.surfaceAlt,
+                    shape = RoundedCornerShape(18.dp),
+                    border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.08f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Text("Statistik Kenanganmu", style = MaterialTheme.typography.labelLarge, color = Ra.colors.sun)
+                        Text("• $count item tersimpan di Pustaka lokal", style = MaterialTheme.typography.bodySmall, color = Ra.colors.text)
+                        Text("• Total durasi live terekam: ${Humanizer.formatLongHoursMinutes(liveDur)}", style = MaterialTheme.typography.bodySmall, color = Ra.colors.text)
+                        Text("• Ruang bebas tersisa: ${formatBytes(free)}", style = MaterialTheme.typography.bodySmall, color = Ra.colors.textMuted)
                     }
                 }
-            },
-            confirmButton = {
-                TextButton(onClick = { showAboutDialog = false }) { Text("Tutup", color = Ra.colors.sun) }
-            },
-        )
+            }
+        }
     }
 
-    // Bottom sheet / Dialog penjelasan istilah teknis (`ⓘ`)
+    // Popup penjelasan istilah teknis (`ⓘ`) ala iOS
     infoPopup?.let { (title, desc) ->
-        AlertDialog(
-            onDismissRequest = { infoPopup = null },
-            containerColor = Ra.colors.surfaceAlt,
-            shape = RoundedCornerShape(22.dp),
-            title = { Text(title, style = MaterialTheme.typography.titleMedium, color = Ra.colors.sun) },
-            text = { Text(desc, style = MaterialTheme.typography.bodyMedium, color = Ra.colors.textSecondary) },
-            confirmButton = {
-                TextButton(onClick = { infoPopup = null }) { Text("Mengerti", color = Ra.colors.sun) }
+        IosFloatingPopupDialog(
+            title = title,
+            onDismiss = { infoPopup = null },
+            footer = {
+                Button(
+                    onClick = { infoPopup = null },
+                    colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                ) {
+                    Text("Mengerti", fontWeight = FontWeight.Bold)
+                }
             },
-        )
+        ) {
+            Text(desc, style = MaterialTheme.typography.bodyMedium, color = Ra.colors.textSecondary)
+        }
     }
 
     if (showScheduleDialog) {
@@ -1233,39 +1309,21 @@ private fun ScheduleDialog(
     onSave: (Int, Int) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val presets = listOf(
-        Triple("Malam (18:00 - 24:00)", 1080, 1440),
-        Triple("Larut Malam (20:00 - 02:00)", 1200, 120),
-        Triple("Sore - Malam (16:00 - 23:00)", 960, 1380),
-        Triple("Siang - Malam (12:00 - 24:00)", 720, 1440),
-    )
-
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Ra.colors.surfaceAlt,
-        title = { Text("Jadwal Rekam Otomatis", style = MaterialTheme.typography.titleMedium, color = Ra.colors.text) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "Pilih rentang jam siaran yang ingin direkam otomatis. Di luar jam ini, live tetap terdeteksi tetapi tidak direkam otomatis (kecuali manual).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Ra.colors.textMuted,
-                )
-                presets.forEach { (label, start, end) ->
-                    val isSelected = currentStart == start && currentEnd == end
-                    OutlinedButton(
-                        onClick = { onSave(start, end) },
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                        shape = RoundedCornerShape(12.dp),
-                    ) {
-                        Text(label, color = if (isSelected) Ra.colors.sun else Ra.colors.text)
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) { Text("Tutup", color = Ra.colors.textMuted) }
-        },
+    val presets = remember {
+        listOf(
+            IosOptionItem(1080 to 1440, "Malam", "18:00 - 24:00 WIB"),
+            IosOptionItem(1200 to 120, "Larut Malam", "20:00 - 02:00 WIB", badge = "Populer"),
+            IosOptionItem(960 to 1380, "Sore - Malam", "16:00 - 23:00 WIB"),
+            IosOptionItem(720 to 1440, "Siang - Malam", "12:00 - 24:00 WIB"),
+        )
+    }
+    IosFloatingOptionPickerDialog(
+        title = "Jadwal Rekam Otomatis",
+        subtitle = "Di luar jam terpilih, live tetap terdeteksi tanpa rekam otomatis",
+        options = presets,
+        selectedValue = currentStart to currentEnd,
+        onSelect = { (s, e) -> onSave(s, e) },
+        onDismiss = onDismiss,
     )
 }
 
@@ -1279,42 +1337,88 @@ private fun RetentionDialog(
     var maxGb by remember { mutableStateOf(currentMaxGb) }
     var maxDays by remember { mutableStateOf(currentMaxDays) }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Ra.colors.surfaceAlt,
-        title = { Text("Batas Retensi Penyimpanan", style = MaterialTheme.typography.titleMedium, color = Ra.colors.text) },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(
-                    "Rekaman paling lama akan otomatis dihapus jika melebihi kuota GB atau umur hari.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = Ra.colors.textMuted,
-                )
-                Text("Batas Kuota Penyimpanan (GB):", style = MaterialTheme.typography.labelMedium, color = Ra.colors.sun)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+    IosFloatingPopupDialog(
+        title = "Batas Retensi Penyimpanan",
+        subtitle = "Rekaman tertua dihapus otomatis saat melewati batas",
+        onDismiss = onDismiss,
+        footer = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                OutlinedButton(
+                    onClick = onDismiss,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) { Text("Batal", color = Ra.colors.textSecondary) }
+                Button(
+                    onClick = { onSave(maxGb, maxDays) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                ) { Text("Simpan", fontWeight = FontWeight.Bold) }
+            }
+        },
+    ) {
+        Surface(
+            color = Ra.colors.surfaceAlt,
+            shape = RoundedCornerShape(18.dp),
+            border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.08f)),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("Batas Kuota Penyimpanan", style = MaterialTheme.typography.labelLarge, color = Ra.colors.sun)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     listOf(5, 10, 20, 50, 100).forEach { gb ->
-                        RaChip("${gb}GB", active = maxGb == gb) { maxGb = gb }
+                        val active = maxGb == gb
+                        Surface(
+                            onClick = { maxGb = gb },
+                            color = if (active) Ra.colors.sun else Ra.colors.surfaceHigh,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    "${gb}G",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (active) Ra.colors.onSun else Ra.colors.textSecondary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
-                Text("Maksimal Umur Berkas (Hari):", style = MaterialTheme.typography.labelMedium, color = Ra.colors.sun)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.32f))
+                Text("Maksimal Umur Berkas", style = MaterialTheme.typography.labelLarge, color = Ra.colors.sun)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
                     listOf(3, 7, 14, 30).forEach { d ->
-                        RaChip("$d hari", active = maxDays == d) { maxDays = d }
+                        val active = maxDays == d
+                        Surface(
+                            onClick = { maxDays = d },
+                            color = if (active) Ra.colors.sun else Ra.colors.surfaceHigh,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 42.dp),
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Text(
+                                    "$d hr",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                    color = if (active) Ra.colors.onSun else Ra.colors.textSecondary,
+                                    maxLines = 1,
+                                )
+                            }
+                        }
                     }
                 }
             }
-        },
-        confirmButton = {
-            OutlinedButton(
-                onClick = { onSave(maxGb, maxDays) },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.heightIn(min = 48.dp),
-            ) { Text("Simpan", color = Ra.colors.sun) }
-        },
-        dismissButton = {
-            TextButton(onClick = onDismiss) { Text("Batal", color = Ra.colors.textMuted) }
-        },
-    )
+        }
+    }
 }
 
 private fun qualityLabel(q: String) = when (q) {
@@ -1327,21 +1431,7 @@ private fun qualityLabel(q: String) = when (q) {
 
 @Composable
 internal fun SettingGroup(content: @Composable () -> Unit) {
-    Surface(
-        color = Ra.colors.surface,
-        shape = RoundedCornerShape(20.dp),
-        modifier = Modifier.padding(horizontal = 16.dp).fillMaxWidth(),
-    ) { Column { content() } }
-}
-
-@Composable
-private fun DropdownMenuRa(expanded: Boolean, onDismiss: () -> Unit, content: @Composable () -> Unit) {
-    androidx.compose.material3.DropdownMenu(expanded = expanded, onDismissRequest = onDismiss) { content() }
-}
-
-@Composable
-private fun DropdownItemRa(label: String, onClick: () -> Unit) {
-    androidx.compose.material3.DropdownMenuItem(text = { Text(label) }, onClick = onClick)
+    IosSettingGroup { content() }
 }
 
 @Composable
@@ -1355,203 +1445,211 @@ private fun AppUpdateDialog(
     onInstallApk: (java.io.File) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = Ra.colors.surfaceAlt,
-        shape = RoundedCornerShape(24.dp),
-        title = {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Icon(
-                    imageVector = Icons.Filled.SystemUpdate,
-                    contentDescription = null,
-                    tint = Ra.colors.sun,
-                    modifier = Modifier.size(24.dp),
-                )
-                Text(
-                    text = when (state) {
-                        is AppUpdater.UpdateState.Available -> "Pembaruan Tersedia"
-                        is AppUpdater.UpdateState.Downloading -> "Mengunduh Pembaruan"
-                        is AppUpdater.UpdateState.ReadyToInstall -> "Siap Dipasang"
-                        is AppUpdater.UpdateState.UpToDate -> "Versi Aplikasi"
-                        is AppUpdater.UpdateState.Error -> "Gagal Memeriksa Update"
-                        else -> "Cek Pembaruan"
-                    },
-                    style = MaterialTheme.typography.titleLarge,
-                    color = Ra.colors.text,
-                )
-            }
-        },
-        text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    val dialogTitle = when (state) {
+        is AppUpdater.UpdateState.Available -> "Pembaruan Tersedia"
+        is AppUpdater.UpdateState.Downloading -> "Mengunduh Pembaruan"
+        is AppUpdater.UpdateState.ReadyToInstall -> "Siap Dipasang"
+        is AppUpdater.UpdateState.UpToDate -> "Versi Aplikasi"
+        is AppUpdater.UpdateState.Error -> "Gagal Memeriksa Update"
+        else -> "Cek Pembaruan"
+    }
+    IosFloatingPopupDialog(
+        title = dialogTitle,
+        onDismiss = onDismiss,
+        footer = {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
                 when (state) {
-                    is AppUpdater.UpdateState.Checking -> {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                            CircularProgressIndicator(modifier = Modifier.size(22.dp), color = Ra.colors.sun, strokeWidth = 2.5.dp)
-                            Text("Memeriksa rilis terbaru di GitHub…", style = MaterialTheme.typography.bodyMedium, color = Ra.colors.textSecondary)
+                    is AppUpdater.UpdateState.Downloading -> {
+                        OutlinedButton(
+                            onClick = onCancelDownload,
+                            border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        ) {
+                            Text("Batalkan", color = Ra.colors.danger)
                         }
                     }
-                    is AppUpdater.UpdateState.UpToDate -> {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            Icon(Icons.Filled.CheckCircle, null, tint = Ra.colors.postFg, modifier = Modifier.size(22.dp))
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text(
-                                    "RaKeepsake v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
-                                    style = MaterialTheme.typography.titleMedium,
-                                    color = Ra.colors.text,
-                                )
-                                Text(
-                                    state.note ?: "Kamu sudah memakai versi terbaru.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Ra.colors.textSecondary,
-                                )
-                            }
+                    is AppUpdater.UpdateState.Checking -> {
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        ) {
+                            Text("Tutup", color = Ra.colors.textMuted)
                         }
                     }
                     is AppUpdater.UpdateState.Available -> {
-                        UpdateInfoDetails(state.info)
-                    }
-                    is AppUpdater.UpdateState.Downloading -> {
-                        Text(
-                            "Mengunduh v${state.info.versionName} (${state.info.apkFileName})",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = Ra.colors.text,
-                        )
-                        val hasTotal = state.totalBytes > 0L
-                        if (hasTotal) {
-                            val frac = (state.downloadedBytes.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
-                            LinearProgressIndicator(
-                                progress = { frac },
-                                color = Ra.colors.sun,
-                                trackColor = Ra.colors.surfaceHigh,
-                                modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
-                            )
-                            val pct = (frac * 100f).toInt().coerceIn(0, 100)
-                            Text(
-                                "${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)} ($pct%)",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Ra.colors.sun,
-                            )
-                        } else {
-                            LinearProgressIndicator(
-                                color = Ra.colors.sun,
-                                trackColor = Ra.colors.surfaceHigh,
-                                modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
-                            )
-                            Text(
-                                "${formatBytes(state.downloadedBytes)} diunduh…",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Ra.colors.sun,
-                            )
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) { Text("Nanti", color = Ra.colors.textMuted) }
+                        Button(
+                            onClick = { onStartDownload(state.info) },
+                            colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Unduh", fontWeight = FontWeight.Bold)
                         }
                     }
                     is AppUpdater.UpdateState.ReadyToInstall -> {
-                        UpdateInfoDetails(state.info)
-                        if (!canInstallApks) {
-                            Surface(
-                                color = Ra.colors.sunDim,
-                                shape = RoundedCornerShape(12.dp),
-                                border = BorderStroke(1.dp, Ra.colors.sun.copy(alpha = 0.5f)),
-                            ) {
-                                Text(
-                                    "Aktifkan izin \"Izinkan dari sumber ini\" agar RaKeepsake dapat memasang APK pembaruan secara langsung.",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Ra.colors.text,
-                                    modifier = Modifier.padding(10.dp),
-                                )
-                            }
-                        } else {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                Icon(Icons.Filled.CheckCircle, null, tint = Ra.colors.postFg, modifier = Modifier.size(18.dp))
-                                Text("APK terverifikasi & siap dipasang.", style = MaterialTheme.typography.bodySmall, color = Ra.colors.postFg)
-                            }
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) { Text("Nanti", color = Ra.colors.textMuted) }
+                        Button(
+                            onClick = {
+                                if (!canInstallApks) onRequestInstallPermission() else onInstallApk(state.apkFile)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Text(if (!canInstallApks) "Izinkan APK" else "Pasang", fontWeight = FontWeight.Bold)
                         }
                     }
                     is AppUpdater.UpdateState.Error -> {
-                        Text(state.message, style = MaterialTheme.typography.bodyMedium, color = Ra.colors.danger)
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) { Text("Tutup", color = Ra.colors.textMuted) }
+                        Button(
+                            onClick = {
+                                if (state.retryInfo != null) onStartDownload(state.retryInfo) else onCheckNow()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Coba Lagi", fontWeight = FontWeight.Bold)
+                        }
                     }
-                    AppUpdater.UpdateState.Idle -> {
+                    is AppUpdater.UpdateState.UpToDate, AppUpdater.UpdateState.Idle -> {
+                        OutlinedButton(
+                            onClick = onDismiss,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) { Text("Tutup", color = Ra.colors.textMuted) }
+                        Button(
+                            onClick = onCheckNow,
+                            colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        ) {
+                            Icon(Icons.Filled.Refresh, null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Cek Ulang", fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+        },
+    ) {
+        when (state) {
+            is AppUpdater.UpdateState.Checking -> {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CircularProgressIndicator(modifier = Modifier.size(22.dp), color = Ra.colors.sun, strokeWidth = 2.5.dp)
+                    Text("Memeriksa rilis terbaru di GitHub…", style = MaterialTheme.typography.bodyMedium, color = Ra.colors.textSecondary)
+                }
+            }
+            is AppUpdater.UpdateState.UpToDate -> {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Icon(Icons.Filled.CheckCircle, null, tint = Ra.colors.postFg, modifier = Modifier.size(22.dp))
+                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text(
-                            "Versi terpasang: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
-                            style = MaterialTheme.typography.bodyMedium,
+                            "RaKeepsake v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = Ra.colors.text,
+                        )
+                        Text(
+                            state.note ?: "Kamu sudah memakai versi terbaru.",
+                            style = MaterialTheme.typography.bodySmall,
                             color = Ra.colors.textSecondary,
                         )
                     }
                 }
             }
-        },
-        confirmButton = {
-            when (state) {
-                is AppUpdater.UpdateState.Available -> {
-                    Button(
-                        onClick = { onStartDownload(state.info) },
-                        colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Filled.Download, null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Unduh & Pasang")
-                    }
-                }
-                is AppUpdater.UpdateState.ReadyToInstall -> {
-                    if (!canInstallApks) {
-                        Button(
-                            onClick = onRequestInstallPermission,
-                            colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) { Text("Izinkan Pasang APK") }
-                    } else {
-                        Button(
-                            onClick = { onInstallApk(state.apkFile) },
-                            colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) { Text("Pasang Sekarang") }
-                    }
-                }
-                is AppUpdater.UpdateState.Error -> {
-                    OutlinedButton(
-                        onClick = {
-                            if (state.retryInfo != null) onStartDownload(state.retryInfo) else onCheckNow()
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Filled.Refresh, null, tint = Ra.colors.sun, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Coba Lagi", color = Ra.colors.sun)
-                    }
-                }
-                is AppUpdater.UpdateState.UpToDate, AppUpdater.UpdateState.Idle -> {
-                    OutlinedButton(
-                        onClick = onCheckNow,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.heightIn(min = 48.dp),
-                    ) {
-                        Icon(Icons.Filled.Refresh, null, tint = Ra.colors.sun, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Cek Ulang", color = Ra.colors.sun)
-                    }
-                }
-                is AppUpdater.UpdateState.Downloading, AppUpdater.UpdateState.Checking -> Unit
+            is AppUpdater.UpdateState.Available -> {
+                UpdateInfoDetails(state.info)
             }
-        },
-        dismissButton = {
-            when (state) {
-                is AppUpdater.UpdateState.Downloading -> {
-                    TextButton(onClick = onCancelDownload, modifier = Modifier.heightIn(min = 48.dp)) {
-                        Text("Batalkan", color = Ra.colors.danger)
-                    }
+            is AppUpdater.UpdateState.Downloading -> {
+                Text(
+                    "Mengunduh v${state.info.versionName} (${state.info.apkFileName})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Ra.colors.text,
+                )
+                val hasTotal = state.totalBytes > 0L
+                if (hasTotal) {
+                    val frac = (state.downloadedBytes.toFloat() / state.totalBytes.toFloat()).coerceIn(0f, 1f)
+                    LinearProgressIndicator(
+                        progress = { frac },
+                        color = Ra.colors.sun,
+                        trackColor = Ra.colors.surfaceHigh,
+                        modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
+                    )
+                    val pct = (frac * 100f).toInt().coerceIn(0, 100)
+                    Text(
+                        "${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)} ($pct%)",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Ra.colors.sun,
+                    )
+                } else {
+                    LinearProgressIndicator(
+                        color = Ra.colors.sun,
+                        trackColor = Ra.colors.surfaceHigh,
+                        modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(99.dp)),
+                    )
+                    Text(
+                        "${formatBytes(state.downloadedBytes)} diunduh…",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = Ra.colors.sun,
+                    )
                 }
-                else -> {
-                    TextButton(onClick = onDismiss, modifier = Modifier.heightIn(min = 48.dp)) {
-                        Text("Tutup", color = Ra.colors.textMuted)
+            }
+            is AppUpdater.UpdateState.ReadyToInstall -> {
+                UpdateInfoDetails(state.info)
+                if (!canInstallApks) {
+                    Surface(
+                        color = Ra.colors.sunDim,
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, Ra.colors.sun.copy(alpha = 0.5f)),
+                    ) {
+                        Text(
+                            "Aktifkan izin \"Izinkan dari sumber ini\" agar RaKeepsake dapat memasang APK pembaruan secara langsung.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Ra.colors.text,
+                            modifier = Modifier.padding(10.dp),
+                        )
+                    }
+                } else {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Icon(Icons.Filled.CheckCircle, null, tint = Ra.colors.postFg, modifier = Modifier.size(18.dp))
+                        Text("APK terverifikasi & siap dipasang.", style = MaterialTheme.typography.bodySmall, color = Ra.colors.postFg)
                     }
                 }
             }
-        },
-    )
+            is AppUpdater.UpdateState.Error -> {
+                Text(state.message, style = MaterialTheme.typography.bodyMedium, color = Ra.colors.danger)
+            }
+            AppUpdater.UpdateState.Idle -> {
+                Text(
+                    "Versi terpasang: v${BuildConfig.VERSION_NAME} (build ${BuildConfig.VERSION_CODE})",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = Ra.colors.textSecondary,
+                )
+            }
+        }
+    }
 }
 
 @Composable

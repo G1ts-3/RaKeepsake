@@ -3,6 +3,7 @@ package id.rakeepsake.cloud.drive
 import id.rakeepsake.cloud.VerifyOutcome
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -217,5 +218,48 @@ class DriveStorageProviderTest {
         assertTrue(rootQuery.contains("'root' in parents"))
         assertTrue(rootQuery.contains("name='RaKeepsake'"))
         assertTrue(rootQuery.contains("trashed=false"))
+    }
+
+    @Test
+    fun googleUserProfileParsersAndSnapshotLookup_workCorrectly() {
+        assertEquals(
+            "https://lh3.googleusercontent.com/a/photo_hash=s160-c",
+            GoogleAuthManager.normalizeGooglePhotoUrl("http://lh3.googleusercontent.com/a/photo_hash=s64"),
+        )
+        assertEquals(
+            "https://lh3.googleusercontent.com/a/photo_plain",
+            GoogleAuthManager.normalizeGooglePhotoUrl("https://lh3.googleusercontent.com/a/photo_plain"),
+        )
+        assertEquals(null, GoogleAuthManager.normalizeGooglePhotoUrl("  "))
+        assertEquals(null, GoogleAuthManager.normalizeGooglePhotoUrl("javascript:alert(1)"))
+
+        val aboutBody = """
+            {
+              "user": {
+                "kind": "drive#user",
+                "displayName": "Pengguna Uji",
+                "photoLink": "https://lh3.googleusercontent.com/a/abc=s64-c",
+                "emailAddress": "tester@example.com"
+              }
+            }
+        """.trimIndent()
+        val profile = GoogleAuthManager.parseDriveAboutUserJson(aboutBody)
+        assertNotNull(profile)
+        assertEquals("tester@example.com", profile?.email)
+        assertEquals("Pengguna Uji", profile?.displayName)
+        assertEquals("https://lh3.googleusercontent.com/a/abc=s160-c", profile?.photoUrl)
+
+        val decoded = id.rakeepsake.cloud.CloudSettings.decodeProfileMap(
+            """{"Tester@Example.com":"https://lh3.googleusercontent.com/a/xyz=s160-c","":"ignored"}""",
+        )
+        assertEquals(1, decoded.size)
+        val snap = id.rakeepsake.cloud.CloudSettings.Snapshot(
+            cloudEnabled = true,
+            connectedAccountEmail = "Tester@Example.com",
+            accountPhotos = decoded,
+            accountNames = mapOf("tester@example.com" to "Pengguna Uji"),
+        )
+        assertEquals("https://lh3.googleusercontent.com/a/xyz=s160-c", snap.photoFor("tester@example.com"))
+        assertEquals("Pengguna Uji", snap.displayNameFor("TESTER@example.com"))
     }
 }
