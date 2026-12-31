@@ -1,5 +1,15 @@
 # Catatan Rilis RaKeepsake
 
+## v0.3.18
+
+### Ditambahkan
+- Material **iOS Liquid Glass** pada navbar kapsul melayang & tombol orb saat menyusut (`drawLiquidGlassCapsule` lintas Android & iOS): efek kaca smoked tembus pandang tanpa blur berat, kilau tepi halus menyatu dengan tema gelap, serta animasi **scroll-collapse** pegas iOS (`NavCollapseSpring`).
+- Indikator pindah tab **Elastic Morphing Lens** berpegas ganda (`NavLensLeadSpring` & `NavLensTrailSpring`): pil meregang elastis layaknya tetesan kaca saat tap antartab, *scrub* langsung, maupun *swipe* halaman, lengkap dengan pembesaran ringan ikon di bawah lensa.
+- Pembaruan antarmuka bersama iOS mencakup desain Setelan ala iOS UI Kit (kartu inset bersih tanpa ikon baris) serta popup melayang pilihan (*SharedLibraryAndSettingsTabs*).
+
+### Diubah & Diperbaiki
+- Menipiskan intensitas pantulan dan garis putih pada kaca navbar agar tetap halus dan selaras dengan aksen emas `#FFC85A` serta mempertahankan kelancaran 60fps di perangkat kelas menengah.
+
 ## v0.3.17
 
 ### Ditambahkan

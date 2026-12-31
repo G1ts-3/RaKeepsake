@@ -9,6 +9,7 @@ import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -18,6 +19,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.onClick
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -26,11 +28,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.core.tween
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -47,7 +45,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Immutable
@@ -60,6 +57,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
@@ -396,40 +394,109 @@ fun rememberRaNavScrollState(): RaNavScrollState {
     }
 }
 
-private val NavPillSpring = spring<Float>(
-    dampingRatio = 0.86f,
-    stiffness = 460f,
+private val NavLensLeadSpring = spring<Float>(
+    dampingRatio = 0.78f,
+    stiffness = 680f,
+    visibilityThreshold = 0.002f,
+)
+private val NavLensTrailSpring = spring<Float>(
+    dampingRatio = 0.68f,
+    stiffness = 285f,
     visibilityThreshold = 0.002f,
 )
 private val NavGlassSpring = spring<Float>(
-    dampingRatio = 0.88f,
-    stiffness = 480f,
+    dampingRatio = 0.84f,
+    stiffness = 460f,
     visibilityThreshold = 0.002f,
 )
 private val NavPageSettleSpring = spring<Float>(
-    dampingRatio = 0.92f,
-    stiffness = 500f,
+    dampingRatio = 0.90f,
+    stiffness = 480f,
     visibilityThreshold = 0.002f,
 )
-private val NavCollapseTween = tween<Float>(durationMillis = 220, easing = FastOutSlowInEasing)
-private val NavCollapseOrigin = TransformOrigin(0.08f, 0.5f)
-private val NavInactiveColor = Color.White.copy(alpha = 0.68f)
+private val NavCollapseSpring = spring<Float>(
+    dampingRatio = 0.86f,
+    stiffness = 440f,
+    visibilityThreshold = 0.002f,
+)
+private val NavCollapseOrigin = TransformOrigin(0.085f, 0.5f)
+private val NavInactiveColor = Color.White.copy(alpha = 0.72f)
 
 private val GlassSurfaceBrush = Brush.verticalGradient(
     colors = listOf(
-        Color(0xFF28211E).copy(alpha = 0.89f),
-        Color(0xFF1A1412).copy(alpha = 0.90f),
-        Color(0xFF110D0C).copy(alpha = 0.94f),
+        Color(0xFF2B231F).copy(alpha = 0.78f),
+        Color(0xFF1D1714).copy(alpha = 0.82f),
+        Color(0xFF130E0C).copy(alpha = 0.86f),
+    ),
+)
+
+private val GlassCausticBrush = Brush.verticalGradient(
+    colorStops = arrayOf(
+        0.00f to Color.White.copy(alpha = 0.045f),
+        0.28f to Color.White.copy(alpha = 0.012f),
+        0.72f to Color.Transparent,
+        1.00f to Color.White.copy(alpha = 0.015f),
     ),
 )
 
 private val GlassBorderBrush = Brush.verticalGradient(
-    colors = listOf(
-        Color.White.copy(alpha = 0.22f),
-        Color.White.copy(alpha = 0.09f),
-        Color.White.copy(alpha = 0.05f),
+    colorStops = arrayOf(
+        0.00f to Color.White.copy(alpha = 0.13f),
+        0.45f to Color.White.copy(alpha = 0.045f),
+        1.00f to Color.White.copy(alpha = 0.06f),
     ),
 )
+
+private val GlassDropShadowColor = Color.Black.copy(alpha = 0.24f)
+
+/** Menggambar permukaan iOS Liquid Glass (lift bayangan tepi, badan kaca tembus pandang, pantulan kaustik, & tepi spekular). */
+private fun DrawScope.drawLiquidGlassCapsule(
+    scrubAlpha: Float = 0f,
+    scrubRimBrush: Brush? = null,
+) {
+    val corner = CornerRadius(size.height / 2f, size.height / 2f)
+    val shadowStroke = 3.dp.toPx()
+    drawRoundRect(
+        color = GlassDropShadowColor,
+        topLeft = Offset(0f, 2.dp.toPx()),
+        size = size,
+        cornerRadius = corner,
+        style = Stroke(width = shadowStroke),
+    )
+    drawRoundRect(
+        brush = GlassSurfaceBrush,
+        cornerRadius = corner,
+    )
+    drawRoundRect(
+        brush = GlassCausticBrush,
+        cornerRadius = corner,
+    )
+    val borderStroke = 1.0.dp.toPx()
+    drawRoundRect(
+        brush = GlassBorderBrush,
+        topLeft = Offset(borderStroke / 2f, borderStroke / 2f),
+        size = Size(
+            (size.width - borderStroke).coerceAtLeast(0f),
+            (size.height - borderStroke).coerceAtLeast(0f),
+        ),
+        cornerRadius = corner,
+        style = Stroke(width = borderStroke),
+    )
+    if (scrubAlpha > 0.01f && scrubRimBrush != null) {
+        val scrubStroke = 1.15.dp.toPx()
+        drawRoundRect(
+            brush = scrubRimBrush,
+            alpha = scrubAlpha,
+            topLeft = Offset(scrubStroke / 2f, scrubStroke / 2f),
+            size = Size(
+                (size.width - scrubStroke).coerceAtLeast(0f),
+                (size.height - scrubStroke).coerceAtLeast(0f),
+            ),
+            cornerRadius = corner,
+            style = Stroke(width = scrubStroke),
+        )
+    }
+}
 
 /**
  * State ringan untuk gestur geser horizontal antar halaman menu (gaya Instagram) di atas slot tab
@@ -821,7 +888,7 @@ fun SharedXStyleNavBar(
     LaunchedEffect(isCollapsed) {
         val target = if (isCollapsed) 1f else 0f
         if (collapseProgress.targetValue != target) {
-            collapseProgress.animateTo(target, animationSpec = NavCollapseTween)
+            collapseProgress.animateTo(target, animationSpec = NavCollapseSpring)
         }
     }
     val expandedHitEnabled by remember { derivedStateOf { collapseProgress.value < 0.6f } }
@@ -843,7 +910,7 @@ fun SharedXStyleNavBar(
             accentColor = accentColor,
             liveDotColor = liveDotColor,
             navBgColor = navBgColor,
-            progressProvider = { collapseProgress.value },
+            progressProvider = { collapseProgress.value.coerceIn(0f, 1f) },
             hitEnabled = expandedHitEnabled,
             isSwipeActive = isSwipeActive,
             swipeOffsetProvider = swipeOffsetProvider,
@@ -857,12 +924,13 @@ fun SharedXStyleNavBar(
                 modifier = Modifier
                     .align(Alignment.CenterStart)
                     .graphicsLayer {
-                        val p = collapseProgress.value
-                        val c = ((p - 0.15f) / 0.85f).coerceIn(0f, 1f)
+                        val p = collapseProgress.value.coerceIn(0f, 1f)
+                        val c = ((p - 0.12f) / 0.88f).coerceIn(0f, 1f)
                         alpha = c
-                        val s = 0.78f + 0.22f * c
+                        val s = 0.80f + 0.20f * c
                         scaleX = s
                         scaleY = s
+                        translationX = (1f - c) * 10.dp.toPx()
                     },
             ) {
                 GlassCircleNavButton(
@@ -878,21 +946,52 @@ fun SharedXStyleNavBar(
             }
 
             if (primaryAction != null) {
+                val actionGlossBrush = remember {
+                    Brush.verticalGradient(
+                        colorStops = arrayOf(
+                            0.0f to Color.White.copy(alpha = 0.11f),
+                            0.45f to Color.White.copy(alpha = 0.02f),
+                            1.0f to Color.Transparent,
+                        ),
+                    )
+                }
+                val actionBorderBrush = remember {
+                    Brush.verticalGradient(
+                        colors = listOf(
+                            Color.White.copy(alpha = 0.16f),
+                            Color.White.copy(alpha = 0.05f),
+                        ),
+                    )
+                }
                 Box(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .graphicsLayer {
-                            val p = collapseProgress.value
-                            val c = ((p - 0.15f) / 0.85f).coerceIn(0f, 1f)
+                            val p = collapseProgress.value.coerceIn(0f, 1f)
+                            val c = ((p - 0.12f) / 0.88f).coerceIn(0f, 1f)
                             alpha = c
-                            val s = 0.72f + 0.28f * c
+                            val s = 0.74f + 0.26f * c
                             scaleX = s
                             scaleY = s
-                            translationX = (1f - p) * 20.dp.toPx()
+                            translationX = (1f - p) * 18.dp.toPx()
                         }
                         .size(RaNavCircleButtonSize)
-                        .background(accentColor, CircleShape)
-                        .border(1.dp, Color.White.copy(alpha = 0.20f), CircleShape)
+                        .drawBehind {
+                            val r = size.minDimension / 2f
+                            drawCircle(
+                                color = GlassDropShadowColor,
+                                radius = r + 1.5.dp.toPx(),
+                                center = Offset(center.x, center.y + 2.dp.toPx()),
+                            )
+                            drawCircle(color = accentColor, radius = r)
+                            drawCircle(brush = actionGlossBrush, radius = r)
+                            val strokeW = 1.1.dp.toPx()
+                            drawCircle(
+                                brush = actionBorderBrush,
+                                radius = (r - strokeW / 2f).coerceAtLeast(0f),
+                                style = Stroke(width = strokeW),
+                            )
+                        }
                         .then(
                             if (collapsedHitEnabled) {
                                 Modifier
@@ -938,8 +1037,7 @@ private fun GlassCircleNavButton(
     Box(
         modifier = Modifier
             .size(RaNavCircleButtonSize)
-            .background(GlassSurfaceBrush, CircleShape)
-            .border(1.15.dp, GlassBorderBrush, CircleShape)
+            .drawBehind { drawLiquidGlassCapsule() }
             .then(
                 if (hitEnabled) {
                     Modifier
@@ -988,8 +1086,11 @@ private fun ExpandedGlassCapsuleNav(
     val latestOnSelect = rememberUpdatedState(onSelect)
     val latestTabs = rememberUpdatedState(tabs)
     val latestSelectedIndex = rememberUpdatedState(selectedIndex)
+    val latestIsSwipeActive = rememberUpdatedState(isSwipeActive)
+    val latestSwipeOffsetProvider = rememberUpdatedState(swipeOffsetProvider)
 
-    val pillAnim = remember { Animatable(selectedIndex.toFloat()) }
+    val leadEdgeAnim = remember { Animatable(selectedIndex.toFloat()) }
+    val trailEdgeAnim = remember { Animatable(selectedIndex.toFloat()) }
     val glassScrubAnim = remember { Animatable(0f) }
     var isScrubbingActive by remember { mutableStateOf(false) }
     var highlightedScrubIdx by remember { mutableIntStateOf(selectedIndex) }
@@ -997,14 +1098,53 @@ private fun ExpandedGlassCapsuleNav(
         object {
             var preferSwipe = false
             var lastSlot = selectedIndex
-            var lastPos = selectedIndex.toFloat()
+            var lastLeadPos = selectedIndex.toFloat()
+            var lastTrailPos = selectedIndex.toFloat()
         }
     }
     var dragPillFloat by remember { mutableFloatStateOf(selectedIndex.toFloat()) }
+    var dragTrailFloat by remember { mutableFloatStateOf(selectedIndex.toFloat()) }
+
+    fun currentPillEdges(): Pair<Float, Float> {
+        val swActive = latestIsSwipeActive.value
+        val swProvider = latestSwipeOffsetProvider.value
+        val curSel = latestSelectedIndex.value
+        return when {
+            isScrubbingActive -> dragPillFloat to dragTrailFloat
+            swActive && swProvider != null -> swProvider() to dragTrailFloat
+            handoff.preferSwipe && swProvider != null -> {
+                val pos = if (curSel == handoff.lastSlot) swProvider() else handoff.lastLeadPos
+                pos to pos
+            }
+            else -> leadEdgeAnim.value to trailEdgeAnim.value
+        }
+    }
 
     if (isSwipeActive && swipeOffsetProvider != null) {
         handoff.preferSwipe = true
         handoff.lastSlot = selectedIndex
+    }
+
+    LaunchedEffect(isScrubbingActive, isSwipeActive) {
+        if (!isScrubbingActive && !isSwipeActive) return@LaunchedEffect
+        var lastNs = 0L
+        while (isScrubbingActive || isSwipeActive) {
+            withFrameNanos { ns ->
+                val target = if (isScrubbingActive) {
+                    dragPillFloat
+                } else {
+                    latestSwipeOffsetProvider.value?.invoke() ?: dragTrailFloat
+                }
+                if (lastNs == 0L) {
+                    lastNs = ns
+                } else {
+                    val dt = ((ns - lastNs) / 1_000_000_000f).coerceIn(0.001f, 0.05f)
+                    lastNs = ns
+                    val k = if (isScrubbingActive) 20f else 24f
+                    dragTrailFloat += (target - dragTrailFloat) * (1f - exp(-k * dt))
+                }
+            }
+        }
     }
 
     LaunchedEffect(selectedIndex, isSwipeActive, isScrubbingActive) {
@@ -1015,64 +1155,90 @@ private fun ExpandedGlassCapsuleNav(
         if (isSwipeActive && swipeOffsetProvider != null) {
             handoff.preferSwipe = true
             handoff.lastSlot = selectedIndex
+            dragTrailFloat = swipeOffsetProvider()
             return@LaunchedEffect
         }
         val target = selectedIndex.toFloat()
         if (handoff.preferSwipe) {
-            val snapPos = if (selectedIndex == handoff.lastSlot) {
+            val snapLead = if (selectedIndex == handoff.lastSlot) {
                 swipeOffsetProvider?.invoke() ?: target
             } else {
-                handoff.lastPos
+                handoff.lastLeadPos
             }
-            pillAnim.snapTo(snapPos)
+            val snapTrail = if (selectedIndex == handoff.lastSlot) {
+                dragTrailFloat
+            } else {
+                handoff.lastTrailPos
+            }
+            leadEdgeAnim.snapTo(snapLead)
+            trailEdgeAnim.snapTo(snapTrail)
             handoff.preferSwipe = false
-            if (abs(snapPos - target) > 0.002f) {
-                pillAnim.animateTo(target, animationSpec = NavPillSpring)
-            } else if (pillAnim.value != target) {
-                pillAnim.snapTo(target)
+            if (abs(snapLead - target) > 0.002f || abs(snapTrail - target) > 0.002f) {
+                launch { leadEdgeAnim.animateTo(target, animationSpec = NavLensLeadSpring) }
+                launch { trailEdgeAnim.animateTo(target, animationSpec = NavLensTrailSpring) }
+            } else {
+                if (leadEdgeAnim.value != target) leadEdgeAnim.snapTo(target)
+                if (trailEdgeAnim.value != target) trailEdgeAnim.snapTo(target)
             }
-        } else if (pillAnim.targetValue != target || (!pillAnim.isRunning && abs(pillAnim.value - target) > 0.002f)) {
-            pillAnim.animateTo(target, animationSpec = NavPillSpring)
+        } else if (
+            leadEdgeAnim.targetValue != target ||
+            trailEdgeAnim.targetValue != target ||
+            (!leadEdgeAnim.isRunning && abs(leadEdgeAnim.value - target) > 0.002f) ||
+            (!trailEdgeAnim.isRunning && abs(trailEdgeAnim.value - target) > 0.002f)
+        ) {
+            launch { leadEdgeAnim.animateTo(target, animationSpec = NavLensLeadSpring) }
+            launch { trailEdgeAnim.animateTo(target, animationSpec = NavLensTrailSpring) }
         }
     }
     var innerWidthPx by remember { mutableIntStateOf(0) }
     val tabCount = tabs.size.coerceAtLeast(1)
     val slotWidthPx = innerWidthPx.toFloat() / tabCount
     val slotWidthDp = with(density) { slotWidthPx.toDp() }
+    val pillRestFillBrush = remember(accentColor) {
+        Brush.verticalGradient(
+            colorStops = arrayOf(
+                0.00f to Color.White.copy(alpha = 0.035f),
+                0.45f to accentColor.copy(alpha = 0.19f),
+                1.00f to accentColor.copy(alpha = 0.11f),
+            ),
+        )
+    }
     val pillRestRimBrush = remember(accentColor) {
         Brush.verticalGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.18f),
-                accentColor.copy(alpha = 0.24f),
-                Color.Transparent,
+            colorStops = arrayOf(
+                0.00f to Color.White.copy(alpha = 0.12f),
+                0.45f to accentColor.copy(alpha = 0.24f),
+                1.00f to Color.White.copy(alpha = 0.04f),
             ),
         )
     }
     val capsuleScrubRimBrush = remember {
         Brush.verticalGradient(
             colors = listOf(
-                Color.White.copy(alpha = 0.24f),
-                Color.White.copy(alpha = 0.04f),
+                Color.White.copy(alpha = 0.14f),
+                Color.White.copy(alpha = 0.03f),
             ),
         )
     }
     val pillScrubFillBrush = remember(accentColor) {
         Brush.verticalGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.24f),
-                accentColor.copy(alpha = 0.22f),
+            colorStops = arrayOf(
+                0.00f to Color.White.copy(alpha = 0.07f),
+                0.48f to accentColor.copy(alpha = 0.20f),
+                1.00f to accentColor.copy(alpha = 0.12f),
             ),
         )
     }
     val pillScrubRimBrush = remember(accentColor) {
         Brush.verticalGradient(
-            colors = listOf(
-                Color.White.copy(alpha = 0.52f),
-                accentColor.copy(alpha = 0.55f),
-                Color.White.copy(alpha = 0.12f),
+            colorStops = arrayOf(
+                0.00f to Color.White.copy(alpha = 0.22f),
+                0.45f to accentColor.copy(alpha = 0.34f),
+                1.00f to Color.White.copy(alpha = 0.06f),
             ),
         )
     }
+    val pillHaloColor = remember(accentColor) { accentColor.copy(alpha = 0.14f) }
 
     Box(
         modifier = Modifier
@@ -1081,42 +1247,15 @@ private fun ExpandedGlassCapsuleNav(
             .graphicsLayer {
                 val p = progressProvider()
                 transformOrigin = if (p > 0.001f) NavCollapseOrigin else TransformOrigin.Center
-                scaleX = 1f - 0.81f * p
+                scaleX = 1f - 0.78f * p
                 scaleY = 1f - 0.16f * p
-                alpha = (1f - p * 1.35f).coerceIn(0f, 1f)
+                alpha = (1f - p * 1.45f).coerceIn(0f, 1f)
             }
             .drawBehind {
-                val corner = CornerRadius(size.height / 2f, size.height / 2f)
-                drawRoundRect(
-                    brush = GlassSurfaceBrush,
-                    cornerRadius = corner,
+                drawLiquidGlassCapsule(
+                    scrubAlpha = glassScrubAnim.value.coerceIn(0f, 1f),
+                    scrubRimBrush = capsuleScrubRimBrush,
                 )
-                val borderStroke = 1.15.dp.toPx()
-                drawRoundRect(
-                    brush = GlassBorderBrush,
-                    topLeft = Offset(borderStroke / 2f, borderStroke / 2f),
-                    size = Size(
-                        (size.width - borderStroke).coerceAtLeast(0f),
-                        (size.height - borderStroke).coerceAtLeast(0f),
-                    ),
-                    cornerRadius = corner,
-                    style = Stroke(width = borderStroke),
-                )
-                val s = glassScrubAnim.value.coerceIn(0f, 1f)
-                if (s > 0.01f) {
-                    val scrubStroke = 1.25.dp.toPx()
-                    drawRoundRect(
-                        brush = capsuleScrubRimBrush,
-                        alpha = s,
-                        topLeft = Offset(scrubStroke / 2f, scrubStroke / 2f),
-                        size = Size(
-                            (size.width - scrubStroke).coerceAtLeast(0f),
-                            (size.height - scrubStroke).coerceAtLeast(0f),
-                        ),
-                        cornerRadius = corner,
-                        style = Stroke(width = scrubStroke),
-                    )
-                }
             }
             .padding(horizontal = 8.dp)
             .onSizeChanged { if (innerWidthPx != it.width) innerWidthPx = it.width },
@@ -1126,47 +1265,65 @@ private fun ExpandedGlassCapsuleNav(
             val restWidthDp = minOf((slotWidthDp + 8.dp).coerceAtLeast(0.dp), restHeightDp + 12.dp)
             val heldWidthDp = (restWidthDp + 8.dp).coerceAtLeast(84.dp)
             val heldHeightDp = (RaNavCapsuleHeight + 8.dp).coerceAtLeast(restHeightDp + 16.dp)
+            val canvasWidthDp = heldWidthDp + 68.dp
+            val canvasHeightDp = heldHeightDp + 8.dp
             Box(
                 modifier = Modifier
                     .width(slotWidthDp)
                     .fillMaxHeight()
                     .graphicsLayer {
-                        val activePos = when {
-                            isScrubbingActive -> dragPillFloat
-                            isSwipeActive && swipeOffsetProvider != null -> swipeOffsetProvider()
-                            handoff.preferSwipe && swipeOffsetProvider != null ->
-                                if (selectedIndex == handoff.lastSlot) swipeOffsetProvider() else handoff.lastPos
-                            else -> pillAnim.value
-                        }
-                        handoff.lastPos = activePos
+                        val (leadPos, trailPos) = currentPillEdges()
+                        handoff.lastLeadPos = leadPos
+                        handoff.lastTrailPos = trailPos
+                        val centerSlot = (leadPos + trailPos) * 0.5f
                         val maxIdx = (tabCount - 1).toFloat()
-                        val clampedPos = activePos.coerceIn(-0.10f, maxIdx + 0.10f)
-                        translationX = clampedPos * slotWidthPx
+                        val clampedCenter = centerSlot.coerceIn(-0.10f, maxIdx + 0.10f)
+                        translationX = clampedCenter * slotWidthPx
                     },
                 contentAlignment = Alignment.Center,
             ) {
                 Box(
                     modifier = Modifier
-                        .requiredSize(width = heldWidthDp, height = heldHeightDp)
+                        .requiredSize(width = canvasWidthDp, height = canvasHeightDp)
                         .drawBehind {
+                            val (leadPos, trailPos) = currentPillEdges()
+                            val spanSlots = abs(leadPos - trailPos)
+                            val maxStretchPx = 64.dp.toPx()
+                            val elasticPx = (spanSlots * slotWidthPx * 0.82f).coerceAtMost(maxStretchPx)
+                            val e = (elasticPx / maxStretchPx).coerceIn(0f, 1f)
                             val s = glassScrubAnim.value.coerceIn(0f, 1.06f)
                             val restW = restWidthDp.toPx()
                             val restH = restHeightDp.toPx()
                             val heldW = heldWidthDp.toPx()
                             val heldH = heldHeightDp.toPx()
-                            val w = (restW + (heldW - restW) * s).coerceAtLeast(0f)
-                            val h = (restH + (heldH - restH) * s).coerceAtLeast(0f)
+                            val baseW = restW + (heldW - restW) * s
+                            val baseH = restH + (heldH - restH) * s
+                            val w = (baseW + elasticPx).coerceAtLeast(0f)
+                            val h = (baseH - 8.5.dp.toPx() * (1f - 0.30f * s) * e).coerceAtLeast(36.dp.toPx())
                             if (w <= 0f || h <= 0f) return@drawBehind
                             val topLeft = Offset((size.width - w) / 2f, (size.height - h) / 2f)
                             val pillSize = Size(w, h)
                             val corner = CornerRadius(h / 2f, h / 2f)
+                            val scrubAlpha = s.coerceIn(0f, 1f)
+                            val lensGlowAlpha = maxOf(scrubAlpha, e * 0.85f)
+                            if (lensGlowAlpha > 0.02f) {
+                                val haloStroke = 2.4.dp.toPx()
+                                drawRoundRect(
+                                    color = pillHaloColor,
+                                    alpha = lensGlowAlpha,
+                                    topLeft = Offset(topLeft.x - 1.dp.toPx(), topLeft.y - 1.dp.toPx()),
+                                    size = Size(w + 2.dp.toPx(), h + 2.dp.toPx()),
+                                    cornerRadius = corner,
+                                    style = Stroke(width = haloStroke),
+                                )
+                            }
                             drawRoundRect(
-                                color = accentColor.copy(alpha = 0.16f),
+                                brush = pillRestFillBrush,
                                 topLeft = topLeft,
                                 size = pillSize,
                                 cornerRadius = corner,
                             )
-                            val restStroke = 0.85.dp.toPx()
+                            val restStroke = 0.95.dp.toPx()
                             drawRoundRect(
                                 brush = pillRestRimBrush,
                                 topLeft = Offset(topLeft.x + restStroke / 2f, topLeft.y + restStroke / 2f),
@@ -1177,19 +1334,18 @@ private fun ExpandedGlassCapsuleNav(
                                 cornerRadius = corner,
                                 style = Stroke(width = restStroke),
                             )
-                            val scrubAlpha = s.coerceIn(0f, 1f)
-                            if (scrubAlpha > 0.01f) {
+                            if (lensGlowAlpha > 0.01f) {
                                 drawRoundRect(
                                     brush = pillScrubFillBrush,
-                                    alpha = scrubAlpha,
+                                    alpha = lensGlowAlpha,
                                     topLeft = topLeft,
                                     size = pillSize,
                                     cornerRadius = corner,
                                 )
-                                val scrubStroke = 1.2.dp.toPx()
+                                val scrubStroke = 1.3.dp.toPx()
                                 drawRoundRect(
                                     brush = pillScrubRimBrush,
-                                    alpha = scrubAlpha,
+                                    alpha = lensGlowAlpha,
                                     topLeft = Offset(topLeft.x + scrubStroke / 2f, topLeft.y + scrubStroke / 2f),
                                     size = Size(
                                         (w - scrubStroke).coerceAtLeast(0f),
@@ -1265,6 +1421,7 @@ private fun ExpandedGlassCapsuleNav(
                                 val cont = scrubSlot(xPos)
                                 val nextIdx = cont.roundToInt().coerceIn(0, curTabs.lastIndex)
                                 highlightedScrubIdx = nextIdx
+                                dragTrailFloat = trailEdgeAnim.value
                                 isScrubbingActive = true
                                 dragPillFloat = cont
                                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -1299,12 +1456,15 @@ private fun ExpandedGlassCapsuleNav(
                                         val targetIdx = finalCont.roundToInt().coerceIn(0, curTabs.lastIndex)
                                         highlightedScrubIdx = targetIdx
                                         dragPillFloat = finalCont
+                                        val finalTrail = dragTrailFloat
                                         latestOnSelect.value(curTabs[targetIdx].id)
                                         coroutineScope.launch(start = CoroutineStart.UNDISPATCHED) {
-                                            pillAnim.snapTo(finalCont)
+                                            leadEdgeAnim.snapTo(finalCont)
+                                            trailEdgeAnim.snapTo(finalTrail)
                                             isScrubbingActive = false
                                             launch { glassScrubAnim.animateTo(0f, animationSpec = NavGlassSpring) }
-                                            pillAnim.animateTo(targetIdx.toFloat(), animationSpec = NavPillSpring)
+                                            launch { leadEdgeAnim.animateTo(targetIdx.toFloat(), animationSpec = NavLensLeadSpring) }
+                                            launch { trailEdgeAnim.animateTo(targetIdx.toFloat(), animationSpec = NavLensTrailSpring) }
                                         }
                                     } else if (!cancelledByVertical && maxMovement < touchSlop * 1.25f) {
                                         change.consume()
@@ -1342,12 +1502,15 @@ private fun ExpandedGlassCapsuleNav(
                                 pendingSelectJob?.cancel()
                                 if (scrubbing) {
                                     val fallbackIdx = lastHoveredIdx.coerceIn(0, curTabs.lastIndex)
+                                    val finalTrail = dragTrailFloat
                                     latestOnSelect.value(curTabs[fallbackIdx].id)
                                     coroutineScope.launch {
-                                        pillAnim.snapTo(dragPillFloat)
+                                        leadEdgeAnim.snapTo(dragPillFloat)
+                                        trailEdgeAnim.snapTo(finalTrail)
                                         isScrubbingActive = false
                                         launch { glassScrubAnim.animateTo(0f, animationSpec = NavGlassSpring) }
-                                        pillAnim.animateTo(fallbackIdx.toFloat(), animationSpec = NavPillSpring)
+                                        launch { leadEdgeAnim.animateTo(fallbackIdx.toFloat(), animationSpec = NavLensLeadSpring) }
+                                        launch { trailEdgeAnim.animateTo(fallbackIdx.toFloat(), animationSpec = NavLensTrailSpring) }
                                     }
                                 }
                             }
@@ -1375,13 +1538,18 @@ private fun ExpandedGlassCapsuleNav(
                             }
                         }
                         .graphicsLayer {
+                            val (leadPos, trailPos) = currentPillEdges()
                             val s = glassScrubAnim.value.coerceIn(0f, 1f)
-                            if (s > 0.01f) {
-                                val activePos = if (isScrubbingActive) dragPillFloat else pillAnim.value
-                                val prox = (1f - abs(idx - activePos)).coerceIn(0f, 1f)
-                                val bump = 1f + 0.10f * prox * s
+                            val elasticNorm = if (slotWidthPx > 0f) {
+                                ((abs(leadPos - trailPos) * slotWidthPx * 0.82f) / 64.dp.toPx()).coerceIn(0f, 1f)
+                            } else 0f
+                            if (s > 0.01f || elasticNorm > 0.01f) {
+                                val centerSlot = (leadPos + trailPos) * 0.5f
+                                val prox = (1f - abs(idx - centerSlot) / 0.95f).coerceIn(0f, 1f)
+                                val bump = 1f + (0.12f * s + 0.07f * elasticNorm) * prox
                                 scaleX = bump
                                 scaleY = bump
+                                translationY = -1.5.dp.toPx() * s * prox
                             }
                         },
                     contentAlignment = Alignment.Center,
