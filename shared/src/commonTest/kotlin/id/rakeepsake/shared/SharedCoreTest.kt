@@ -16,9 +16,11 @@ import id.rakeepsake.shared.net.SharedTiktokResolver
 import id.rakeepsake.shared.net.SharedTwitterResolver
 import id.rakeepsake.shared.net.VerifyOutcome
 import id.rakeepsake.shared.ui.AndroidTabVisualOrder
+import id.rakeepsake.shared.ui.LAUNCH_SPLASH_TIMELINE_MS
 import id.rakeepsake.shared.ui.RaNavScrollState
 import id.rakeepsake.shared.ui.RaTabSwipeState
 import id.rakeepsake.shared.ui.SharedTabVisualOrder
+import id.rakeepsake.shared.ui.computeLaunchSplashPose
 import id.rakeepsake.shared.ui.defaultRaNavTabs
 import id.rakeepsake.shared.util.MediaUrlUtil
 import id.rakeepsake.util.HumanizerCore
@@ -948,5 +950,32 @@ class SharedCoreTest {
         )
         assertTrue(longName.length <= 120)
         assertTrue(longName.endsWith(".mp4"))
+    }
+
+    @Test
+    fun launchSplashPose_interpolatesTapeLiftFanOutTitleAndRelockCleanly() {
+        val start = computeLaunchSplashPose(0f)
+        assertEquals(1f, start.playScale)
+        assertEquals(0f, start.starScale)
+        assertEquals(0f, start.titleAlpha)
+        assertTrue(start.recLit)
+        assertTrue(start.leftXFactor > -0.25f && start.rightXFactor < 0.25f)
+
+        val fanned = computeLaunchSplashPose(400f)
+        assertTrue(fanned.leftXFactor < -0.9f)
+        assertTrue(fanned.rightXFactor > 0.9f)
+        assertTrue(fanned.tapeOffsetYDp < start.tapeOffsetYDp - 10f)
+        assertTrue(fanned.starScale > 0.9f)
+        assertEquals(0f, fanned.playScale)
+        assertTrue(fanned.recLit)
+
+        val lockup = computeLaunchSplashPose(LAUNCH_SPLASH_TIMELINE_MS)
+        assertEquals(1f, lockup.titleAlpha)
+        assertEquals(1f, lockup.titleScale)
+        assertTrue(lockup.playScale > 0.9f)
+        assertEquals(0f, lockup.starScale)
+        assertTrue(lockup.stackOffsetYDp < -20f)
+        assertTrue(lockup.leftXFactor > -0.25f && lockup.rightXFactor < 0.25f)
+        assertTrue(lockup.recLit)
     }
 }

@@ -10,11 +10,17 @@ import androidx.core.content.ContextCompat
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.monitor.LiveMonitorService
+import id.rakeepsake.shared.ui.SharedLaunchSplashOverlay
 import id.rakeepsake.ui.RaKeepsakeTheme
 import id.rakeepsake.ui.RaScaffold
 import id.rakeepsake.work.DownloadDeduplicator
@@ -40,6 +46,7 @@ class MainActivity : ComponentActivity() {
     private var pendingLink by mutableStateOf<String?>(null)
     private var startTab by mutableStateOf(2)
     private var tabRequestNonce by mutableStateOf(0)
+    private var showLaunchSplash by mutableStateOf(false)
 
     private val notifPermission =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -47,9 +54,12 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.setSoftInputMode(android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
+        var hasDirectLinkLaunch = false
         if (savedInstanceState == null && (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0) {
+            hasDirectLinkLaunch = hasSupportedIncomingLink(intent)
             handleIntent(intent)
         }
+        showLaunchSplash = savedInstanceState == null && !hasDirectLinkLaunch
         requestNotifIfNeeded()
         schedulePostWatch()
         resumeMonitorIfWanted()
@@ -68,16 +78,43 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             RaKeepsakeTheme {
-                RaScaffold(
-                    container = container,
-                    initialTab = startTab,
-                    pendingLink = pendingLink,
-                    onLinkConsumed = { pendingLink = null },
-                    onRequestNotif = { requestNotifIfNeeded() },
-                    tabRequestNonce = tabRequestNonce,
-                )
+                var mainUiMounted by remember { mutableStateOf(!showLaunchSplash) }
+                LaunchedEffect(showLaunchSplash, pendingLink) {
+                    if (!showLaunchSplash || pendingLink != null) {
+                        mainUiMounted = true
+                    } else if (!mainUiMounted) {
+                        // Tunda komposisi layar utama sebentar ke jeda statis kipas kartu agar animasi pembuka 60fps
+                        delay(260L)
+                        mainUiMounted = true
+                    }
+                }
+                Box(modifier = Modifier.fillMaxSize()) {
+                    if (mainUiMounted) {
+                        RaScaffold(
+                            container = container,
+                            initialTab = startTab,
+                            pendingLink = pendingLink,
+                            onLinkConsumed = { pendingLink = null },
+                            onRequestNotif = { requestNotifIfNeeded() },
+                            tabRequestNonce = tabRequestNonce,
+                        )
+                    }
+                    if (showLaunchSplash) {
+                        SharedLaunchSplashOverlay(
+                            onFinished = {
+                                showLaunchSplash = false
+                                mainUiMounted = true
+                            },
+                        )
+                    }
+                }
             }
         }
+    }
+
+    private fun hasSupportedIncomingLink(intent: Intent?): Boolean {
+        val raw = extractSharedTextFromIntent(intent) ?: return false
+        return extractSupportedLink(raw) != null
     }
 
     override fun onResume() {

@@ -27,6 +27,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -54,6 +55,16 @@ fun RaSharedApp(controller: SharedAppController) {
         val banner by controller.bannerMessage.collectAsState()
         val pendingUrl by controller.pendingIncomingUrl.collectAsState()
         val updateState by controller.updateState.collectAsState()
+        var showLaunchSplash by rememberSaveable { mutableStateOf(pendingUrl == null) }
+        var mainUiMounted by remember { mutableStateOf(!showLaunchSplash) }
+        LaunchedEffect(showLaunchSplash, pendingUrl) {
+            if (!showLaunchSplash || pendingUrl != null) {
+                mainUiMounted = true
+            } else if (!mainUiMounted) {
+                kotlinx.coroutines.delay(260L)
+                mainUiMounted = true
+            }
+        }
 
         val focusManager = LocalFocusManager.current
         val currentTabState = remember { mutableIntStateOf(tabIdx) }
@@ -105,66 +116,77 @@ fun RaSharedApp(controller: SharedAppController) {
         }
 
         Box(modifier = Modifier.fillMaxSize().background(Ra.colors.bg)) {
-            CompositionLocalProvider(LocalRaNavScrollState provides navScrollState) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .statusBarsPadding()
-                        .raTabHorizontalSwipe(
-                            state = swipeState,
-                            enabled = updateState !is SharedUpdateState.Available,
-                            onPreviewSlot = { previewTabId ->
-                                if (!openedTabs[previewTabId]) {
-                                    openedTabs[previewTabId] = true
-                                }
-                            },
-                            onCommitTab = { tabIdx = it },
-                        )
-                        .nestedScroll(navScrollState.nestedScrollConnection),
-                ) {
-                    for (i in 0..4) {
-                        if (!openedTabs[i]) continue
-                        key(i) {
-                            RetainedSharedTabSlot(
-                                tabIndex = i,
-                                currentTabState = currentTabState,
-                                swipeState = swipeState,
-                            ) {
-                                when (i) {
-                                    0 -> SharedLiveTab(controller, onGoAccounts = { tabIdx = 3 }, bottomNavPadding = bottomNavPadding)
-                                    1 -> SharedPostsTab(controller, bottomNavPadding = bottomNavPadding)
-                                    2 -> SharedLibraryTab(controller, bottomNavPadding = bottomNavPadding)
-                                    3 -> SharedAccountsTab(
-                                        controller = controller,
-                                        bottomNavPadding = bottomNavPadding,
-                                        openAddTrigger = accountsAddTrigger,
-                                        hideFab = navScrollState.isCollapsed,
-                                    )
-                                    4 -> SharedSettingsTab(controller, bottomNavPadding = bottomNavPadding)
+            if (mainUiMounted) {
+                CompositionLocalProvider(LocalRaNavScrollState provides navScrollState) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .statusBarsPadding()
+                            .raTabHorizontalSwipe(
+                                state = swipeState,
+                                enabled = updateState !is SharedUpdateState.Available,
+                                onPreviewSlot = { previewTabId ->
+                                    if (!openedTabs[previewTabId]) {
+                                        openedTabs[previewTabId] = true
+                                    }
+                                },
+                                onCommitTab = { tabIdx = it },
+                            )
+                            .nestedScroll(navScrollState.nestedScrollConnection),
+                    ) {
+                        for (i in 0..4) {
+                            if (!openedTabs[i]) continue
+                            key(i) {
+                                RetainedSharedTabSlot(
+                                    tabIndex = i,
+                                    currentTabState = currentTabState,
+                                    swipeState = swipeState,
+                                ) {
+                                    when (i) {
+                                        0 -> SharedLiveTab(controller, onGoAccounts = { tabIdx = 3 }, bottomNavPadding = bottomNavPadding)
+                                        1 -> SharedPostsTab(controller, bottomNavPadding = bottomNavPadding)
+                                        2 -> SharedLibraryTab(controller, bottomNavPadding = bottomNavPadding)
+                                        3 -> SharedAccountsTab(
+                                            controller = controller,
+                                            bottomNavPadding = bottomNavPadding,
+                                            openAddTrigger = accountsAddTrigger,
+                                            hideFab = navScrollState.isCollapsed,
+                                        )
+                                        4 -> SharedSettingsTab(controller, bottomNavPadding = bottomNavPadding)
+                                    }
                                 }
                             }
                         }
                     }
                 }
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    SnackbarHost(
+                        hostState = snackbarHostState,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
+                    )
+                    SharedNavBarOverlay(
+                        controller = controller,
+                        tabIdx = tabIdx,
+                        navScrollState = navScrollState,
+                        swipeState = swipeState,
+                        onSelectTab = selectTabImmediate,
+                        onAddAccount = { accountsAddTrigger++ },
+                    )
+                }
             }
 
-            Column(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                SnackbarHost(
-                    hostState = snackbarHostState,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp),
-                )
-                SharedNavBarOverlay(
-                    controller = controller,
-                    tabIdx = tabIdx,
-                    navScrollState = navScrollState,
-                    swipeState = swipeState,
-                    onSelectTab = selectTabImmediate,
-                    onAddAccount = { accountsAddTrigger++ },
+            if (showLaunchSplash) {
+                SharedLaunchSplashOverlay(
+                    onFinished = {
+                        showLaunchSplash = false
+                        mainUiMounted = true
+                    },
                 )
             }
         }

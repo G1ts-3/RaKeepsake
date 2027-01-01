@@ -1,5 +1,14 @@
 # Catatan Rilis RaKeepsake
 
+## v0.3.19
+
+### Ditambahkan
+- **Animasi Peluncuran Aplikasi Pertama Kali** lintas platform Android & iOS (`SharedLaunchSplashOverlay`): selotip merah bergaris terangkat, tiga kartu Polaroid mengembang menampilkan ikon api, bintang biru, dan hati merah muda, teks merek dwi-warna **RaKeepsake** (`#FFC85A` & `#FAF3E6`) muncul, lalu kartu tersusun kembali terkunci sebelum memudar halus masuk ke layar utama gelap `#18120F`.
+- Konfigurasi tema splash sistem Android 12+ (`values-v31/themes.xml`) pada `#18120F` serta melewati animasi pembuka saat aplikasi dibuka langsung lewat tautan berbagi (*Share Intent* / *Deep Link*).
+
+### Diubah & Diperbaiki
+- Pra-kalkulasi cache path vektor (`LaunchVectorCache`) dan penjedaan singkat komposisi layar utama di balik tirai pembuka agar animasi launch tetap ringan dan mulus tanpa crash atau jeda awal berlebih.
+
 ## v0.3.18
 
 ### Ditambahkan
