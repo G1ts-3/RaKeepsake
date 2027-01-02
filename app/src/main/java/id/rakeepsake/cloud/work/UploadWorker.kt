@@ -447,7 +447,7 @@ class UploadWorker(appContext: Context, params: WorkerParameters) :
  */
 internal object CloudLocalDeletePolicy {
     private val STD_NAME_REGEX = Regex(
-        "^(tt|tw|ig|idn|sr|ext)_(live|story|post)_(.+?)_(minggu|senin|selasa|rabu|kamis|jumat|sabtu)_(\\d{2}-\\d{2}-\\d{4})(?:_(.+))?$",
+        "^(tt|tw|ig|idn|sr|yt|ext)_(live|story|post)_(.+?)_(minggu|senin|selasa|rabu|kamis|jumat|sabtu)_(\\d{2}-\\d{2}-\\d{4})(?:_(.+))?$",
         RegexOption.IGNORE_CASE,
     )
     private val DUP_PAREN_REGEX = Regex("\\(\\d+\\)$")
@@ -463,6 +463,7 @@ internal object CloudLocalDeletePolicy {
         "ig" -> "INSTAGRAM"
         "idn" -> "IDN"
         "sr" -> "SHOWROOM"
+        "yt" -> "YOUTUBE"
         else -> null
     }
 
@@ -475,6 +476,7 @@ internal object CloudLocalDeletePolicy {
             pid.startsWith("ig_") || s.contains("instagram.com") -> "INSTAGRAM"
             pid.startsWith("idn_") || s.contains("idn.app") -> "IDN"
             pid.startsWith("sr_") || s.contains("showroom-live.com") -> "SHOWROOM"
+            pid.startsWith("yt_") || pid.startsWith("manual_yt_") || s.contains("youtube.com") || s.contains("youtu.be") -> "YOUTUBE"
             else -> null
         }
     }

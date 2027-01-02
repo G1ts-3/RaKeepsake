@@ -97,6 +97,7 @@ import id.rakeepsake.shared.ui.IosSettingInsetDivider
 import id.rakeepsake.shared.ui.IosSettingRow
 import id.rakeepsake.shared.ui.IosToggleSwitch
 import id.rakeepsake.util.Humanizer
+import id.rakeepsake.work.YtdlpRuntime
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.collectLatest
@@ -133,6 +134,7 @@ fun SettingsScreen(
     val wifiOnly = settings.wifiOnly
     val audioOnly = settings.audioOnly
     val minFreeMb = settings.minFreeMb
+    val showMemberPresets = settings.showMemberPresets
 
     val scheduleEnabled = settings.scheduleEnabled
     val scheduleStart = settings.scheduleStart
@@ -205,8 +207,6 @@ fun SettingsScreen(
     val relayUrl = settings.relayUrl
     var relayField by remember(relayUrl) { mutableStateOf(relayUrl) }
 
-    val updateSource = settings.updateSource
-    var updateSourceField by remember(updateSource) { mutableStateOf(updateSource) }
     val autoUpdateCheck = settings.autoUpdateCheck
     val updateState by container.updater.state.collectAsState()
     val openUpdateDialogReq by container.updater.openDialogRequested.collectAsState()
@@ -219,6 +219,17 @@ fun SettingsScreen(
     var showUpdateDialog by remember { mutableStateOf(false) }
     var waitingInstallPermission by remember { mutableStateOf(false) }
     var infoPopup by remember { mutableStateOf<Pair<String, String>?>(null) }
+
+    var ytdlpUpdating by remember { mutableStateOf(false) }
+    var ytdlpLocalVersion by remember(settings.ytdlpVersion) { mutableStateOf(settings.ytdlpVersion) }
+    LaunchedEffect(Unit) {
+        if (ytdlpLocalVersion.isBlank()) {
+            val detected = withContext(Dispatchers.IO) {
+                runCatching { YtdlpRuntime.installedVersion(context) }.getOrDefault("")
+            }
+            if (detected.isNotBlank()) ytdlpLocalVersion = detected
+        }
+    }
 
     LaunchedEffect(openUpdateDialogReq) {
         if (openUpdateDialogReq) {
@@ -548,7 +559,7 @@ fun SettingsScreen(
                 IosSectionLabel("PEMBARUAN APLIKASI")
                 IosSettingGroup {
                     val updateSubtitle = when (val st = updateState) {
-                        is AppUpdater.UpdateState.Checking -> "Memeriksa rilis terbaru di GitHub…"
+                        is AppUpdater.UpdateState.Checking -> "Memeriksa pembaruan terbaru…"
                         is AppUpdater.UpdateState.Available -> "Versi baru v${st.info.versionName} tersedia · ketuk untuk unduh"
                         is AppUpdater.UpdateState.Downloading -> {
                             if (st.totalBytes > 0L) {
@@ -664,6 +675,14 @@ fun SettingsScreen(
                         toggleValue = maxParallel <= 1,
                         onToggle = { on -> scope.launch { container.settings.setMaxParallel(if (on) 1 else 3) } },
                     )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Daftar preset member",
+                        subtitle = "Tampilkan pilihan cepat daftar member idol di menu Tambah Akun",
+                        toggle = true,
+                        toggleValue = showMemberPresets,
+                        onToggle = { on -> scope.launch { container.settings.setShowMemberPresets(on) } },
+                    )
                 }
             }
         }
@@ -674,11 +693,25 @@ fun SettingsScreen(
                 IosSectionLabel("UNDUHAN & PENYIMPANAN")
                 IosSettingGroup {
                     IosSettingRow(
-                        title = "Hanya lewat Wi-Fi",
-                        subtitle = "Tunda unduhan postingan saat memakai data seluler",
+                        title = "Izinkan unduh lewat data seluler",
+                        subtitle = if (!wifiOnly) {
+                            "Aktif — unduhan berjalan via Wi-Fi maupun data seluler"
+                        } else {
+                            "Nonaktif — unduh lewat Wi-Fi saja (dijeda saat pindah ke seluler)"
+                        },
                         toggle = true,
-                        toggleValue = wifiOnly,
-                        onToggle = { on -> scope.launch { container.settings.setWifiOnly(on) } },
+                        toggleValue = !wifiOnly,
+                        onToggle = { allowCellular ->
+                            val nextWifiOnly = !allowCellular
+                            scope.launch {
+                                container.settings.setWifiOnly(nextWifiOnly)
+                                id.rakeepsake.work.YoutubeDownloadScheduler.onWifiPolicyChanged(
+                                    context = container.appContext,
+                                    db = container.db,
+                                    wifiOnly = nextWifiOnly,
+                                )
+                            }
+                        },
                     )
                     IosSettingInsetDivider()
                     IosSettingRow(
@@ -704,6 +737,33 @@ fun SettingsScreen(
                         toggle = true,
                         toggleValue = deleteAfterMove,
                         onToggle = { on -> scope.launch { container.settings.setDeleteAfterMove(on) } },
+                    )
+                    IosSettingInsetDivider()
+                    val ytdlpSub = when {
+                        ytdlpUpdating -> "Mengunduh pembaruan kanal NIGHTLY…"
+                        ytdlpLocalVersion.isNotBlank() && settings.ytdlpLastUpdateAt > 0L ->
+                            "Versi $ytdlpLocalVersion · diperbarui ${Humanizer.formatRelativeLastLive(settings.ytdlpLastUpdateAt)}"
+                        ytdlpLocalVersion.isNotBlank() ->
+                            "Versi $ytdlpLocalVersion · pembaruan otomatis harian aktif"
+                        else -> "Kanal NIGHTLY · diperbarui berkala otomatis"
+                    }
+                    IosSettingRow(
+                        title = "Perbarui yt-dlp (NIGHTLY)",
+                        subtitle = ytdlpSub,
+                        value = if (ytdlpUpdating) "Proses…" else "Perbarui",
+                        valueColor = Ra.colors.sun,
+                        showChevron = !ytdlpUpdating,
+                        onClick = {
+                            if (!ytdlpUpdating) {
+                                ytdlpUpdating = true
+                                scope.launch {
+                                    val res = YtdlpRuntime.updateNightly(context, container.settings)
+                                    if (res.version.isNotBlank()) ytdlpLocalVersion = res.version
+                                    ytdlpUpdating = false
+                                    Toast.makeText(context, res.message, Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        },
                     )
                 }
             }
@@ -1065,52 +1125,6 @@ fun SettingsScreen(
                     ) {
                         Text("Simpan Relay", color = Ra.colors.sun)
                     }
-
-                    HorizontalDivider(color = Ra.colors.outline.copy(alpha = 0.35f))
-
-                    Text("Sumber pembaruan (GitHub / URL JSON)", style = MaterialTheme.typography.titleMedium, color = Ra.colors.text)
-                    OutlinedTextField(
-                        value = updateSourceField,
-                        onValueChange = { updateSourceField = it },
-                        placeholder = { Text(AppUpdater.DEFAULT_SOURCE, color = Ra.colors.textMuted) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Ra.colors.text,
-                            unfocusedTextColor = Ra.colors.text,
-                            focusedBorderColor = Ra.colors.sun,
-                            unfocusedBorderColor = Ra.colors.outline,
-                            focusedContainerColor = Ra.colors.surfaceAlt,
-                            unfocusedContainerColor = Ra.colors.surfaceAlt,
-                            cursorColor = Ra.colors.sun,
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        OutlinedButton(
-                            onClick = {
-                                val normalized = updateSourceField.trim().ifBlank { AppUpdater.DEFAULT_SOURCE }
-                                updateSourceField = normalized
-                                scope.launch { container.settings.setUpdateSource(normalized) }
-                                Toast.makeText(context, "Sumber pembaruan disimpan", Toast.LENGTH_SHORT).show()
-                            },
-                            modifier = Modifier.heightIn(min = 48.dp),
-                        ) {
-                            Text("Simpan Sumber", color = Ra.colors.sun)
-                        }
-                        if (updateSourceField.trim() != AppUpdater.DEFAULT_SOURCE) {
-                            TextButton(
-                                onClick = {
-                                    updateSourceField = AppUpdater.DEFAULT_SOURCE
-                                    scope.launch { container.settings.setUpdateSource(AppUpdater.DEFAULT_SOURCE) }
-                                    Toast.makeText(context, "Sumber pembaruan dikembalikan ke default", Toast.LENGTH_SHORT).show()
-                                },
-                                modifier = Modifier.heightIn(min = 48.dp),
-                            ) {
-                                Text("Reset Default", color = Ra.colors.textSecondary)
-                            }
-                        }
-                    }
                 }
             }
         }
@@ -1227,7 +1241,7 @@ fun SettingsScreen(
                 )
             }
             Text(
-                "Dibuat agar kamu tak pernah melewatkan momen siaran langsung, story, maupun postingan kreator favorit di SHOWROOM, IDN Live, TikTok, Twitter / X, dan Instagram.",
+                "Dibuat agar kamu tak pernah melewatkan momen siaran langsung, story, maupun postingan kreator favorit di ${if (showMemberPresets) "SHOWROOM, IDN Live, " else ""}TikTok, Twitter / X, dan Instagram.",
                 style = MaterialTheme.typography.bodySmall,
                 color = Ra.colors.textMuted,
             )
@@ -1559,7 +1573,7 @@ private fun AppUpdateDialog(
             is AppUpdater.UpdateState.Checking -> {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     CircularProgressIndicator(modifier = Modifier.size(22.dp), color = Ra.colors.sun, strokeWidth = 2.5.dp)
-                    Text("Memeriksa rilis terbaru di GitHub…", style = MaterialTheme.typography.bodyMedium, color = Ra.colors.textSecondary)
+                    Text("Memeriksa pembaruan terbaru…", style = MaterialTheme.typography.bodyMedium, color = Ra.colors.textSecondary)
                 }
             }
             is AppUpdater.UpdateState.UpToDate -> {

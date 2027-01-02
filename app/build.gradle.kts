@@ -16,9 +16,12 @@ android {
         applicationId = "id.rakeepsake"
         minSdk = 26
         targetSdk = 35
-        versionCode = 31
-        versionName = "0.3.19"
+        versionCode = 32
+        versionName = "0.3.20"
         buildConfigField("String", "UPDATE_REPO", "\"G1ts-3/RaKeepsake\"")
+        ndk {
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86", "x86_64")
+        }
     }
 
     signingConfigs {
@@ -67,6 +70,9 @@ android {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
+        jniLibs {
+            useLegacyPackaging = true
+        }
     }
 }
 
@@ -103,6 +109,9 @@ dependencies {
     implementation("androidx.media3:media3-exoplayer-hls:1.5.1")
     implementation("androidx.media3:media3-muxer:1.5.1")
     implementation("androidx.media3:media3-ui:1.5.1")
+
+    implementation("io.github.junkfood02.youtubedl-android:library:0.18.1")
+    implementation("io.github.junkfood02.youtubedl-android:ffmpeg:0.18.1")
 
     implementation("io.coil-kt:coil-compose:2.7.0")
 

@@ -85,7 +85,10 @@ import id.rakeepsake.work.MediaBulkProgressHolder
 import id.rakeepsake.work.MediaBulkState
 import id.rakeepsake.work.PlatformArchiveWorker
 import id.rakeepsake.work.PostWatchWorker
+import id.rakeepsake.work.YoutubeDownloadScheduler
+import id.rakeepsake.work.YoutubeUrlHelper
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -369,24 +372,31 @@ fun PostScreen(
                         onClick = {
                             val isTwitter = TwitterResolver.isTwitterUrl(link)
                             val isInstagram = InstagramResolver.isInstagramUrl(link)
-                            val isExternal = !isTwitter && !isInstagram &&
+                            val isYoutube = !isTwitter && !isInstagram &&
+                                YoutubeUrlHelper.isYoutubeUrl(link)
+                            val isExternal = !isTwitter && !isInstagram && !isYoutube &&
                                 id.rakeepsake.shared.net.SharedDirectVideoResolver.isSupportedUrl(link)
                             val u = when {
                                 isTwitter -> TwitterResolver.extractUrl(link)
                                 isInstagram -> InstagramResolver.extractUrl(link)
+                                isYoutube -> YoutubeUrlHelper.extractUrl(link)
                                 isExternal -> id.rakeepsake.shared.net.SharedDirectVideoResolver.extractUrl(link)
                                 else -> TiktokResolver.extractUrl(link)
                             }
-                            val isTiktok = !isTwitter && !isInstagram && !isExternal && TiktokResolver.isTiktokUrl(u)
-                            if (!isTwitter && !isInstagram && !isExternal && !isTiktok) {
+                            val isTiktok = !isTwitter && !isInstagram && !isYoutube && !isExternal && TiktokResolver.isTiktokUrl(u)
+                            if (!isTwitter && !isInstagram && !isYoutube && !isExternal && !isTiktok) {
                                 message = "Tautan ini belum didukung. Tempel tautan TikTok, X/Twitter, atau Instagram."
                                 return@Button
                             }
-                            val profileTarget = if (isExternal) null else SharedPlatformApi.detectBulkProfileTarget(link)
+                            val profileTarget = if (isExternal || isYoutube) null else SharedPlatformApi.detectBulkProfileTarget(link)
                             if (profileTarget != null) {
                                 confirmBulkArchiveTarget = profileTarget
                                 link = ""
                                 clipboardSuggestion = null
+                                return@Button
+                            }
+                            if (isYoutube && YoutubeUrlHelper.extractVideoId(u) == null) {
+                                message = "Tempel tautan video yang valid."
                                 return@Button
                             }
                             if (isExternal && id.rakeepsake.shared.net.SharedDirectVideoResolver.extractVideoKey(u) == null) {
@@ -410,11 +420,11 @@ fun PostScreen(
                             val initAuthor = when {
                                 isTwitter -> TwitterResolver.extractAuthorHandle(u) ?: "twitter"
                                 isInstagram -> InstagramResolver.extractAuthorHandle(u) ?: "instagram"
-                                isExternal -> "video"
+                                isYoutube || isExternal -> "video"
                                 else -> TiktokResolver.extractAuthorHandle(u) ?: "tiktok"
                             }
                             val initType = when {
-                                isExternal -> "VIDEO"
+                                isYoutube || isExternal -> "VIDEO"
                                 !isTwitter && !isInstagram && u.contains("/story/", ignoreCase = true) -> "STORY"
                                 isInstagram && u.contains("/stories/", ignoreCase = true) -> "STORY"
                                 else -> "VIDEO"
@@ -422,12 +432,14 @@ fun PostScreen(
                             val platformName = when {
                                 isTwitter -> Platform.TWITTER.name
                                 isInstagram -> Platform.INSTAGRAM.name
+                                isYoutube -> YoutubeUrlHelper.PLATFORM_NAME
                                 isExternal -> id.rakeepsake.shared.net.SharedDirectVideoResolver.PLATFORM_NAME
                                 else -> Platform.TIKTOK.name
                             }
                             val newPostId = when {
                                 isTwitter -> "manual_tw_${System.currentTimeMillis()}"
                                 isInstagram -> "manual_ig_${System.currentTimeMillis()}"
+                                isYoutube -> "manual_yt_${System.currentTimeMillis()}"
                                 isExternal -> "manual_ext_${System.currentTimeMillis()}"
                                 else -> "manual_${System.currentTimeMillis()}"
                             }
@@ -436,7 +448,8 @@ fun PostScreen(
                                 isTwitter -> "Unduhan media X/Twitter dimulai."
                                 isInstagram && effectiveAudioOnly -> "Unduhan media & audio Instagram dimulai."
                                 isInstagram -> "Unduhan media Instagram dimulai."
-                                isExternal -> "Unduhan media dimulai."
+                                (isYoutube || isExternal) && effectiveAudioOnly -> "Unduhan media & audio dimulai."
+                                isYoutube || isExternal -> "Unduhan media dimulai."
                                 effectiveAudioOnly -> "Unduhan media & audio dimulai."
                                 else -> "Unduhan dimulai."
                             }
@@ -468,25 +481,40 @@ fun PostScreen(
                                                 Post(
                                                     postId = targetId,
                                                     type = initType,
-                                                    caption = if (isExternal) "" else cleanUrl.take(200),
+                                                    caption = if (isExternal || isYoutube) "" else cleanUrl.take(200),
                                                     author = initAuthor,
                                                     status = "QUEUED",
                                                     sourceUrl = cleanUrl,
                                                 ),
                                             )
                                         }
-                                        PostWatchWorker.enqueueDownload(
-                                            container.appContext,
-                                            postId = targetId,
-                                            url = cleanUrl,
-                                            author = initAuthor,
-                                            caption = "",
-                                            type = initType,
-                                            audioOnly = effectiveAudioOnly,
-                                            sourceUrl = cleanUrl,
-                                            platform = platformName,
-                                            replaceExisting = plan is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.ReuseExisting,
-                                        )
+                                        if (isYoutube) {
+                                            val wifiOnlySetting = runCatching { container.settings.wifiOnly.first() }.getOrDefault(true)
+                                            YoutubeDownloadScheduler.enqueue(
+                                                context = container.appContext,
+                                                postId = targetId,
+                                                url = cleanUrl,
+                                                author = initAuthor,
+                                                sourceUrl = cleanUrl,
+                                                replaceExisting = plan is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                                                requiresUnmetered = wifiOnlySetting,
+                                                preferUidtJob = true,
+                                            )
+                                        } else {
+                                            PostWatchWorker.enqueueDownload(
+                                                container.appContext,
+                                                postId = targetId,
+                                                url = cleanUrl,
+                                                author = initAuthor,
+                                                caption = "",
+                                                type = initType,
+                                                audioOnly = effectiveAudioOnly,
+                                                sourceUrl = cleanUrl,
+                                                platform = platformName,
+                                                replaceExisting = plan is id.rakeepsake.work.DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                                                requiresUnmetered = runCatching { container.settings.wifiOnly.first() }.getOrDefault(true),
+                                            )
+                                        }
                                         kotlinx.coroutines.withContext(Dispatchers.Main) {
                                             message = startedLabel
                                         }
@@ -703,6 +731,9 @@ fun PostScreen(
                                 batchCompleted = batchProgress.completed,
                                 batchTotal = maxOf(batchProgress.total, nonBulkActivePosts.size),
                                 current = progressMap.values.firstOrNull(),
+                                onCancel = progressMap.values.firstOrNull()?.takeIf { it.cancellable }?.let { activeP ->
+                                    { YoutubeDownloadScheduler.cancel(container.appContext, activeP.postId) }
+                                },
                             )
                         }
                     }
@@ -713,9 +744,13 @@ fun PostScreen(
                     val isInstagramPost = post.postId.startsWith("ig_") ||
                         post.postId.startsWith("manual_ig_") ||
                         InstagramResolver.isInstagramUrl(post.sourceUrl)
+                    val isYoutubePost = post.postId.startsWith("yt_") ||
+                        post.postId.startsWith("manual_yt_") ||
+                        YoutubeUrlHelper.isYoutubeUrl(post.sourceUrl)
                     val postPlatform = when {
                         isTwitterPost -> Platform.TWITTER.name
                         isInstagramPost -> Platform.INSTAGRAM.name
+                        isYoutubePost -> YoutubeUrlHelper.PLATFORM_NAME
                         else -> Platform.TIKTOK.name
                     }
                     val matchedAccount = (if (post.accountId > 0L) accountById[post.accountId] else null)
@@ -724,15 +759,21 @@ fun PostScreen(
                     val shareUrl = remember(post.postId, post.sourceUrl, post.caption, post.author, post.type) {
                         resolvePostShareUrl(post)
                     }
+                    val cardProgress = progressMap[post.postId]
+                    val canCancelCard = (post.status == "DOWNLOADING" || post.status == "QUEUED") &&
+                        (isYoutubePost || cardProgress?.cancellable == true)
                     PostCard(
                         post = post,
                         authorAccount = matchedAccount,
-                        progress = progressMap[post.postId],
+                        progress = cardProgress,
                         onCopyLink = if (shareUrl.isNotBlank()) {
                             {
                                 clipboardManager.setText(androidx.compose.ui.text.AnnotatedString(shareUrl))
                                 Toast.makeText(context, "Link disalin ke papan klip", Toast.LENGTH_SHORT).show()
                             }
+                        } else null,
+                        onCancel = if (canCancelCard) {
+                            { YoutubeDownloadScheduler.cancel(container.appContext, post.postId) }
                         } else null,
                         onRetry = if (post.status == "FAILED") {
                             {
@@ -753,6 +794,9 @@ fun PostScreen(
                         } else null,
                         onDelete = {
                             scope.launch(Dispatchers.IO) {
+                                if (isYoutubePost && post.status != "DONE") {
+                                    YoutubeDownloadScheduler.cancel(container.appContext, post.postId)
+                                }
                                 val res = Storage.deletePostMediaFiles(container.appContext, post.filePaths)
                                 if (res.unownedUris.isNotEmpty() && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
                                     val pi = runCatching {
@@ -991,6 +1035,7 @@ private fun DownloadSummaryBanner(
     batchCompleted: Int,
     batchTotal: Int,
     current: DownloadProgress?,
+    onCancel: (() -> Unit)? = null,
 ) {
     val total = maxOf(batchTotal, activeCount).coerceAtLeast(1)
     val done = batchCompleted.coerceIn(0, total)
@@ -1031,6 +1076,15 @@ private fun DownloadSummaryBanner(
                     style = MaterialTheme.typography.labelMedium,
                     color = Ra.colors.textSecondary,
                 )
+                if (onCancel != null) {
+                    TextButton(
+                        onClick = onCancel,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                        modifier = Modifier.heightIn(min = 32.dp),
+                    ) {
+                        Text("Batalkan", style = MaterialTheme.typography.labelMedium, color = Ra.colors.danger)
+                    }
+                }
             }
             val fileFraction = if (current != null && current.totalBytes > 0L) {
                 (current.bytesRead.toFloat() / current.totalBytes.toFloat()).coerceIn(0f, 1f)
@@ -1056,12 +1110,24 @@ private fun DownloadSummaryBanner(
     }
 }
 
+private fun formatSpeedMetric(bytesPerSec: Long): String = when {
+    bytesPerSec >= 1L shl 20 -> "%.1f MB/s".format(bytesPerSec.toDouble() / (1L shl 20))
+    bytesPerSec >= 1L shl 10 -> "%.0f KB/s".format(bytesPerSec.toDouble() / (1L shl 10))
+    bytesPerSec > 0L -> "$bytesPerSec B/s"
+    else -> ""
+}
+
 private fun formatProgressMetric(p: DownloadProgress): String {
+    val speedSuffix = if (p.speedBytesPerSec > 0L) " · ${formatSpeedMetric(p.speedBytesPerSec)}" else ""
     if (p.totalBytes > 0L) {
         val pct = ((p.bytesRead * 100L) / p.totalBytes).coerceIn(0L, 100L)
-        return "$pct% (${formatBytes(p.bytesRead)} / ${formatBytes(p.totalBytes)})"
+        return "$pct% (${formatBytes(p.bytesRead)} / ${formatBytes(p.totalBytes)})$speedSuffix"
     }
-    return if (p.bytesRead > 0L) formatBytes(p.bytesRead) else p.stage
+    return when {
+        p.bytesRead > 0L -> "${formatBytes(p.bytesRead)}$speedSuffix"
+        p.stage.isNotBlank() -> "${p.stage}$speedSuffix"
+        else -> speedSuffix.removePrefix(" · ")
+    }
 }
 
 internal fun resolvePostShareUrl(post: Post): String =
@@ -1073,6 +1139,7 @@ private fun PostCard(
     authorAccount: Account?,
     progress: DownloadProgress? = null,
     onCopyLink: (() -> Unit)? = null,
+    onCancel: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onDelete: (() -> Unit)? = null,
 ) {
@@ -1091,6 +1158,7 @@ private fun PostCard(
         when {
             post.type == "AUDIO" || uriStr.contains("/audio/") -> "audio/mp4"
             post.type == "PHOTO" || uriStr.contains("/images/") || post.filePaths.contains(".jpg", true) -> "image/jpeg"
+            post.filePaths.contains(".mkv", true) -> "video/x-matroska"
             post.type == "VIDEO" || post.type == "STORY" || uriStr.contains("/video/") || post.filePaths.contains(".mp4", true) -> "video/mp4"
             post.filePaths.contains(".m4a", true) -> "audio/mp4"
             else -> "video/mp4"
@@ -1256,15 +1324,37 @@ private fun PostCard(
                     val statusLabel = when {
                         p != null && p.currentFile > 0 ->
                             "Mengunduh berkas ${p.currentFile}/${p.totalFiles} · ${formatProgressMetric(p)}"
-                        p != null -> p.stage
-                        post.status == "DOWNLOADING" -> "Mengunduh media tanpa watermark…"
+                        p != null -> formatProgressMetric(p)
+                        post.status == "DOWNLOADING" -> "Mengunduh media…"
                         else -> "Dalam antrean…"
                     }
-                    Text(
-                        statusLabel,
-                        style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
-                        color = Ra.colors.sun,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text(
+                            statusLabel,
+                            style = MaterialTheme.typography.bodySmall.copy(fontSize = 12.sp),
+                            color = Ra.colors.sun,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        if (onCancel != null) {
+                            OutlinedButton(
+                                onClick = onCancel,
+                                shape = RoundedCornerShape(10.dp),
+                                border = BorderStroke(1.dp, Ra.colors.danger.copy(alpha = 0.65f)),
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                modifier = Modifier.heightIn(min = 36.dp),
+                            ) {
+                                Icon(Icons.Filled.Close, null, tint = Ra.colors.danger, modifier = Modifier.size(14.dp))
+                                Spacer(Modifier.width(4.dp))
+                                Text("Batalkan", style = MaterialTheme.typography.labelMedium, color = Ra.colors.danger)
+                            }
+                        }
+                    }
                 }
             }
 

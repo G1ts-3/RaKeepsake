@@ -148,6 +148,7 @@ fun platformNiceName(platform: String): String = when (platform) {
     Platform.INSTAGRAM.name -> "Instagram"
     Platform.SHOWROOM.name -> "SHOWROOM"
     Platform.IDN.name -> "IDN"
+    id.rakeepsake.work.YoutubeUrlHelper.PLATFORM_NAME -> "YouTube"
     else -> platform
 }
 

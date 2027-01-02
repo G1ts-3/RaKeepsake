@@ -127,6 +127,7 @@ fun LiveScreen(
     val accounts by container.accountsFlow.collectAsState()
     val settings by container.settingsFlow.collectAsState()
     val monitorWanted = settings.monitorWanted
+    val showMemberPresets = settings.showMemberPresets
 
     val pendingAvatarIds = remember(accounts) {
         accounts.filter { PlatformApi.isAvatarUrlExpiredOrBlank(it.avatarUrl) }.map { it.id }
@@ -140,6 +141,12 @@ fun LiveScreen(
     var platformFilter by rememberSaveable { mutableStateOf("Semua") }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     val listState = rememberLazyListState()
+
+    LaunchedEffect(showMemberPresets) {
+        if (!showMemberPresets && (platformFilter == "SHOWROOM" || platformFilter == "IDN")) {
+            platformFilter = "Semua"
+        }
+    }
 
     // Perbarui UI hanya saat status rekaman/live berubah atau sedang aktif merekam (0 rekomposisi saat idle/pindah tab)
     var tick by remember { mutableLongStateOf(System.currentTimeMillis()) }
@@ -238,8 +245,10 @@ fun LiveScreen(
                 append("${liveEligibleAccounts.size} dipantau")
                 if (tiktokCount > 0) append(" · $tiktokCount TikTok")
                 if (igCount > 0) append(" · $igCount IG")
-                if (srCount > 0) append(" · $srCount SR")
-                if (idnCount > 0) append(" · $idnCount IDN")
+                if (showMemberPresets) {
+                    if (srCount > 0) append(" · $srCount SR")
+                    if (idnCount > 0) append(" · $idnCount IDN")
+                }
             }
             else -> "Pemantau nonaktif"
         }
@@ -378,8 +387,10 @@ fun LiveScreen(
                         RaChip("Semua (${liveEligibleAccounts.size})", platformFilter == "Semua") { platformFilter = "Semua" }
                         RaChip("TikTok ($tiktokCount)", platformFilter == "TikTok") { platformFilter = "TikTok" }
                         RaChip("Instagram ($igCount)", platformFilter == "Instagram") { platformFilter = "Instagram" }
-                        RaChip("SHOWROOM ($srCount)", platformFilter == "SHOWROOM") { platformFilter = "SHOWROOM" }
-                        RaChip("IDN ($idnCount)", platformFilter == "IDN") { platformFilter = "IDN" }
+                        if (showMemberPresets) {
+                            RaChip("SHOWROOM ($srCount)", platformFilter == "SHOWROOM") { platformFilter = "SHOWROOM" }
+                            RaChip("IDN ($idnCount)", platformFilter == "IDN") { platformFilter = "IDN" }
+                        }
                     }
                     Spacer(Modifier.height(2.dp))
                 }

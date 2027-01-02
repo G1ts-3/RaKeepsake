@@ -3,6 +3,7 @@ package id.rakeepsake.shared
 import id.rakeepsake.data.Platform
 import id.rakeepsake.data.ScheduleWindow
 import id.rakeepsake.data.SharedRosterTransfer
+import id.rakeepsake.data.SharedSettings
 import id.rakeepsake.shared.net.AppReleaseParser
 import id.rakeepsake.shared.net.CloudVerify
 import id.rakeepsake.shared.net.HlsPlaylistParser
@@ -977,5 +978,42 @@ class SharedCoreTest {
         assertTrue(lockup.stackOffsetYDp < -20f)
         assertTrue(lockup.leftXFactor > -0.25f && lockup.rightXFactor < 0.25f)
         assertTrue(lockup.recLit)
+    }
+
+    @Test
+    fun storageNamingAndHumanizerSupportMkvContainer() {
+        assertEquals("video/x-matroska", StorageNaming.mimeFor("mkv"))
+        val ts = 1764000000000L
+        val fileName = StorageNaming.buildFileName(
+            platform = "YOUTUBE",
+            type = "POST",
+            handle = "creatorhandle",
+            timestampMs = ts,
+            ext = "mkv",
+            caption = "Sample Concert Clip",
+        )
+        assertTrue(fileName.endsWith(".mkv"), "got=$fileName")
+        val human = HumanizerCore.humanizeRaw(
+            name = fileName,
+            relativeDir = "Movies/RaKeepsake/Postingan",
+            dateModified = ts / 1000L,
+            mime = "video/x-matroska",
+            kind = "POSTINGAN",
+            displayNameByHandle = emptyMap(),
+        )
+        assertEquals("YouTube", human.platformLabel)
+    }
+
+    @Test
+    fun settingsDefaultMemberPresetsOffAndGithubUrlsStrippedFromChangelog() {
+        assertFalse(SharedSettings().showMemberPresets)
+        val rawBody = """
+            ### Ditambahkan
+            - Fitur unduhan baru
+            Lihat kode di https://github.com/Someone/Repo jika perlu
+        """.trimIndent()
+        val formatted = AppReleaseParser.formatChangelog(rawBody, "1.0.0")
+        assertTrue(formatted.contains("Fitur unduhan baru"))
+        assertFalse(formatted.contains("github.com", ignoreCase = true))
     }
 }

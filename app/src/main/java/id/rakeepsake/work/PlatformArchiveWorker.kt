@@ -141,7 +141,7 @@ class PlatformArchiveWorker(appContext: Context, params: WorkerParameters) :
             setForeground(buildForegroundInfo(notifId, platShort, rawHandle, "Memindai semua postingan $platShort @$rawHandle…"))
         }
 
-        if (runCatching { settings.wifiOnly.first() }.getOrDefault(false) && !Network.isUnmetered(applicationContext)) {
+        if (runCatching { settings.wifiOnly.first() }.getOrDefault(true) && !Network.isUnmetered(applicationContext)) {
             MediaBulkProgressHolder.update(
                 MediaBulkState(
                     platform = platform,
@@ -246,7 +246,7 @@ class PlatformArchiveWorker(appContext: Context, params: WorkerParameters) :
                         continue
                     }
 
-                    val wifiOnlyNow = runCatching { settings.wifiOnly.first() }.getOrDefault(false)
+                    val wifiOnlyNow = runCatching { settings.wifiOnly.first() }.getOrDefault(true)
                     if (wifiOnlyNow && !Network.isUnmetered(applicationContext)) {
                         throw WifiRequiredException()
                     }

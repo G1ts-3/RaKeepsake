@@ -145,10 +145,15 @@ class SettingsStore(private val context: Context) {
         val LIBRARY_GROUP_MODE = stringPreferencesKey("library_group_mode") // DATE | CREATOR
         val HIDE_SETTINGS_SCREENSHOTS = booleanPreferencesKey("hide_settings_screenshots")
 
-        // Pembaruan aplikasi in-app (GitHub Releases / JSON manifest)
+        // Pembaruan aplikasi in-app
         val UPDATE_SOURCE = stringPreferencesKey("update_source")
         val AUTO_UPDATE_CHECK = booleanPreferencesKey("auto_update_check")
         val LAST_UPDATE_CHECK_AT = longPreferencesKey("last_update_check_at")
+        val SHOW_MEMBER_PRESETS = booleanPreferencesKey("show_member_presets")
+
+        // Pembaruan mesin unduhan yt-dlp NIGHTLY
+        val YTDLP_LAST_UPDATE_AT = longPreferencesKey("ytdlp_last_update_at")
+        val YTDLP_VERSION = stringPreferencesKey("ytdlp_version")
     }
 
     val pollSeconds: Flow<Int> = context.dataStore.data.map { it[Keys.POLL_SECONDS] ?: 60 }
@@ -233,6 +238,9 @@ class SettingsStore(private val context: Context) {
     }
     val autoUpdateCheck: Flow<Boolean> = context.dataStore.data.map { it[Keys.AUTO_UPDATE_CHECK] ?: true }
     val lastUpdateCheckAt: Flow<Long> = context.dataStore.data.map { it[Keys.LAST_UPDATE_CHECK_AT] ?: 0L }
+    val showMemberPresets: Flow<Boolean> = context.dataStore.data.map { it[Keys.SHOW_MEMBER_PRESETS] ?: false }
+    val ytdlpLastUpdateAt: Flow<Long> = context.dataStore.data.map { it[Keys.YTDLP_LAST_UPDATE_AT] ?: 0L }
+    val ytdlpVersion: Flow<String> = context.dataStore.data.map { it[Keys.YTDLP_VERSION] ?: "" }
 
     private fun fromPrefs(p: Preferences, secrets: SessionSecretsPayload): Snapshot = Snapshot(
         pollSeconds = p[Keys.POLL_SECONDS] ?: 60,
@@ -262,6 +270,9 @@ class SettingsStore(private val context: Context) {
         updateSource = p[Keys.UPDATE_SOURCE]?.takeIf { s -> s.isNotBlank() } ?: BuildConfig.UPDATE_REPO,
         autoUpdateCheck = p[Keys.AUTO_UPDATE_CHECK] ?: true,
         lastUpdateCheckAt = p[Keys.LAST_UPDATE_CHECK_AT] ?: 0L,
+        showMemberPresets = p[Keys.SHOW_MEMBER_PRESETS] ?: false,
+        ytdlpLastUpdateAt = p[Keys.YTDLP_LAST_UPDATE_AT] ?: 0L,
+        ytdlpVersion = p[Keys.YTDLP_VERSION] ?: "",
     )
 
     val snapshotFlow: Flow<Snapshot> = combine(context.dataStore.data, secretsFlow) { prefs, secrets ->
@@ -302,6 +313,9 @@ class SettingsStore(private val context: Context) {
         val updateSource: String = BuildConfig.UPDATE_REPO,
         val autoUpdateCheck: Boolean = true,
         val lastUpdateCheckAt: Long = 0L,
+        val showMemberPresets: Boolean = false,
+        val ytdlpLastUpdateAt: Long = 0L,
+        val ytdlpVersion: String = "",
     )
 
     suspend fun setPollSeconds(v: Int) = context.dataStore.edit { it[Keys.POLL_SECONDS] = v.coerceIn(30, 600) }
@@ -357,4 +371,9 @@ class SettingsStore(private val context: Context) {
     suspend fun setUpdateSource(v: String) = context.dataStore.edit { it[Keys.UPDATE_SOURCE] = v.trim() }
     suspend fun setAutoUpdateCheck(v: Boolean) = context.dataStore.edit { it[Keys.AUTO_UPDATE_CHECK] = v }
     suspend fun setLastUpdateCheckAt(v: Long) = context.dataStore.edit { it[Keys.LAST_UPDATE_CHECK_AT] = v }
+    suspend fun setShowMemberPresets(v: Boolean) = context.dataStore.edit { it[Keys.SHOW_MEMBER_PRESETS] = v }
+    suspend fun setYtdlpUpdateInfo(version: String, updatedAtMs: Long) = context.dataStore.edit {
+        if (version.isNotBlank()) it[Keys.YTDLP_VERSION] = version.trim()
+        it[Keys.YTDLP_LAST_UPDATE_AT] = updatedAtMs
+    }
 }

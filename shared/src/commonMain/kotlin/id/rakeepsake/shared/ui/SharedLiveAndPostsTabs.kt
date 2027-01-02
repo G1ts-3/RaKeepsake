@@ -71,6 +71,7 @@ fun SharedLiveTab(
     val scope = rememberCoroutineScope()
     val running by controller.monitorRunning.collectAsState()
     val accounts by controller.accounts.collectAsState()
+    val settings by controller.settings.collectAsState()
     val liveNow by controller.liveNow.collectAsState()
     val activeBytes by controller.activeRecordBytes.collectAsState()
     val recordings by controller.recordings.collectAsState()
@@ -132,7 +133,11 @@ fun SharedLiveTab(
                 SharedEmptyState(
                     icon = Icons.Rounded.Podcasts,
                     title = "Belum Ada Akun Live Dipantau",
-                    subtitle = "Tambahkan akun TikTok, Instagram, SHOWROOM, atau IDN di tab Akun.",
+                    subtitle = if (settings.showMemberPresets) {
+                        "Tambahkan akun TikTok, Instagram, SHOWROOM, atau IDN di tab Akun."
+                    } else {
+                        "Tambahkan akun TikTok atau Instagram di tab Akun."
+                    },
                     actionLabel = "Buka Tab Akun",
                     onAction = onGoAccounts,
                 )
@@ -424,7 +429,7 @@ fun SharedPostsTab(
                 SharedEmptyState(
                     icon = Icons.Rounded.Download,
                     title = "Belum Ada Riwayat Unduhan",
-                    subtitle = "Tempel link postingan di atas atau aktifkan pantau postingan di akun idol kamu.",
+                    subtitle = "Tempel link postingan di atas atau aktifkan pantau postingan di tab Akun.",
                 )
             }
         } else {

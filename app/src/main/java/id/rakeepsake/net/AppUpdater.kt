@@ -166,7 +166,7 @@ class AppUpdater(
         val source = parseSource(rawSource)
         if (source == null) {
             val res = if (manual) {
-                UpdateState.Error("Sumber pembaruan tidak valid: \"$rawSource\". Gunakan format username/repo atau URL https://.")
+                UpdateState.Error("Konfigurasi sumber pembaruan tidak tersedia.")
             } else {
                 UpdateState.Idle
             }
@@ -185,7 +185,7 @@ class AppUpdater(
                 is FetchOutcome.NoReleaseYet -> {
                     cleanupStaleApks()
                     val next = if (manual) {
-                        UpdateState.UpToDate(now, "Belum ada rilis pembaruan di $rawSource")
+                        UpdateState.UpToDate(now, "Belum ada rilis pembaruan tersedia.")
                     } else {
                         UpdateState.Idle
                     }
@@ -222,7 +222,7 @@ class AppUpdater(
             }
         } catch (t: Throwable) {
             if (t is CancellationException) throw t
-            Log.w(TAG, "Gagal memeriksa pembaruan ($rawSource): ${t.message}")
+            Log.w(TAG, "Gagal memeriksa pembaruan: ${t.message}")
             val next = if (manual) {
                 UpdateState.Error(humanizeNetworkError(t))
             } else {

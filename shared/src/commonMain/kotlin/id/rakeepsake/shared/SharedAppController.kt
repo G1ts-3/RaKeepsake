@@ -748,7 +748,7 @@ class SharedAppController(
         val type = if (isStory) "STORY" else "POST"
         val folder = if (isStory) StorageNaming.STORY_DIR else StorageNaming.POST_DIR
         val headers = buildMap {
-            put("User-Agent", KtorHttp.UA_WEB)
+            put("User-Agent", resolved.userAgent?.takeIf { it.isNotBlank() } ?: KtorHttp.UA_WEB)
             when (platform) {
                 Platform.INSTAGRAM.name -> {
                     put("Referer", "https://www.instagram.com/")
@@ -1312,7 +1312,7 @@ class SharedAppController(
                 updateSettings { it.copy(lastUpdateCheckAt = now) }
                 when (out) {
                     null, is ReleaseFetchOutcome.NoReleaseYet -> {
-                        _updateState.value = if (manual) SharedUpdateState.UpToDate("Belum ada rilis di $repo") else SharedUpdateState.Idle
+                        _updateState.value = if (manual) SharedUpdateState.UpToDate("Belum ada rilis pembaruan tersedia.") else SharedUpdateState.Idle
                     }
                     is ReleaseFetchOutcome.MissingAsset -> {
                         _updateState.value = if (manual) {

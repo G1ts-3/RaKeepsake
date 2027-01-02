@@ -115,6 +115,13 @@ object Notifier {
         runCatching { nm.notify(id, builder.build()) }
     }
 
+    fun notifyRaw(context: Context, id: Int, notification: android.app.Notification) {
+        runCatching {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
+            nm.notify(id, notification)
+        }
+    }
+
     fun cancel(context: Context, id: Int) {
         runCatching {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager

@@ -190,7 +190,7 @@ object AppReleaseParser {
             ),
         )
         if (raw.statusCode == 404) return ReleaseFetchOutcome.NoReleaseYet
-        if (!raw.isSuccessful) error("GitHub halaman rilis HTTP ${raw.statusCode}")
+        if (!raw.isSuccessful) error("Server pembaruan HTTP ${raw.statusCode}")
 
         val finalUrl = raw.finalUrl
         if (!finalUrl.contains("/releases/tag/")) return ReleaseFetchOutcome.NoReleaseYet
@@ -363,6 +363,7 @@ object AppReleaseParser {
             lower.startsWith("full changelog:") ||
             lower.startsWith("signed release keystore:") ||
             lower.startsWith("> **catatan google drive") ||
+            lower.contains("github.com/") ||
             lower == "---" ||
             lower == "***"
 

@@ -84,7 +84,9 @@ fun SharedAccountsTab(
 ) {
     val scope = rememberCoroutineScope()
     val accounts by controller.accounts.collectAsState()
+    val settings by controller.settings.collectAsState()
     val members by controller.jktMembers.collectAsState()
+    val showMemberPresets = settings.showMemberPresets
 
     var query by remember { mutableStateOf("") }
     var filter by remember { mutableStateOf("Semua") }
@@ -96,8 +98,19 @@ fun SharedAccountsTab(
     LaunchedEffect(openAddTrigger) {
         if (openAddTrigger > 0) showAddDialog = true
     }
+    LaunchedEffect(showMemberPresets) {
+        if (!showMemberPresets && (filter == "SHOWROOM" || filter == "IDN Live")) {
+            filter = "Semua"
+        }
+    }
 
-    val filters = listOf("Semua", "Favorit", "TikTok", "Twitter / X", "Instagram", "SHOWROOM", "IDN Live")
+    val filters = remember(showMemberPresets) {
+        if (showMemberPresets) {
+            listOf("Semua", "Favorit", "TikTok", "Twitter / X", "Instagram", "SHOWROOM", "IDN Live")
+        } else {
+            listOf("Semua", "Favorit", "TikTok", "Twitter / X", "Instagram")
+        }
+    }
 
     val filtered = remember(accounts, query, filter) {
         val q = query.trim().lowercase()
@@ -150,7 +163,13 @@ fun SharedAccountsTab(
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("Cari nama oshi atau handle...", style = MaterialTheme.typography.bodySmall, color = Ra.colors.textMuted) },
+                    placeholder = {
+                        Text(
+                            if (showMemberPresets) "Cari nama oshi atau handle..." else "Cari nama kreator atau handle...",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Ra.colors.textMuted,
+                        )
+                    },
                     leadingIcon = { Icon(Icons.Rounded.Search, null, tint = Ra.colors.textMuted) },
                     trailingIcon = if (query.isNotBlank()) {
                         {
@@ -193,7 +212,11 @@ fun SharedAccountsTab(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("Kelompokkan per Oshi / Nama", style = MaterialTheme.typography.bodySmall, color = Ra.colors.textSecondary)
+                        Text(
+                            if (showMemberPresets) "Kelompokkan per Oshi / Nama" else "Kelompokkan per Kreator",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = Ra.colors.textSecondary,
+                        )
                         Switch(checked = groupByOshi, onCheckedChange = { groupByOshi = it })
                     }
                 }
@@ -203,9 +226,11 @@ fun SharedAccountsTab(
                 item {
                     SharedEmptyState(
                         icon = Icons.Rounded.Groups,
-                        title = if (accounts.isEmpty()) "Belum Ada Akun Idol" else "Tidak Ditemukan",
-                        subtitle = if (accounts.isEmpty()) "Ketuk tombol + di bawah untuk menambah dari preset JKT48 (termasuk IG & X) atau link profil."
-                        else "Ubah filter atau kata kunci pencarian.",
+                        title = if (accounts.isEmpty()) "Belum Ada Akun Dipantau" else "Tidak Ditemukan",
+                        subtitle = if (accounts.isEmpty()) {
+                            if (showMemberPresets) "Ketuk tombol + di bawah untuk menambah dari preset member atau link profil."
+                            else "Ketuk tombol + di bawah untuk menambah kreator dari link profil atau username."
+                        } else "Ubah filter atau kata kunci pencarian.",
                         actionLabel = if (accounts.isEmpty()) "Tambah Akun" else null,
                         onAction = if (accounts.isEmpty()) { { showAddDialog = true } } else null,
                     )
@@ -286,7 +311,8 @@ fun SharedAccountsTab(
     if (showAddDialog) {
         SharedAddAccountDialog(
             controller = controller,
-            members = members,
+            members = if (showMemberPresets) members else emptyList(),
+            showMemberPresets = showMemberPresets,
             onDismiss = { showAddDialog = false },
         )
     }
@@ -392,6 +418,7 @@ private fun AccountMiniRow(
 private fun SharedAddAccountDialog(
     controller: SharedAppController,
     members: List<SharedRosterTransfer.MemberEntry>,
+    showMemberPresets: Boolean = false,
     onDismiss: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -418,7 +445,7 @@ private fun SharedAddAccountDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = Ra.colors.surface,
-        title = { Text("Tambah Akun Idol", color = Ra.colors.text) },
+        title = { Text("Tambah Akun Pantauan", color = Ra.colors.text) },
         text = {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                 item {
@@ -436,8 +463,12 @@ private fun SharedAddAccountDialog(
                     )
                 }
                 item {
+                    val selectablePlatforms = remember(showMemberPresets) {
+                        if (showMemberPresets) Platform.entries
+                        else listOf(Platform.TIKTOK, Platform.TWITTER, Platform.INSTAGRAM)
+                    }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        Platform.entries.forEach { plat ->
+                        selectablePlatforms.forEach { plat ->
                             FilterChip(
                                 selected = selectedPlatform == plat,
                                 onClick = {
@@ -458,7 +489,7 @@ private fun SharedAddAccountDialog(
                     OutlinedTextField(
                         value = displayName,
                         onValueChange = { displayName = it },
-                        label = { Text("Nama Panggilan / Oshi (opsional)") },
+                        label = { Text(if (showMemberPresets) "Nama Panggilan / Oshi (opsional)" else "Nama Tampilan (opsional)") },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth(),
                     )
@@ -478,7 +509,7 @@ private fun SharedAddAccountDialog(
                         }
                     }
                 }
-                if (members.isNotEmpty()) {
+                if (showMemberPresets && members.isNotEmpty()) {
                     item {
                         SharedSectionLabel("Pilih Cepat Member JKT48 (${members.size})")
                         Spacer(Modifier.height(6.dp))

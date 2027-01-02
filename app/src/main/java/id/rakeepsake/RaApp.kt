@@ -27,10 +27,20 @@ class RaApp : Application(), ImageLoaderFactory {
             android.util.Log.d("RaIg", msg)
         }
         id.rakeepsake.work.FailedDownloadRetryCoordinator.startObserving(this, container, appScope)
+        id.rakeepsake.work.YtdlpRuntime.schedulePeriodicNightlyUpdate(this)
         appScope.launch {
             runCatching {
-                val digest = container.settings.snapshot().dismissedIgWarningDigest
-                id.rakeepsake.monitor.LiveStateHolder.seedDismissedIgWarningDigest(digest)
+                val snap = container.settings.snapshot()
+                id.rakeepsake.monitor.LiveStateHolder.seedDismissedIgWarningDigest(snap.dismissedIgWarningDigest)
+                kotlinx.coroutines.delay(2_500L)
+                id.rakeepsake.work.YtdlpRuntime.ensureInitialized(this@RaApp)
+                val staleAfterMs = 24L * 3600L * 1000L
+                val now = System.currentTimeMillis()
+                if ((snap.ytdlpLastUpdateAt <= 0L || now - snap.ytdlpLastUpdateAt >= staleAfterMs) &&
+                    id.rakeepsake.work.Network.isOnline(this@RaApp)
+                ) {
+                    id.rakeepsake.work.YtdlpRuntime.updateNightly(this@RaApp, container.settings)
+                }
             }
         }
     }

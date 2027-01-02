@@ -63,6 +63,8 @@ data class ResolvedMedia(
     val watermarkOnly: Boolean = false,
     val mediaCookies: String? = null,
     val via: String = "",
+    val muxAudioWithVideo: Boolean = false,
+    val userAgent: String? = null,
 )
 
 class PlatformException(message: String) : Exception(message)

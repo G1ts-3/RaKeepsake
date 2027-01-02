@@ -15,6 +15,7 @@ import id.rakeepsake.RaApp
 import id.rakeepsake.cloud.work.CloudUploadScheduler
 import id.rakeepsake.data.Platform
 import id.rakeepsake.data.Post
+import id.rakeepsake.monitor.DashToMp4Remuxer
 import id.rakeepsake.monitor.LiveStateHolder
 import id.rakeepsake.monitor.TsRemuxer
 import id.rakeepsake.net.Http
@@ -44,6 +45,8 @@ data class DownloadProgress(
     val bytesRead: Long,
     val totalBytes: Long,
     val stage: String = "Mengunduh",
+    val speedBytesPerSec: Long = -1L,
+    val cancellable: Boolean = false,
 )
 
 @Immutable
@@ -124,6 +127,8 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
         var audioUrl = inputData.getString(KEY_AUDIO_URL)
         val accountId = inputData.getLong(KEY_ACCOUNT_ID, 0L)
         var mediaCookies = inputData.getString(KEY_MEDIA_COOKIES)
+        var muxAudioWithVideo = false
+        var customUserAgent: String? = null
         val downloadAudioAlso = if (inputData.keyValueMap.containsKey(KEY_AUDIO_ONLY)) {
             inputData.getBoolean(KEY_AUDIO_ONLY, false)
         } else {
@@ -182,7 +187,7 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             context = applicationContext,
             db = db,
             excludePostId = postId,
-            canonicalKey = MediaUrlUtil.extractCanonicalPostKey(sourceUrl, platform),
+            canonicalKey = DownloadDeduplicator.canonicalKeyForUrl(sourceUrl, platform),
             candidateUrls = listOf(sourceUrl),
         )
         if (preConflict != null) {
@@ -288,6 +293,8 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             caption = resolved.caption
             audioUrl = resolved.audioUrl
             mediaCookies = resolved.mediaCookies
+            muxAudioWithVideo = resolved.muxAudioWithVideo
+            customUserAgent = resolved.userAgent
             val dedupedUrls = MediaUrlUtil.dedupeMediaUrls(resolved.mediaUrls)
             url = dedupedUrls.joinToString("\n")
             val resolvedIsStory = resolved.via.startsWith("story", ignoreCase = true) ||
@@ -342,13 +349,21 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
             sourceUrl.contains("/story/", ignoreCase = true) ||
             sourceUrl.contains("/stories/", ignoreCase = true)
 
-        val originReferer = if (isExternal && sourceUrl.isNotBlank()) {
-            runCatching { Uri.parse(sourceUrl).host }.getOrNull()
-                ?.takeIf { it.isNotBlank() }
-                ?.let { "https://$it/" }
-        } else null
+        val originReferer = when {
+            isExternal && sourceUrl.isNotBlank() ->
+                runCatching { Uri.parse(sourceUrl).host }.getOrNull()
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { "https://$it/" }
+            else -> null
+        }
 
         val publishedSoFar = mutableListOf<MediaDownloadExecutor.PublishedMediaItem>()
+        val shouldPauseForWifiLambda: () -> Boolean = {
+            runCatching {
+                kotlinx.coroutines.runBlocking { settings.wifiOnly.first() } &&
+                    !Network.isUnmetered(applicationContext)
+            }.getOrDefault(false)
+        }
         try {
             val res = MediaDownloadExecutor.executeMediaDownload(
                 context = applicationContext,
@@ -368,12 +383,44 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 caption = caption.ifBlank { existing?.caption.orEmpty() },
                 publishedTracker = publishedSoFar,
                 activeTempFileNames = activeTempFileNames,
+                shouldStop = { isStopped },
+                shouldPauseForWifi = shouldPauseForWifiLambda,
+                muxAudioWithVideo = muxAudioWithVideo,
+                customUserAgent = customUserAgent,
             )
             db.posts().updateResult(postId, "DONE", null, res.joinedPaths, System.currentTimeMillis())
             MediaDownloadExecutor.enqueuePublishedForCloud(applicationContext, res.publishedItems)
             container.refreshLibrary()
             Notifier.downloadDone(applicationContext, author, caption)
             Result.success()
+        } catch (_: MediaDownloadExecutor.WifiRequiredPauseException) {
+            if (publishedSoFar.isNotEmpty()) {
+                val stalePaths = publishedSoFar.joinToString("\n") { it.uri.toString() }
+                runCatching { Storage.deletePostMediaFiles(applicationContext, stalePaths) }
+                publishedSoFar.clear()
+            }
+            db.posts().setStatus(postId, "QUEUED")
+            DownloadProgressHolder.finish(postId)
+            val wasUnmetered = inputData.getBoolean(PostWatchWorker.KEY_REQUIRES_UNMETERED, true)
+            if (!wasUnmetered) {
+                PostWatchWorker.rescheduleForWifiWait(
+                    context = applicationContext,
+                    postId = postId,
+                    url = sourceUrl.ifBlank { url },
+                    author = author,
+                    caption = caption,
+                    accountId = accountId,
+                    type = type,
+                    ext = ext,
+                    audioUrl = audioUrl,
+                    audioOnly = downloadAudioAlso,
+                    mediaCookies = mediaCookies,
+                    sourceUrl = sourceUrl,
+                    platform = platform,
+                )
+                return@withContext Result.success()
+            }
+            Result.retry()
         } catch (e: Exception) {
             if (publishedSoFar.isNotEmpty()) {
                 // Bersihkan berkas setengah terbit sebelum mencoba fallback agar tidak menggandakan "(1) / Versi 2".
@@ -452,6 +499,8 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                             caption = resolved.caption,
                             publishedTracker = publishedSoFar,
                             activeTempFileNames = activeTempFileNames,
+                            muxAudioWithVideo = resolved.muxAudioWithVideo,
+                            customUserAgent = resolved.userAgent,
                         )
                         db.posts().updateResult(postId, "DONE", null, res.joinedPaths, System.currentTimeMillis())
                         MediaDownloadExecutor.enqueuePublishedForCloud(applicationContext, res.publishedItems)
@@ -527,7 +576,8 @@ class DownloadWorker(appContext: Context, params: WorkerParameters) :
                 msg.contains("hanya versi") ||
                 msg.contains("watermark") ||
                 msg.contains("tautan tidak") ||
-                msg.contains("ruang penyimpanan kurang")
+                msg.contains("ruang penyimpanan kurang") ||
+                msg.contains("ruang penyimpanan tidak cukup")
             ) {
                 return false
             }
@@ -673,6 +723,8 @@ internal object MediaDownloadExecutor {
         return urlIsPhoto to urlExt
     }
 
+    class WifiRequiredPauseException : Exception("Dijeda — menunggu Wi-Fi…")
+
     fun executeMediaDownload(
         context: Context,
         platform: String,
@@ -692,6 +744,9 @@ internal object MediaDownloadExecutor {
         publishedTracker: MutableList<PublishedMediaItem>? = null,
         activeTempFileNames: MutableSet<String> = DownloadWorker.activeTempFileNames,
         shouldStop: () -> Boolean = { false },
+        shouldPauseForWifi: () -> Boolean = { false },
+        muxAudioWithVideo: Boolean = false,
+        customUserAgent: String? = null,
     ): DownloadOutcome {
         val tmpDir = File(context.getExternalFilesDir(null), "tmp").apply { mkdirs() }
         val subFolder = if (isStory) Storage.STORY_DIR else Storage.POST_DIR
@@ -702,8 +757,10 @@ internal object MediaDownloadExecutor {
         val mediaUrls = MediaUrlUtil.dedupeMediaUrls(mediaUrlsRaw.split("\n").filter { it.isNotBlank() })
         if (mediaUrls.isEmpty()) throw Exception("Daftar URL media kosong")
         val hasAudio = downloadAudioAlso && !audioSrc.isNullOrBlank()
-        val totalFiles = mediaUrls.size + if (hasAudio) 1 else 0
+        val needsMuxAudio = muxAudioWithVideo && !audioSrc.isNullOrBlank()
+        val totalFiles = mediaUrls.size + if (needsMuxAudio || hasAudio) 1 else 0
         var currentFileIndex = 0
+        var publishedMuxAudio = false
 
         mediaUrls.forEachIndexed { idx, u ->
             if (shouldStop()) throw kotlinx.coroutines.CancellationException("Unduhan dibatalkan")
@@ -735,8 +792,10 @@ internal object MediaDownloadExecutor {
                     cookie = cookie,
                     mediaCookies = mediaCookies,
                     referer = referer,
+                    customUserAgent = customUserAgent,
                     activeTempFileNames = activeTempFileNames,
                     shouldStop = shouldStop,
+                    shouldPauseForWifi = shouldPauseForWifi,
                 ) { read, total ->
                     DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
                 }
@@ -754,6 +813,57 @@ internal object MediaDownloadExecutor {
                     DownloadProgressHolder.update(DownloadProgress(postId, fileNum, totalFiles, read, total))
                 }
                 payload = DownloadedPayload(mp4File, "video/mp4")
+            }
+            if (needsMuxAudio && !initialIsPhoto && !looksLikeHls) {
+                currentFileIndex++
+                val audioFileNum = currentFileIndex
+                val audioPayload = downloadTo(
+                    tmpDir = tmpDir,
+                    base = "${tmpPrefix}_mux_audio_${System.currentTimeMillis()}-$idx",
+                    url = audioSrc!!,
+                    cookie = cookie,
+                    mediaCookies = mediaCookies,
+                    referer = referer,
+                    customUserAgent = customUserAgent,
+                    activeTempFileNames = activeTempFileNames,
+                    shouldStop = shouldStop,
+                    shouldPauseForWifi = shouldPauseForWifi,
+                ) { read, total ->
+                    DownloadProgressHolder.update(DownloadProgress(postId, audioFileNum, totalFiles, read, total))
+                }
+                try {
+                    DownloadProgressHolder.update(
+                        DownloadProgress(postId, audioFileNum, totalFiles, -1L, -1L, stage = "Menggabungkan audio & video…"),
+                    )
+                    val mergedMp4 = File(tmpDir, "${tmpPrefix}_muxed_${System.currentTimeMillis()}-$idx.mp4")
+                    val remuxed = DashToMp4Remuxer.remuxToMp4(payload.file, audioPayload.file, mergedMp4)
+                    payload.file.delete()
+                    if (remuxed == null || !remuxed.exists() || remuxed.length() <= 0L) {
+                        mergedMp4.delete()
+                        throw java.io.IOException("Gagal menggabungkan trek video & audio menjadi MP4")
+                    }
+                    payload = DownloadedPayload(remuxed, "video/mp4")
+                    if (hasAudio && !publishedMuxAudio) {
+                        runCatching {
+                            lateinit var audioDisplayName: String
+                            val pubAudio = synchronized(Storage.filePublishLock) {
+                                audioDisplayName = Storage.resolveUniqueFileName(
+                                    context, platform, if (isStory) "story" else "post", author,
+                                    timestamp, "m4a", suffix = "audio", caption = caption,
+                                )
+                                Storage.publishAudio(context, audioPayload.file, targetDir, audioDisplayName)
+                            }
+                            if (pubAudio != null) {
+                                publishedItems.add(PublishedMediaItem(pubAudio, audioDisplayName, Storage.mimeFor("m4a")))
+                                paths.add(pubAudio.toString())
+                                paths.add(audioDisplayName)
+                            }
+                        }
+                        publishedMuxAudio = true
+                    }
+                } finally {
+                    audioPayload.file.delete()
+                }
             }
             val (itemIsPhoto, itemExt) = try {
                 detectMediaTypeFromPayload(payload, u, initialIsPhoto, ext)
@@ -793,7 +903,7 @@ internal object MediaDownloadExecutor {
             }
         }
 
-        if (hasAudio && !shouldStop()) {
+        if (hasAudio && !publishedMuxAudio && !shouldStop()) {
             currentFileIndex++
             val fileNum = currentFileIndex
             runCatching {
@@ -803,6 +913,8 @@ internal object MediaDownloadExecutor {
                     url = audioSrc!!,
                     cookie = cookie,
                     mediaCookies = mediaCookies,
+                    referer = referer,
+                    customUserAgent = customUserAgent,
                     activeTempFileNames = activeTempFileNames,
                     shouldStop = shouldStop,
                 ) { read, total ->
@@ -987,8 +1099,10 @@ internal object MediaDownloadExecutor {
         cookie: String? = null,
         mediaCookies: String? = null,
         referer: String? = null,
+        customUserAgent: String? = null,
         activeTempFileNames: MutableSet<String> = DownloadWorker.activeTempFileNames,
         shouldStop: () -> Boolean = { false },
+        shouldPauseForWifi: () -> Boolean = { false },
         onProgress: (bytesRead: Long, totalBytes: Long) -> Unit = { _, _ -> },
     ): DownloadedPayload {
         val target = File(tmpDir, Storage.sanitize(base) + ".part")
@@ -1023,17 +1137,22 @@ internal object MediaDownloadExecutor {
         val chromeAndroidUa = "Mozilla/5.0 (Linux; Android 13; Redmi 9T) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
 
         try {
+            var lastWifiCheckAt = 0L
             while (true) {
                 if (shouldStop()) {
                     target.delete()
                     throw kotlinx.coroutines.CancellationException("Unduhan dibatalkan")
+                }
+                if (shouldPauseForWifi()) {
+                    throw WifiRequiredPauseException()
                 }
                 attempt++
                 if (attempt > maxAttempts) {
                     target.delete()
                     throw Exception("Unduhan gagal setelah $maxAttempts percobaan: $url")
                 }
-                val ua = if (attempt % 2 == 1) Http.UA_MOBILE else chromeAndroidUa
+                val ua = customUserAgent?.takeIf { it.isNotBlank() }
+                    ?: if (attempt % 2 == 1) Http.UA_MOBILE else chromeAndroidUa
                 val reqBuilder = Request.Builder()
                     .url(url)
                     .header("User-Agent", ua)
@@ -1075,6 +1194,13 @@ internal object MediaDownloadExecutor {
                                 if (shouldStop()) {
                                     throw kotlinx.coroutines.CancellationException("Unduhan dibatalkan")
                                 }
+                                val nowWifi = System.currentTimeMillis()
+                                if (nowWifi - lastWifiCheckAt >= 1500L) {
+                                    lastWifiCheckAt = nowWifi
+                                    if (shouldPauseForWifi()) {
+                                        throw WifiRequiredPauseException()
+                                    }
+                                }
                                 val n = source.read(buf)
                                 if (n < 0) break
                                 out.write(buf, 0, n)
@@ -1092,6 +1218,8 @@ internal object MediaDownloadExecutor {
                         }
                     }
                     return DownloadedPayload(target, detectedContentType)
+                } catch (e: WifiRequiredPauseException) {
+                    throw e
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     target.delete()
                     throw e

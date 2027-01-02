@@ -132,6 +132,8 @@ fun AccountsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val accounts by container.accountsFlow.collectAsState()
+    val settings by container.settingsFlow.collectAsState()
+    val showMemberPresets = settings.showMemberPresets
 
     var showAdd by remember { mutableStateOf(false) }
     LaunchedEffect(openAddTrigger) {
@@ -144,6 +146,12 @@ fun AccountsScreen(
     var platformFilter by rememberSaveable { mutableStateOf("Semua") }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var groupByMember by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(showMemberPresets) {
+        if (!showMemberPresets && (platformFilter == "SHOWROOM" || platformFilter == "IDN")) {
+            platformFilter = "Semua"
+        }
+    }
 
     val bulkMode = remember { mutableStateOf(false) }
     val selectedIds = remember { mutableStateListOf<Long>() }
@@ -434,8 +442,10 @@ fun AccountsScreen(
                         RaChip("TikTok ($tiktokCount)", platformFilter == "TikTok") { platformFilter = "TikTok" }
                         RaChip("Twitter ($twitterCount)", platformFilter == "Twitter") { platformFilter = "Twitter" }
                         RaChip("Instagram ($instagramCount)", platformFilter == "Instagram") { platformFilter = "Instagram" }
-                        RaChip("SHOWROOM ($srCount)", platformFilter == "SHOWROOM") { platformFilter = "SHOWROOM" }
-                        RaChip("IDN ($idnCount)", platformFilter == "IDN") { platformFilter = "IDN" }
+                        if (showMemberPresets) {
+                            RaChip("SHOWROOM ($srCount)", platformFilter == "SHOWROOM") { platformFilter = "SHOWROOM" }
+                            RaChip("IDN ($idnCount)", platformFilter == "IDN") { platformFilter = "IDN" }
+                        }
                     }
                     Spacer(Modifier.height(2.dp))
                 }
@@ -548,6 +558,7 @@ fun AccountsScreen(
     if (showAdd) {
         AddAccountDialog(
             container = container,
+            showMemberPresets = showMemberPresets,
             onDismiss = { showAdd = false },
             onAccountSaved = {
                 showAdd = false
@@ -557,7 +568,11 @@ fun AccountsScreen(
     }
 
     if (showRosterTransfer) {
-        RosterTransferDialog(container, onDismiss = { showRosterTransfer = false })
+        RosterTransferDialog(
+            container = container,
+            showMemberPresets = showMemberPresets,
+            onDismiss = { showRosterTransfer = false },
+        )
     }
 }
 
@@ -1236,6 +1251,7 @@ private fun ToggleLine(label: String, checked: Boolean, onChange: (Boolean) -> U
 @Composable
 private fun AddAccountDialog(
     container: AppContainer,
+    showMemberPresets: Boolean = false,
     onDismiss: () -> Unit,
     onAccountSaved: () -> Unit = onDismiss,
 ) {
@@ -1251,8 +1267,8 @@ private fun AddAccountDialog(
     var error by remember { mutableStateOf<String?>(null) }
     var checking by remember { mutableStateOf(false) }
 
-    val memberList = remember {
-        RosterTransfer.loadFromAsset(container.appContext)
+    val memberList = remember(showMemberPresets) {
+        if (showMemberPresets) RosterTransfer.loadFromAsset(container.appContext) else emptyList()
     }
     var pickedMember by remember { mutableStateOf<RosterTransfer.MemberEntry?>(null) }
     val filteredMembers = remember(memberList, memberSearch) {
@@ -1370,7 +1386,7 @@ private fun AddAccountDialog(
                     )
                 }
 
-                if (memberList.isNotEmpty()) {
+                if (showMemberPresets && memberList.isNotEmpty()) {
                     Surface(
                         onClick = { showMemberPicker = !showMemberPicker },
                         shape = RoundedCornerShape(12.dp),
@@ -1581,7 +1597,11 @@ private fun AddAccountDialog(
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                             modifier = Modifier.horizontalScroll(rememberScrollState()),
                         ) {
-                            Platform.values().forEach { p ->
+                            val selectablePlatforms = remember(showMemberPresets) {
+                                if (showMemberPresets) Platform.values().toList()
+                                else listOf(Platform.TIKTOK, Platform.TWITTER, Platform.INSTAGRAM)
+                            }
+                            selectablePlatforms.forEach { p ->
                                 RaChip(p.label, active = effectivePlatform == p) {
                                     manualPlatform = p
                                 }
@@ -1746,7 +1766,11 @@ private fun pickMemberDefaultSelection(
 }
 
 @Composable
-fun RosterTransferDialog(container: AppContainer, onDismiss: () -> Unit) {
+fun RosterTransferDialog(
+    container: AppContainer,
+    showMemberPresets: Boolean = false,
+    onDismiss: () -> Unit,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var selectedTab by remember { mutableStateOf("Impor") }
@@ -1814,56 +1838,62 @@ fun RosterTransferDialog(container: AppContainer, onDismiss: () -> Unit) {
 
                 if (selectedTab == "Impor") {
                     Text(
-                        "Impor banyak akun kreator sekaligus dari berkas JSON atau daftar preset.",
+                        if (showMemberPresets) {
+                            "Impor banyak akun kreator sekaligus dari berkas JSON atau daftar preset."
+                        } else {
+                            "Impor banyak akun kreator sekaligus dari berkas JSON atau teks JSON."
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = Ra.colors.textMuted,
                     )
 
-                    Button(
-                        onClick = {
-                            scope.launch(Dispatchers.IO) {
-                                try {
-                                    isLoading = true
-                                    val list = RosterTransfer.loadFromAsset(context)
-                                    withContext(Dispatchers.Main) {
-                                        parsedMembers = list
-                                        statusMsg = "Memuat ${list.size} member dari preset bawaan!"
+                    if (showMemberPresets) {
+                        Button(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    try {
+                                        isLoading = true
+                                        val list = RosterTransfer.loadFromAsset(context)
+                                        withContext(Dispatchers.Main) {
+                                            parsedMembers = list
+                                            statusMsg = "Memuat ${list.size} member dari preset bawaan!"
+                                        }
+                                    } catch (e: Exception) {
+                                        withContext(Dispatchers.Main) { statusMsg = "Gagal memuat preset: ${e.message}" }
+                                    } finally {
+                                        withContext(Dispatchers.Main) { isLoading = false }
                                     }
-                                } catch (e: Exception) {
-                                    withContext(Dispatchers.Main) { statusMsg = "Gagal memuat preset: ${e.message}" }
-                                } finally {
-                                    withContext(Dispatchers.Main) { isLoading = false }
                                 }
-                            }
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sunSoft, contentColor = Ra.colors.sun),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    ) {
-                        Text("Muat Preset Bawaan (JKT48)", style = MaterialTheme.typography.labelLarge)
-                    }
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sunSoft, contentColor = Ra.colors.sun),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        ) {
+                            Text("Muat Preset Bawaan (JKT48)", style = MaterialTheme.typography.labelLarge)
+                        }
 
-                    OutlinedButton(
-                        onClick = {
-                            scope.launch(Dispatchers.IO) {
-                                try {
-                                    isLoading = true
-                                    val list = RosterTransfer.fetchFromUrl(urlInput, context)
-                                    withContext(Dispatchers.Main) {
-                                        parsedMembers = list
-                                        statusMsg = "Ditemukan ${list.size} member!"
+                        OutlinedButton(
+                            onClick = {
+                                scope.launch(Dispatchers.IO) {
+                                    try {
+                                        isLoading = true
+                                        val list = RosterTransfer.fetchFromUrl(urlInput, context)
+                                        withContext(Dispatchers.Main) {
+                                            parsedMembers = list
+                                            statusMsg = "Ditemukan ${list.size} member!"
+                                        }
+                                    } catch (e: Exception) {
+                                        withContext(Dispatchers.Main) { statusMsg = "Gagal unduh: ${e.message}" }
+                                    } finally {
+                                        withContext(Dispatchers.Main) { isLoading = false }
                                     }
-                                } catch (e: Exception) {
-                                    withContext(Dispatchers.Main) { statusMsg = "Gagal unduh: ${e.message}" }
-                                } finally {
-                                    withContext(Dispatchers.Main) { isLoading = false }
                                 }
-                            }
-                        },
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
-                    ) {
-                        Text("Unduh Daftar JKT48 Terbaru (Online)", color = Ra.colors.text)
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                        ) {
+                            Text("Unduh Daftar JKT48 Terbaru (Online)", color = Ra.colors.text)
+                        }
                     }
 
                     OutlinedButton(

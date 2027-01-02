@@ -1,5 +1,17 @@
 # Catatan Rilis RaKeepsake
 
+## v0.3.20
+
+### Ditambahkan
+- **Kebijakan Unduh Wi-Fi & Saklar Data Seluler:** Secara bawaan pengunduhan hanya berjalan lewat Wi-Fi dan otomatis dijeda saat koneksi beralih ke data seluler tanpa menghapus progres parsial; tersedia saklar **Izinkan unduh lewat data seluler** di Setelan bila ingin mengizinkan unduhan seluler.
+- **Pengaturan Daftar Preset Member:** Menambahkan saklar **Daftar preset member** di Setelan (nonaktif secara bawaan) untuk mengatur visibilitas pilihan cepat preset beserta filter dan label terkait di tab Akun, Live, dan Tentang.
+- Opsi pembaruan komponen pengunduh di Setelan serta penanganan batas waktu layanan latar belakang (`onTimeout`) pada pemantau siaran langsung untuk Android 14/15+.
+
+### Diubah & Diperbaiki
+- **Proteksi & Remux Berkas Video Besar:** Melewati pemindaian perbaikan timestamp pada MP4 berukuran besar agar berkas tetap aman saat diputar, serta memakai muxer native hemat memori secara otomatis saat memproses video adaptif berukuran besar.
+- **Kompatibilitas Format MP4:** Menstandarkan keluaran unduhan media video ke kontainer `.mp4` (H.264 + AAC) dengan tipe MIME `video/mp4`.
+- Merapikan tampilan informasi pembaruan aplikasi serta stabilitas antrean unduhan latar depan/belakang.
+
 ## v0.3.19
 
 ### Ditambahkan

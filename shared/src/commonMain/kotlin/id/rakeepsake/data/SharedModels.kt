@@ -85,4 +85,5 @@ data class SharedSettings(
     val autoUpdateCheck: Boolean = true,
     val updateSource: String = "G1ts-3/RaKeepsake",
     val lastUpdateCheckAt: Long = 0L,
+    val showMemberPresets: Boolean = false,
 )

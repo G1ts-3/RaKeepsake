@@ -427,7 +427,7 @@ fun SharedSettingsTab(
                 IosSectionLabel("Pembaruan Aplikasi")
                 IosSettingGroup {
                     val subtitle = when (val st = updateState) {
-                        is SharedUpdateState.Checking -> "Memeriksa GitHub Releases..."
+                        is SharedUpdateState.Checking -> "Memeriksa pembaruan terbaru..."
                         is SharedUpdateState.Available -> "Versi baru v${st.info.versionName} tersedia"
                         is SharedUpdateState.UpToDate -> st.note ?: "Sudah versi terbaru (v${controller.bridge.appVersionName})"
                         is SharedUpdateState.Error -> st.message
@@ -500,6 +500,14 @@ fun SharedSettingsTab(
                         toggle = true,
                         toggleValue = settings.includeAudioOnPhoto,
                         onToggle = { v -> controller.updateSettings { it.copy(includeAudioOnPhoto = v) } },
+                    )
+                    IosSettingInsetDivider()
+                    IosSettingRow(
+                        title = "Daftar preset member",
+                        subtitle = "Tampilkan pilihan cepat daftar member idol di menu Tambah Akun",
+                        toggle = true,
+                        toggleValue = settings.showMemberPresets,
+                        onToggle = { v -> controller.updateSettings { it.copy(showMemberPresets = v) } },
                     )
                 }
             }

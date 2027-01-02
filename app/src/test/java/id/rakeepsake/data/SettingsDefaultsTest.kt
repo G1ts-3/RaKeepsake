@@ -85,4 +85,28 @@ class SettingsDefaultsTest {
             root.deleteRecursively()
         }
     }
+
+    @Test
+    fun wifiOnlyDefaultsToTrue_andLargeOrYoutubeMp4SkipsBFrameRepair() {
+        val snap = SettingsStore.Snapshot()
+        assertTrue(snap.wifiOnly)
+        assertTrue(
+            id.rakeepsake.monitor.Mp4BFrameRepairer.shouldSkipRepairForMeta(
+                "yt_post_jkt48_jumat_01-01-2027_test.mp4",
+                12L * 1024L * 1024L,
+            ),
+        )
+        assertTrue(
+            id.rakeepsake.monitor.Mp4BFrameRepairer.shouldSkipRepairForMeta(
+                "idn_live_besar.mp4",
+                600L * 1024L * 1024L,
+            ),
+        )
+        assertFalse(
+            id.rakeepsake.monitor.Mp4BFrameRepairer.shouldSkipRepairForMeta(
+                "sr_live_kecil.mp4",
+                64L * 1024L * 1024L,
+            ),
+        )
+    }
 }

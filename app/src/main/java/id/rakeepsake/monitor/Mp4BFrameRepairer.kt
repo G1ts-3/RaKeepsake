@@ -29,6 +29,48 @@ import java.nio.ByteBuffer
 @OptIn(UnstableApi::class)
 object Mp4BFrameRepairer {
     private const val TAG = "Mp4BFrameRepairer"
+    internal const val MAX_REPAIR_FILE_BYTES: Long = 512L * 1024L * 1024L // 512 MiB
+
+    internal fun shouldSkipRepairForMeta(displayName: String?, sizeBytes: Long?): Boolean {
+        val cleanName = displayName.orEmpty().trim()
+        if (cleanName.startsWith("yt_", ignoreCase = true)) return true
+        if (sizeBytes != null && sizeBytes > MAX_REPAIR_FILE_BYTES) return true
+        return false
+    }
+
+    private fun queryUriNameAndSize(context: Context, uri: Uri): Pair<String?, Long?> {
+        var name: String? = null
+        var size: Long? = null
+        runCatching {
+            val cols = arrayOf(
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.SIZE,
+                android.provider.OpenableColumns.DISPLAY_NAME,
+                android.provider.OpenableColumns.SIZE,
+            )
+            context.contentResolver.query(uri, cols, null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val nameIdx = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME)
+                        .takeIf { it >= 0 } ?: c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                    val sizeIdx = c.getColumnIndex(MediaStore.MediaColumns.SIZE)
+                        .takeIf { it >= 0 } ?: c.getColumnIndex(android.provider.OpenableColumns.SIZE)
+                    if (nameIdx >= 0 && !c.isNull(nameIdx)) name = c.getString(nameIdx)
+                    if (sizeIdx >= 0 && !c.isNull(sizeIdx) && c.getLong(sizeIdx) > 0L) size = c.getLong(sizeIdx)
+                }
+            }
+        }
+        if (size == null) {
+            runCatching {
+                context.contentResolver.openAssetFileDescriptor(uri, "r")?.use { afd ->
+                    if (afd.length > 0L) size = afd.length
+                }
+            }
+        }
+        if (name == null) {
+            name = uri.lastPathSegment?.substringAfterLast('/')
+        }
+        return name to size
+    }
 
     internal data class SpsTimingInfo(
         val log2MaxFrameNum: Int,
@@ -49,6 +91,20 @@ object Mp4BFrameRepairer {
      * (banyak langkah ~0..2ms diikuti lompatan >80ms, tanpa loncatan mundur B-frame sehat).
      */
     fun needsRepair(context: Context, uri: Uri): Boolean {
+        val declaredMime = runCatching { context.contentResolver.getType(uri) }.getOrNull().orEmpty()
+        if (declaredMime.equals("video/x-matroska", ignoreCase = true) ||
+            declaredMime.equals("video/webm", ignoreCase = true)
+        ) {
+            return false
+        }
+        val (displayName, sizeBytes) = queryUriNameAndSize(context, uri)
+        if (shouldSkipRepairForMeta(displayName, sizeBytes)) {
+            return false
+        }
+        val magic = ByteArray(4)
+        val n = runCatching { context.contentResolver.openInputStream(uri)?.use { it.read(magic) } ?: 0 }.getOrDefault(0)
+        if (isEbmlHeader(magic, n)) return false
+
         val extractor = MediaExtractor()
         return try {
             extractor.setDataSource(context, uri, null)
@@ -63,6 +119,18 @@ object Mp4BFrameRepairer {
 
     fun needsRepair(file: File): Boolean {
         if (!file.exists() || file.length() < 4096L) return false
+        if (file.extension.equals("mkv", ignoreCase = true) ||
+            file.extension.equals("webm", ignoreCase = true)
+        ) {
+            return false
+        }
+        if (shouldSkipRepairForMeta(file.name, file.length())) {
+            return false
+        }
+        val magic = ByteArray(4)
+        val n = runCatching { file.inputStream().use { it.read(magic) } }.getOrDefault(0)
+        if (isEbmlHeader(magic, n)) return false
+
         val extractor = MediaExtractor()
         return try {
             extractor.setDataSource(file.absolutePath)
@@ -73,6 +141,13 @@ object Mp4BFrameRepairer {
             runCatching { extractor.release() }
         }
     }
+
+    private fun isEbmlHeader(header: ByteArray, length: Int): Boolean =
+        length >= 4 &&
+            header[0] == 0x1A.toByte() &&
+            header[1] == 0x45.toByte() &&
+            header[2] == 0xDF.toByte() &&
+            header[3] == 0xA3.toByte()
 
     private fun needsRepairExtractor(extractor: MediaExtractor): Boolean {
         val videoIdx = findVideoTrackIndex(extractor)
@@ -126,6 +201,10 @@ object Mp4BFrameRepairer {
      * berkas hasil perbaikan sementara di cache untuk pemutaran lancar saat ini.
      */
     fun repairUriForPlayback(context: Context, uri: Uri): RepairResult? {
+        val (displayName, sizeBytes) = queryUriNameAndSize(context, uri)
+        if (shouldSkipRepairForMeta(displayName, sizeBytes)) {
+            return null
+        }
         val cacheOut = File(context.cacheDir, "repaired_${System.currentTimeMillis()}.mp4")
         val ok = try {
             repairContentUriToFile(context, uri, cacheOut)

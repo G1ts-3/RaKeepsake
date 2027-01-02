@@ -208,7 +208,7 @@ fun RaSharedApp(controller: SharedAppController) {
                             maxHeight = 240.dp,
                         )
                         Text(
-                            "Unduh berkas ${avail.info.apkFileName} dari GitHub Releases lalu pasang ulang lewat Sideloadly, AltStore, atau SideStore.",
+                            "Unduh berkas ${avail.info.apkFileName} lalu pasang ulang lewat Sideloadly, AltStore, atau SideStore.",
                             style = MaterialTheme.typography.labelMedium,
                             color = Ra.colors.sun,
                         )
@@ -222,7 +222,7 @@ fun RaSharedApp(controller: SharedAppController) {
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = Ra.colors.sun, contentColor = Ra.colors.onSun),
                     ) {
-                        Text("Buka Rilis GitHub")
+                        Text("Unduh Pembaruan")
                     }
                 },
                 dismissButton = {

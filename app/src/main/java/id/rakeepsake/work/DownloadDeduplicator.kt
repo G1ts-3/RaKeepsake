@@ -22,8 +22,15 @@ object DownloadDeduplicator {
         data class AlreadyInProgress(val existing: Post) : EnqueuePlan()
     }
 
+    fun canonicalKeyForUrl(rawUrl: String, platformHint: String = ""): String? {
+        if (platformHint.equals(YoutubeUrlHelper.PLATFORM_NAME, true) || YoutubeUrlHelper.isYoutubeUrl(rawUrl)) {
+            YoutubeUrlHelper.extractVideoId(rawUrl)?.let { return "yt:$it" }
+        }
+        return MediaUrlUtil.extractCanonicalPostKey(rawUrl, platformHint)
+    }
+
     fun extractDbRowCanonicalKey(post: Post): String? {
-        MediaUrlUtil.extractCanonicalPostKey(post.sourceUrl)?.let { return it }
+        canonicalKeyForUrl(post.sourceUrl)?.let { return it }
         val pid = post.postId.trim()
         if (pid.startsWith("manual_")) return null
         return when {
@@ -48,6 +55,10 @@ object DownloadDeduplicator {
                     else -> null
                 }
             }
+            pid.startsWith("yt_") -> {
+                val raw = pid.removePrefix("yt_${post.author}_").removePrefix("yt_")
+                if (raw.isNotBlank()) "yt:$raw" else null
+            }
             pid.startsWith("ext_") -> {
                 val raw = pid.removePrefix("ext_${post.author}_").removePrefix("ext_")
                 if (raw.isNotBlank()) "ext:$raw" else null
@@ -62,6 +73,7 @@ object DownloadDeduplicator {
         return when (platform.uppercase()) {
             "TWITTER" -> "tw:$cleanId"
             "INSTAGRAM" -> if (isStory) "ig_story:${cleanId.removePrefix("story_")}" else "ig:$cleanId"
+            "YOUTUBE" -> "yt:$cleanId"
             "EXTERNAL" -> "ext:$cleanId"
             else -> "tt:$cleanId"
         }
@@ -77,6 +89,7 @@ object DownloadDeduplicator {
             } else {
                 "https://www.instagram.com/p/$pid/"
             }
+            "YOUTUBE" -> "https://www.youtube.com/watch?v=$pid"
             "EXTERNAL" -> ""
             else -> if (isStory) {
                 "https://www.tiktok.com/@$h/story/$pid"
@@ -192,6 +205,7 @@ object DownloadDeduplicator {
 
     private fun isWorkActivelyScheduled(context: Context, postId: String): Boolean {
         if (DownloadProgressHolder.progress.value.containsKey(postId)) return true
+        if (YoutubeDownloadScheduler.isActiveOrScheduled(context, postId)) return true
         return runCatching {
             val infos = WorkManager.getInstance(context).getWorkInfosForUniqueWork("dl-$postId").get()
             infos.any { it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED }
@@ -254,7 +268,7 @@ object DownloadDeduplicator {
         newPostId: String,
     ): EnqueuePlan {
         val cleanUrl = MediaUrlUtil.canonicalizePostUrl(rawCleanUrl).ifBlank { rawCleanUrl.trim() }
-        val canonKey = MediaUrlUtil.extractCanonicalPostKey(cleanUrl, platform)
+        val canonKey = canonicalKeyForUrl(cleanUrl, platform)
         val normUrls = setOf(cleanUrl)
 
         val rows = db.posts().activeAndDoneOnce()

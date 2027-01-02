@@ -101,6 +101,15 @@ object Storage {
                 else -> null
             }
         }
+        // Matroska / EBML header (1A 45 DF A3) untuk keluaran .mkv
+        if (length >= 4 &&
+            header[0] == 0x1A.toByte() &&
+            header[1] == 0x45.toByte() &&
+            header[2] == 0xDF.toByte() &&
+            header[3] == 0xA3.toByte()
+        ) {
+            return SniffedMedia.Video("mkv", "video/x-matroska")
+        }
         return null
     }
 
@@ -274,6 +283,7 @@ object Storage {
         "m4a" -> "audio/mp4"
         "mp3" -> "audio/mpeg"
         "mp4" -> "video/mp4"
+        "mkv" -> "video/x-matroska"
         "ts" -> "video/mp2t"
         "flv" -> "video/x-flv"
         else -> "application/octet-stream"

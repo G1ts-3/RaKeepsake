@@ -183,6 +183,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                         mediaCookies = ref.mediaCookies,
                         sourceUrl = sourcePageUrl,
                         platform = account.platform,
+                        requiresUnmetered = runCatching { container.settings.wifiOnly.first() }.getOrDefault(true),
                     )
                     newCount++
                 }
@@ -255,6 +256,8 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 checkMutex.unlock()
             }
         }
+        const val KEY_REQUIRES_UNMETERED = "requires_unmetered"
+
         fun enqueueDownload(
             context: Context,
             postId: String,
@@ -270,7 +273,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             sourceUrl: String = "",
             platform: String = Platform.TIKTOK.name,
             replaceExisting: Boolean = false,
-            requiresUnmetered: Boolean = false,
+            requiresUnmetered: Boolean = true,
         ) {
             val data = Data.Builder()
                 .putString(DownloadWorker.KEY_POST_ID, postId)
@@ -286,6 +289,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                     putBoolean(DownloadWorker.KEY_AUDIO_ONLY, audioOnly)
                     if (!mediaCookies.isNullOrBlank()) putString(DownloadWorker.KEY_MEDIA_COOKIES, mediaCookies)
                     if (sourceUrl.isNotBlank()) putString(DownloadWorker.KEY_SOURCE_URL, sourceUrl)
+                    putBoolean(KEY_REQUIRES_UNMETERED, requiresUnmetered)
                 }
                 .build()
             val constraints = Constraints.Builder()
@@ -303,6 +307,76 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 if (replaceExisting) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
                 request,
             )
+        }
+
+        fun rescheduleForWifiWait(
+            context: Context,
+            postId: String,
+            url: String,
+            author: String,
+            caption: String,
+            accountId: Long,
+            type: String,
+            ext: String,
+            audioUrl: String?,
+            audioOnly: Boolean,
+            mediaCookies: String?,
+            sourceUrl: String,
+            platform: String,
+        ) {
+            val appCtx = context.applicationContext
+            CoroutineScope(Dispatchers.IO).launch {
+                delay(300L)
+                enqueueDownload(
+                    context = appCtx,
+                    postId = postId,
+                    url = url,
+                    author = author,
+                    caption = caption,
+                    accountId = accountId,
+                    type = type,
+                    ext = ext,
+                    audioUrl = audioUrl,
+                    audioOnly = audioOnly,
+                    mediaCookies = mediaCookies,
+                    sourceUrl = sourceUrl,
+                    platform = platform,
+                    replaceExisting = true,
+                    requiresUnmetered = true,
+                )
+            }
+        }
+
+        suspend fun reapplyWifiPolicy(
+            context: Context,
+            db: id.rakeepsake.data.AppDatabase,
+            wifiOnly: Boolean,
+        ) {
+            val appCtx = context.applicationContext
+            val queued = runCatching { db.posts().byStatus("QUEUED") }.getOrDefault(emptyList())
+                .filter { !it.postId.startsWith("manual_yt_") && it.sourceUrl.isNotBlank() }
+            if (queued.isEmpty()) return
+            val audioOnly = runCatching {
+                id.rakeepsake.data.SettingsStore(appCtx).audioOnly.first()
+            }.getOrDefault(false)
+            for (post in queued) {
+                val platform = detectPostPlatform(post, post.sourceUrl)
+                enqueueDownload(
+                    context = appCtx,
+                    postId = post.postId,
+                    url = post.sourceUrl,
+                    author = post.author,
+                    caption = post.caption,
+                    accountId = post.accountId,
+                    type = post.type,
+                    ext = if (post.type == "PHOTO") "jpg" else "mp4",
+                    audioOnly = audioOnly && platform != Platform.TWITTER.name,
+                    sourceUrl = post.sourceUrl,
+                    platform = platform,
+                    replaceExisting = true,
+                    requiresUnmetered = wifiOnly,
+                )
+            }
         }
 
         data class RetryCandidate(
@@ -328,6 +402,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 TiktokResolver.isTiktokUrl(canonicalStored) ||
                     TwitterResolver.isTwitterUrl(canonicalStored) ||
                     InstagramResolver.isInstagramUrl(canonicalStored) ||
+                    YoutubeUrlHelper.isYoutubeUrl(canonicalStored) ||
                     SharedDirectVideoResolver.isSupportedUrl(canonicalStored)
                 )
             ) {
@@ -335,13 +410,16 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             }
             val isTwitterPost = post.postId.startsWith("tw_") || post.postId.startsWith("manual_tw_")
             val isInstagramPost = post.postId.startsWith("ig_") || post.postId.startsWith("manual_ig_")
+            val isYoutubePost = post.postId.startsWith("yt_") || post.postId.startsWith("manual_yt_")
             val rawTwId = post.postId.removePrefix("tw_${post.author}_")
             val rawIgId = post.postId.removePrefix("ig_${post.author}_")
+            val rawYtId = post.postId.removePrefix("yt_${post.author}_").removePrefix("yt_")
             val rawTtId = post.postId.removePrefix("tt_${post.author}_")
-            val isStory = !isTwitterPost && (post.type == "STORY" || post.caption.contains("story", ignoreCase = true))
+            val isStory = !isTwitterPost && !isYoutubePost && (post.type == "STORY" || post.caption.contains("story", ignoreCase = true))
             return when {
                 TwitterResolver.isTwitterUrl(post.caption) -> TwitterResolver.extractUrl(post.caption)
                 InstagramResolver.isInstagramUrl(post.caption) -> InstagramResolver.extractUrl(post.caption)
+                YoutubeUrlHelper.isYoutubeUrl(post.caption) -> YoutubeUrlHelper.extractUrl(post.caption)
                 TiktokResolver.isTiktokUrl(post.caption) -> TiktokResolver.extractUrl(post.caption)
                 SharedDirectVideoResolver.isSupportedUrl(post.caption) -> SharedDirectVideoResolver.extractUrl(post.caption)
                 isTwitterPost && !post.postId.startsWith("manual_") && rawTwId.all { it.isDigit() } && rawTwId.isNotBlank() ->
@@ -350,6 +428,8 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                     "https://www.instagram.com/stories/${post.author}/${rawIgId.removePrefix("story_")}/"
                 isInstagramPost && !post.postId.startsWith("manual_") && rawIgId != post.postId && rawIgId.isNotBlank() ->
                     "https://www.instagram.com/p/$rawIgId/"
+                isYoutubePost && !post.postId.startsWith("manual_") && rawYtId.length == 11 ->
+                    YoutubeUrlHelper.canonicalVideoUrl(rawYtId)
                 !post.postId.startsWith("manual_") && rawTtId.all { it.isDigit() } && rawTtId.isNotBlank() ->
                     if (isStory) "https://www.tiktok.com/@${post.author}/story/$rawTtId"
                     else "https://www.tiktok.com/@${post.author}/video/$rawTtId"
@@ -366,6 +446,10 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 post.postId.startsWith("manual_ig_") ||
                 InstagramResolver.isInstagramUrl(post.sourceUrl) ||
                 InstagramResolver.isInstagramUrl(resolvedUrl) -> Platform.INSTAGRAM.name
+            post.postId.startsWith("yt_") ||
+                post.postId.startsWith("manual_yt_") ||
+                YoutubeUrlHelper.isYoutubeUrl(post.sourceUrl) ||
+                YoutubeUrlHelper.isYoutubeUrl(resolvedUrl) -> YoutubeUrlHelper.PLATFORM_NAME
             post.postId.startsWith("ext_") ||
                 post.postId.startsWith("manual_ext_") ||
                 SharedDirectVideoResolver.isSupportedUrl(post.sourceUrl) ||
@@ -393,7 +477,13 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             return msg.contains("watermark") ||
                 msg.contains("hanya versi") ||
                 msg.contains("tidak didukung") ||
-                msg.contains("tautan tidak")
+                msg.contains("tautan tidak") ||
+                msg.contains("video is unavailable") ||
+                msg.contains("video unavailable") ||
+                msg.contains("private video") ||
+                msg.contains("has been removed") ||
+                msg.contains("dibatalkan oleh pengguna") ||
+                msg.contains("ruang penyimpanan tidak cukup")
         }
 
         internal fun filterAutoRetryCandidates(
@@ -409,9 +499,24 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             context: Context,
             candidate: RetryCandidate,
             audioOnly: Boolean,
-            requiresUnmetered: Boolean = false,
+            requiresUnmetered: Boolean = true,
+            preferUidtJob: Boolean = false,
         ) {
             val post = candidate.post
+            if (candidate.platform == YoutubeUrlHelper.PLATFORM_NAME) {
+                YoutubeDownloadScheduler.enqueue(
+                    context = context,
+                    postId = post.postId,
+                    url = candidate.url,
+                    author = post.author,
+                    accountId = post.accountId,
+                    sourceUrl = candidate.url,
+                    replaceExisting = true,
+                    requiresUnmetered = requiresUnmetered,
+                    preferUidtJob = preferUidtJob,
+                )
+                return
+            }
             enqueueDownload(
                 context = context,
                 postId = post.postId,
@@ -440,7 +545,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
             val candidate = RetryCandidate(post, url, detectPostPlatform(post, url))
             FailedDownloadRetryCoordinator.resetAttempts(listOf(post.postId))
             db.posts().requeueForRetry(listOf(post.postId))
-            enqueueRetryCandidate(context, candidate, audioOnly)
+            enqueueRetryCandidate(context, candidate, audioOnly, preferUidtJob = true)
             return true
         }
 
@@ -458,7 +563,7 @@ class PostWatchWorker(appContext: Context, params: WorkerParameters) :
                 db.posts().requeueForRetry(batch)
             }
             for (candidate in plan.retryable) {
-                enqueueRetryCandidate(context, candidate, audioOnly)
+                enqueueRetryCandidate(context, candidate, audioOnly, preferUidtJob = true)
             }
             return RetryAllResult(
                 totalFailed = failed.size,
@@ -551,7 +656,7 @@ object FailedDownloadRetryCoordinator {
             }
             if (!Network.isOnline(context)) return 0
 
-            val wifiOnly = runCatching { container.settings.wifiOnly.first() }.getOrDefault(false)
+            val wifiOnly = runCatching { container.settings.wifiOnly.first() }.getOrDefault(true)
             if (wifiOnly && !Network.isUnmetered(context)) return 0
 
             val minFreeMb = runCatching { container.settings.minFreeMb.first() }.getOrDefault(500)

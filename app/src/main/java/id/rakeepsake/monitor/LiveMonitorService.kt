@@ -58,6 +58,7 @@ class LiveMonitorService : LifecycleService() {
     private var lastPostCheckAt: Long = 0
     private var recoveryJob: Job? = null
     @Volatile private var lastNotifText: String? = null
+    private val timeoutHandled = java.util.concurrent.atomic.AtomicBoolean(false)
     private val lastStreamUrls = ConcurrentHashMap<Long, String>()
     private val notifiedLive = ConcurrentHashMap.newKeySet<Long>()
 
@@ -83,6 +84,7 @@ class LiveMonitorService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
         running = true
+        timeoutHandled.set(false)
         Notifier.ensureChannels(this)
         startInForeground()
         acquireWake()
@@ -600,7 +602,10 @@ class LiveMonitorService : LifecycleService() {
         recorder: LiveStreamRecorder,
         startedAtMs: Long = 0L,
     ) {
-        val container = (application as RaApp).container
+        val app = application as RaApp
+        val appCtx = applicationContext
+        val container = app.container
+        val appScope = app.appScope
         val outcome = recorder.outcome
         val endedAt = System.currentTimeMillis()
         var publishedUri: android.net.Uri? = null
@@ -611,14 +616,14 @@ class LiveMonitorService : LifecycleService() {
             if (!hasData) {
                 file.delete()
                 audioFile?.delete()
-                lifecycleScope.launch(Dispatchers.IO) {
+                appScope.launch(Dispatchers.IO) {
                     container.db.recordings().finish(
                         recRowId, endedAt, "", 0, "FAILED",
                         recorder.lastError ?: "Tidak ada data terekam",
                     )
                 }
                 Notifier.notify(
-                    this, Notifier.CH_RECORD,
+                    appCtx, Notifier.CH_RECORD,
                     Notifier.ID_RECORD_BASE + (account.id % 50).toInt(),
                     "Rekaman ${account.handle} gagal", recorder.lastError ?: "Tidak ada data",
                 )
@@ -640,7 +645,7 @@ class LiveMonitorService : LifecycleService() {
             }
             val fileSize = targetFile.length()
             val displayName = Storage.resolveUniqueFileName(
-                context = this,
+                context = appCtx,
                 platform = account.platform,
                 type = "live",
                 handle = account.handle,
@@ -649,14 +654,14 @@ class LiveMonitorService : LifecycleService() {
             )
             val relativeDir = "${Storage.APP_DIR}/${Storage.REC_DIR}/${account.platform}/${Storage.sanitize(account.handle)}"
             val mime = Storage.mimeFor(ext)
-            val uri = Storage.publish(this, targetFile, relativeDir, displayName, mime)
+            val uri = Storage.publish(appCtx, targetFile, relativeDir, displayName, mime)
             targetFile.delete()
             if (uri != null && (outcome.startsWith("DONE") || outcome.startsWith("STOPPED"))) {
                 publishedUri = uri
                 publishedName = displayName
                 publishedMime = mime
             }
-            lifecycleScope.launch(Dispatchers.IO) {
+            appScope.launch(Dispatchers.IO) {
                 container.db.recordings().finish(
                     recRowId, endedAt, uri?.toString() ?: displayName, fileSize,
                     if (outcome.startsWith("DONE") || outcome.startsWith("STOPPED")) "DONE" else "FAILED",
@@ -668,7 +673,7 @@ class LiveMonitorService : LifecycleService() {
             } else ""
             val displayTitle = account.displayName.ifBlank { "@${account.handle}" }
             Notifier.notify(
-                this, Notifier.CH_RECORD,
+                appCtx, Notifier.CH_RECORD,
                 Notifier.ID_RECORD_BASE + (account.id % 50).toInt(),
                 "Rekaman $displayTitle tersimpan",
                 "Tersimpan${durText} · ${formatSize(fileSize)} ($displayName)",
@@ -677,17 +682,17 @@ class LiveMonitorService : LifecycleService() {
             )
             if (settingsSnap?.storageAutoDelete == true) {
                 Storage.enforceQuota(
-                    this@LiveMonitorService,
+                    appCtx,
                     settingsSnap?.storageMaxGb ?: 20,
                     settingsSnap?.storageMaxDays ?: 7,
                 )
             }
         } catch (t: Throwable) {
-            lifecycleScope.launch(Dispatchers.IO) {
+            appScope.launch(Dispatchers.IO) {
                 container.db.recordings().finish(recRowId, endedAt, file.path, file.length(), "FAILED",
                     t.message ?: t.javaClass.simpleName)
             }
-            Notifier.notify(this, Notifier.CH_RECORD, Notifier.ID_RECORD_BASE + (account.id % 50).toInt(),
+            Notifier.notify(appCtx, Notifier.CH_RECORD, Notifier.ID_RECORD_BASE + (account.id % 50).toInt(),
                 "Rekaman ${account.handle} gagal disimpan", t.message ?: t.javaClass.simpleName)
         } finally {
             active.remove(account.id)
@@ -699,16 +704,20 @@ class LiveMonitorService : LifecycleService() {
                 active.values.flatMap { listOfNotNull(it.file.name, it.audioFile?.name, RecordingContinuity.metaFileFor(it.file).name) } +
                     pendingResume.values.flatMap { listOfNotNull(it.file.name, it.audioFile?.name, RecordingContinuity.metaFileFor(it.file).name) }
                 ).toSet()
-            Storage.cleanupTempRaw(this@LiveMonitorService, protectedNames)
-            refreshNotification()
+            Storage.cleanupTempRaw(appCtx, protectedNames)
+            if (!timeoutHandled.get()) {
+                refreshNotification()
+            }
             publishedUri?.let { uri ->
-                lifecycleScope.launch(Dispatchers.IO) {
-                    runCatching { CloudUploadScheduler.enqueueIfAuto(this@LiveMonitorService, uri, publishedName, publishedMime) }
+                appScope.launch(Dispatchers.IO) {
+                    runCatching { CloudUploadScheduler.enqueueIfAuto(appCtx, uri, publishedName, publishedMime) }
                 }
             }
-            lifecycleScope.launch(Dispatchers.IO) {
-                delay(2000L)
-                tick()
+            if (!timeoutHandled.get() && running) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    delay(2000L)
+                    tick()
+                }
             }
         }
     }
@@ -952,6 +961,46 @@ class LiveMonitorService : LifecycleService() {
         active.values.forEach { it.recorder.requestStop() }
     }
 
+    override fun onTimeout(startId: Int) {
+        handleForegroundTimeout(startId, null)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        handleForegroundTimeout(startId, fgsType)
+    }
+
+    private fun handleForegroundTimeout(startId: Int, fgsType: Int?) {
+        if (!timeoutHandled.compareAndSet(false, true)) {
+            stopSelf(startId)
+            return
+        }
+        val activeCount = active.size
+        val pendingCount = pendingResume.size
+        android.util.Log.w(
+            "LiveMonitorService",
+            "OS memicu FGS onTimeout (startId=$startId, fgsType=$fgsType). Mengamankan $activeCount rekaman aktif dan $pendingCount pending resume.",
+        )
+        running = false
+        stopAllRecorders()
+        if (activeCount > 0 || pendingCount > 0) {
+            Notifier.notify(
+                applicationContext,
+                Notifier.CH_RECORD,
+                Notifier.ID_MONITOR + 1,
+                "Menyimpan rekaman live",
+                "Sistem membatasi layanan latar belakang — menyimpan $activeCount rekaman yang sedang berjalan.",
+            )
+        }
+        val appScope = (application as RaApp).appScope
+        if (pendingCount > 0) {
+            appScope.launch(Dispatchers.IO) {
+                finalizeAllPendingResumes()
+            }
+        }
+        // Pastikan service berhenti segera agar Android 14/15 tidak melempar RemoteServiceException.
+        stopSelf()
+    }
+
     override fun onDestroy() {
         running = false
         stopAllRecorders()
@@ -962,7 +1011,8 @@ class LiveMonitorService : LifecycleService() {
         LiveStateHolder.clear()
         val wanted = settingsSnap?.monitorWanted == true
         if (wanted) {
-            MonitorSurvivalHelper.scheduleAlarmRevive(applicationContext, 5_000L)
+            val reviveDelay = if (timeoutHandled.get()) 15 * 60_000L else 5_000L
+            MonitorSurvivalHelper.scheduleAlarmRevive(applicationContext, reviveDelay)
         }
         super.onDestroy()
     }

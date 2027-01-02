@@ -192,6 +192,9 @@ class MainActivity : ComponentActivity() {
         if (id.rakeepsake.net.TiktokResolver.isTiktokUrl(rawText)) {
             return id.rakeepsake.net.TiktokResolver.extractUrl(rawText)
         }
+        if (id.rakeepsake.work.YoutubeUrlHelper.isYoutubeUrl(rawText)) {
+            return id.rakeepsake.work.YoutubeUrlHelper.extractUrl(rawText)
+        }
         if (id.rakeepsake.shared.net.SharedDirectVideoResolver.isSupportedUrl(rawText)) {
             return id.rakeepsake.shared.net.SharedDirectVideoResolver.extractUrl(rawText)
         }
@@ -225,6 +228,7 @@ class MainActivity : ComponentActivity() {
                 id.rakeepsake.net.TiktokResolver.isTiktokUrl(link) ||
                     id.rakeepsake.net.TwitterResolver.isTwitterUrl(link) ||
                     id.rakeepsake.net.InstagramResolver.isInstagramUrl(link) ||
+                    id.rakeepsake.work.YoutubeUrlHelper.isYoutubeUrl(link) ||
                     id.rakeepsake.shared.net.SharedDirectVideoResolver.isSupportedUrl(link)
                 )
         ) {
@@ -242,6 +246,7 @@ class MainActivity : ComponentActivity() {
     }
 
     private suspend fun enqueue(link: String) {
+        val wifiOnlyPolicy = runCatching { container.settings.wifiOnly.first() }.getOrDefault(true)
         if (id.rakeepsake.net.InstagramResolver.isInstagramUrl(link)) {
             val rawCleanUrl = id.rakeepsake.net.InstagramResolver.extractUrl(link)
             val author = id.rakeepsake.net.InstagramResolver.extractAuthorHandle(rawCleanUrl) ?: "instagram"
@@ -284,6 +289,7 @@ class MainActivity : ComponentActivity() {
                         sourceUrl = cleanUrl,
                         platform = id.rakeepsake.data.Platform.INSTAGRAM.name,
                         replaceExisting = plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                        requiresUnmetered = wifiOnlyPolicy,
                     )
                     showToast("Mengunduh media Instagram…")
                 }
@@ -330,8 +336,57 @@ class MainActivity : ComponentActivity() {
                         sourceUrl = cleanUrl,
                         platform = id.rakeepsake.data.Platform.TWITTER.name,
                         replaceExisting = plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                        requiresUnmetered = wifiOnlyPolicy,
                     )
                     showToast("Mengunduh media X/Twitter…")
+                }
+            }
+            return
+        }
+        if (id.rakeepsake.work.YoutubeUrlHelper.isYoutubeUrl(link)) {
+            val rawCleanUrl = id.rakeepsake.work.YoutubeUrlHelper.extractUrl(link)
+            if (id.rakeepsake.work.YoutubeUrlHelper.extractVideoId(rawCleanUrl) == null) {
+                showToast("Tautan video tidak valid.")
+                return
+            }
+            val wifiOnly = runCatching { container.settings.wifiOnly.first() }.getOrDefault(true)
+            val plan = DownloadDeduplicator.prepareManualEnqueue(
+                context = applicationContext,
+                db = container.db,
+                rawCleanUrl = rawCleanUrl,
+                platform = id.rakeepsake.work.YoutubeUrlHelper.PLATFORM_NAME,
+                newPostId = "manual_yt_${System.currentTimeMillis()}",
+            )
+            when (plan) {
+                is DownloadDeduplicator.EnqueuePlan.AlreadyDone -> showToast("Media ini sudah tersimpan.")
+                is DownloadDeduplicator.EnqueuePlan.AlreadyInProgress -> showToast("Unduhan media ini sudah ada di antrean.")
+                is DownloadDeduplicator.EnqueuePlan.EnqueueNew,
+                is DownloadDeduplicator.EnqueuePlan.ReuseExisting -> {
+                    val targetPostId = if (plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.postId else (plan as DownloadDeduplicator.EnqueuePlan.EnqueueNew).postId
+                    val cleanUrl = if (plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting) plan.cleanUrl else (plan as DownloadDeduplicator.EnqueuePlan.EnqueueNew).cleanUrl
+                    if (plan is DownloadDeduplicator.EnqueuePlan.EnqueueNew) {
+                        container.db.posts().insert(
+                            id.rakeepsake.data.Post(
+                                postId = targetPostId,
+                                type = "VIDEO",
+                                caption = "",
+                                author = "video",
+                                status = "QUEUED",
+                                sourceUrl = cleanUrl,
+                            ),
+                        )
+                    }
+                    id.rakeepsake.work.YoutubeDownloadScheduler.enqueue(
+                        context = applicationContext,
+                        postId = targetPostId,
+                        url = cleanUrl,
+                        author = "video",
+                        sourceUrl = cleanUrl,
+                        replaceExisting = plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                        requiresUnmetered = wifiOnly,
+                        preferUidtJob = true,
+                    )
+                    showToast("Mengunduh media…")
                 }
             }
             return
@@ -379,6 +434,7 @@ class MainActivity : ComponentActivity() {
                         sourceUrl = cleanUrl,
                         platform = id.rakeepsake.shared.net.SharedDirectVideoResolver.PLATFORM_NAME,
                         replaceExisting = plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                        requiresUnmetered = wifiOnlyPolicy,
                     )
                     showToast("Mengunduh media…")
                 }
@@ -427,6 +483,7 @@ class MainActivity : ComponentActivity() {
                         audioOnly = audioAlso,
                         sourceUrl = cleanUrl,
                         replaceExisting = plan is DownloadDeduplicator.EnqueuePlan.ReuseExisting,
+                        requiresUnmetered = wifiOnlyPolicy,
                     )
                     showToast("Mengunduh media TikTok…")
                 }
